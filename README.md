@@ -8,11 +8,11 @@ DFX) I wanted to do that without Vivado. So this is that, made out of the open-s
 Project X-Ray.
 
 
-- made for the Digilent Arty A7-35T (XC7A35T-CSG324-1)
-- the demo is a little RISC-V computer (PicoRV32) that swaps out its own custom-instruction hardware while it's
+-- made for the Digilent Arty A7-35T (XC7A35T-CSG324-1)
+-- the demo is a little RISC-V computer (PicoRV32) that swaps out its own custom-instruction hardware while it's
   running (over UART, or from the SPI flash)
-- the partial bitstreams get compared against the ones Vivado makes
-- no vendor IDE anywhere in the flow!
+-- the partial bitstreams get compared against the ones Vivado makes
+-- no vendor IDE anywhere in the flow (my proudest accomplishment)!
 
 `PROGRESS.md` has where things are at right now.
 
