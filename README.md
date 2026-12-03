@@ -1,7 +1,7 @@
 # open-dfx-xc7
 
 > **This is still a work in progress!** It hasn't run on a real board yet - everything is only checked on my
-> computer for now. Stuff will change.
+> computer for now. Stuff will change. Boards are expensive :/
 
 You know how Vivado lets you swap out one piece of your FPGA design while the rest keeps running? (they call it
 DFX) I wanted to do that without Vivado. So this is that, made out of the open-source tools: Yosys, nextpnr and
