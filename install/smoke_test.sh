@@ -106,11 +106,28 @@ cmp_frames() {
     extra="$(fasm_extra "${mine%.frames}.fasm" "${ref%.frames}.fasm")"
     if [ "$extra" = "$EXPECTED_FASM" ]; then
         result PASS ".frames differ only by the expected FASM line $extra: ${mine#$WORK/}"
+    elif other_chipdb "$(dirname "$mine")" "$(dirname "$ref")"; then
+        result INFO ".frames differ, but the reference was built on another chipdb ($(other_chipdb "$(dirname "$mine")" "$(dirname "$ref")" show)); since nextpnr patch 0040 the stock chipdb has the carry DI timing arcs, so placement and routing differ on purpose; install/noop_check.py compares P&R on the recorded netlist with the reference's chipdb: ${mine#$WORK/}"
     elif path_only "$(dirname "$mine")" "$(dirname "$ref")"; then
         result INFO ".frames differ, but the netlist differs from the reference only in the source paths yosys puts in cell names (built under $WORK, not $REPO); not comparable here, install/noop_check.py compares P&R on the recorded netlist: ${mine#$WORK/}"
     else
         result FAIL ".frames differ: ${mine#$WORK/} vs $ref (FASM difference: $(echo "$extra" | cut -c1-300))"
     fi
+}
+other_chipdb() {
+    python3 - "$1" "$2" "${3:-}" <<'PY'
+import hashlib, json, sys
+from pathlib import Path
+sha = []
+for d in sys.argv[1:3]:
+    try:
+        sha.append(hashlib.sha256(Path(json.loads((Path(d) / "versions.json").read_text())["chipdb"]).read_bytes()).hexdigest())
+    except (OSError, KeyError, ValueError):
+        sys.exit(1)
+if sys.argv[3]:
+    print(f"sha256 {sha[0][:8]} here, {sha[1][:8]} for the reference")
+sys.exit(0 if sha[0] != sha[1] else 1)
+PY
 }
 path_only() {
     python3 - "$1" "$2" "$WORK" "$REPO" "$PREFIX/opt/oss-cad-suite" "$(realpath -m "$PREFIX/opt/oss-cad-suite")" <<'PY'

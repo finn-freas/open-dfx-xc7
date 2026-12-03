@@ -1,0 +1,632 @@
+--- a/himbaechel/uarch/xilinx/replicate.cc
++++ b/himbaechel/uarch/xilinx/replicate.cc
+@@ -32,7 +32,16 @@
+ // slack get their movable sinks split by position into k = 2..skmax groups (k-means); the original keeps the group
+ // nearest to it, every other group a copy on the free bel that serves it best by the bound; the k with the best
+ // bound (sgain ps per copy better than unsplit) is made, without the margin rules of the other modes.  resa=1 runs
+-// -o sa-refine once more after the pass, so the copies and their sinks settle together.
++
++
++
++
++
++
++
++
++
++
+ //
+ // Estimate, with an arc model fitted against Vivado's routed arc delays of our placements and the slacks of a
+ // timing analysis on that model: a path through driver input j and sink i has slack >= max(slack(j), slack(i)),
+@@ -110,6 +119,29 @@
+     int resa = 0; // 1: sa-refine again after the pass if it made copies; 2: always
+     bool loose = false;
+     int split_nets_made = 0, split_copies = 0;
++
++
++    bool kmr_on = false;
++    double kmr_frac = 0.4;
++    delay_t kmr_win = -1;
++    int kmr_nets = 100;
++    int kmr_minfo = 4;
++    int kmr_mincrit = 2;
++    int kmr_k = 4;
++    int kmr_iters = 100;
++    bool kmr_lut = false;
++    bool kmr_crit = false;
++    delay_t kmr_cwin = -1;
++    delay_t kmr_eps = 10;
++
++
++
++    int kmr_gate = 0;
++    int kmr_passes = 2;
++    int km_iters = 12;
++    bool by_pos = false;
++    int km_cands = 0, km_trials = 0, km_accepted = 0, km_rej_gate = 0, km_rej_legal = 0, km_copies = 0;
++    int km_wns_up = 0, km_wns_down = 0, km_local_up = 0, km_pass_undone = 0;
+     // a flip-flop fed by a LUT of its own slice is copied together with that LUT
+     bool dlut_on = true;
+     std::string dump_file;
+@@ -732,7 +764,7 @@
+                 cen.push_back(pt[best]);
+             }
+             std::vector<int> asg(pt.size(), -1);
+-            for (int it = 0; it < 12; it++) {
++            for (int it = 0; it < km_iters; it++) {
+                 bool changed = false;
+                 for (size_t i = 0; i < pt.size(); i++) {
+                     int b = 0;
+@@ -889,6 +921,48 @@
+         return out;
+     }
+ 
++
++    std::vector<Spot> spots_pos(const Cand &c, const std::vector<int> &set) const
++    {
++        std::vector<Spot> out;
++        if (set.empty())
++            return out;
++        double sx = 0, sy = 0;
++        for (int i : set) {
++            Loc l = ctx->getBelLocation(c.sinks[i].cell->bel);
++            sx += l.x;
++            sy += l.y;
++        }
++        const double cx = sx / set.size(), cy = sy / set.size();
++        const int ix = int(std::lround(cx)), iy = int(std::lround(cy));
++        const auto &tiles = c.is_ff ? tile_ffs : tile_luts;
++        struct T
++        {
++            double dist;
++            int x, y;
++        };
++        std::vector<T> ts;
++        for (int x = std::max(0, ix - radius); x <= std::min(max_x, ix + radius); x++)
++            for (int y = std::max(0, iy - radius); y <= std::min(max_y, iy + radius); y++)
++                if (!tiles[x][y].empty())
++                    ts.push_back({std::abs(x - cx) + std::abs(y - cy), x, y});
++        std::sort(ts.begin(), ts.end(), [](const T &a, const T &b) {
++            if (a.dist != b.dist)
++                return a.dist < b.dist;
++            return a.x != b.x ? a.x < b.x : a.y < b.y;
++        });
++        int rank = 0;
++        for (auto &t : ts)
++            for (int second = 0; second < 2; second++)
++                for (BelId bel : tiles[t.x][t.y]) {
++                    const int z = ctx->getBelLocation(bel).z & 0xF;
++                    if (int(z == BEL_FF2) != second || !ctx->checkBelAvail(bel))
++                        continue;
++                    out.push_back({Ev(), rank++, bel});
++                }
++        return out;
++    }
++
+     // ---- the change and its undo ----
+     struct Done
+     {
+@@ -967,41 +1041,49 @@
+             ctx->unbindBel(orig->bel);
+             ctx->bindBel(d.orig_old, orig, d.orig_strength);
+         }
++
++
++
+         auto f = ctx->cells.find(d.copy);
+-        if (f != ctx->cells.end()) {
+-            CellInfo *copy = f->second.get();
+-            BelId cb = copy->bel;
+-            if (cb != BelId())
+-                ctx->unbindBel(cb);
+-            for (auto &m : d.moved) {
+-                CellInfo *s = ctx->cells.at(m.first).get();
+-                s->disconnectPort(m.second);
+-                s->connectPort(m.second, net);
++        auto f2 = d.copy2 == IdString() ? ctx->cells.end() : ctx->cells.find(d.copy2);
++        CellInfo *copy = f != ctx->cells.end() ? f->second.get() : nullptr;
++        CellInfo *lc = f2 != ctx->cells.end() ? f2->second.get() : nullptr;
++        BelId cb = copy != nullptr ? copy->bel : BelId(), lb = lc != nullptr ? lc->bel : BelId();
++        if (cb != BelId())
++            ctx->unbindBel(cb);
++        if (lb != BelId())
++            ctx->unbindBel(lb);
++
++        auto disconnect_inputs = [&](CellInfo *cell, IdString orig_name) {
++            std::vector<IdString> order;
++            for (auto &p : ctx->cells.at(orig_name)->ports)
++                order.push_back(p.first);
++            for (auto it = order.rbegin(); it != order.rend(); ++it)
++                if (cell->ports.count(*it))
++                    cell->disconnectPort(*it);
++            std::vector<IdString> rest;
++            for (auto &p : cell->ports)
++                if (p.second.net != nullptr)
++                    rest.push_back(p.first);
++            for (IdString p : rest)
++                cell->disconnectPort(p);
++        };
++        if (copy != nullptr) {
++            for (auto it = d.moved.rbegin(); it != d.moved.rend(); ++it) {
++                CellInfo *s = ctx->cells.at(it->first).get();
++                s->disconnectPort(it->second);
++                s->connectPort(it->second, net);
+             }
+-            std::vector<IdString> ports;
++
++            std::vector<IdString> on_new;
+             for (auto &p : copy->ports)
+-                ports.push_back(p.first);
+-            for (IdString p : ports)
++                if (p.second.net != nullptr && (p.second.net->name == d.new_net || p.second.net->name == d.new_net2))
++                    on_new.push_back(p.first);
++            for (IdString p : on_new)
+                 copy->disconnectPort(p);
+-            ctx->cells.erase(d.copy);
+-            if (ctx->nets.count(d.new_net)) {
+-                ctx->nets.erase(d.new_net);
+-                ctx->net_aliases.erase(d.new_net);
+-            }
+-            if (cb != BelId())
+-                impl->replicate_dirty_tile(cb);
+         }
+-        auto f2 = d.copy2 == IdString() ? ctx->cells.end() : ctx->cells.find(d.copy2);
+-        if (f2 != ctx->cells.end()) {
+-            CellInfo *lc = f2->second.get();
+-            BelId lb = lc->bel;
+-            if (lb != BelId())
+-                ctx->unbindBel(lb);
+-            std::vector<IdString> ports;
+-            for (auto &p : lc->ports)
+-                ports.push_back(p.first);
+-            for (IdString p : ports)
+-                lc->disconnectPort(p);
++        if (lc != nullptr) {
++            disconnect_inputs(lc, d.orig2);
+             ctx->cells.erase(d.copy2);
+             if (ctx->nets.count(d.new_net2)) {
+                 ctx->nets.erase(d.new_net2);
+@@ -1010,6 +1092,16 @@
+             if (lb != BelId())
+                 impl->replicate_dirty_tile(lb);
+         }
++        if (copy != nullptr) {
++            disconnect_inputs(copy, d.orig);
++            ctx->cells.erase(d.copy);
++            if (ctx->nets.count(d.new_net)) {
++                ctx->nets.erase(d.new_net);
++                ctx->net_aliases.erase(d.new_net);
++            }
++            if (cb != BelId())
++                impl->replicate_dirty_tile(cb);
++        }
+         impl->replicate_retag();
+         around.copy = IdString();
+         around.copy2 = IdString();
+@@ -1130,10 +1222,11 @@
+         Ev e_orig = eval(c, orig->bel, rest, orig, floor, false);
+         Ev e_copy;
+         if (e_orig.ok || loose) {
+-            auto sp = loose ? spots(c, set, nullptr, SLACK_NONE, false) : spots(c, set, nullptr, floor, true);
++            auto sp = by_pos ? spots_pos(c, set)
++                             : loose ? spots(c, set, nullptr, SLACK_NONE, false) : spots(c, set, nullptr, floor, true);
+             int tried = 0;
+             for (auto &s : sp) {
+-                if (tried >= tries || (!loose && (!s.ev.ok || s.ev.gain + e_orig.gain < double(margin))))
++                if (tried >= (by_pos ? 8 * tries : tries) || (!loose && (!s.ev.ok || s.ev.gain + e_orig.gain < double(margin))))
+                     break;
+                 if (!ctx->checkBelAvail(s.bel) || !ctx->isValidBelForCellType(copy->type, s.bel))
+                     continue;
+@@ -1614,6 +1707,327 @@
+         return made;
+     }
+ 
++
++    delay_t clock_period() const
++    {
++        delay_t p = 0;
++        for (auto &n : ctx->nets)
++            if (n.second->clkconstr) {
++                delay_t x = n.second->clkconstr->period.minDelay();
++                if (x > 0 && (p == 0 || x < p))
++                    p = x;
++            }
++        if (p == 0)
++            p = ctx->getDelayFromNS(1.0e9 / ctx->setting<float>("target_freq"));
++        return p;
++    }
++
++
++    bool kmr_apply(const Cand &c, const std::vector<std::vector<int>> &gs, int keep, std::vector<Done> &mine)
++    {
++        mine.clear();
++        bool ok = true;
++        for (int g = 0; g < int(gs.size()) && ok; g++) {
++            if (g == keep)
++                continue;
++            std::vector<int> set = gs[g];
++            bool placed = false;
++            for (int attempt = 0; attempt < 3 && !placed && !set.empty(); attempt++) {
++                Done d;
++                std::vector<int> bad;
++                if (apply(c, set, d, bad)) {
++                    mine.push_back(d);
++                    placed = true;
++                } else if (!bad.empty()) {
++                    std::vector<int> keep_set;
++                    for (int i : set)
++                        if (std::find(bad.begin(), bad.end(), i) == bad.end())
++                            keep_set.push_back(i);
++                    set = keep_set;
++                } else {
++                    break;
++                }
++            }
++            if (!placed && !set.empty())
++                ok = false;
++        }
++        if (!ok || mine.empty()) {
++            kmr_undo(mine);
++            return false;
++        }
++        return true;
++    }
++
++    void kmr_undo(std::vector<Done> &mine)
++    {
++        while (!mine.empty()) {
++            undo(mine.back());
++            mine.pop_back();
++        }
++    }
++
++
++
++    delay_t local_worst(const Cand &c, const std::vector<Done> &mine) const
++    {
++        delay_t w = SLACK_NONE;
++        for (auto &s : c.sinks)
++            w = std::min(w, slack_of(s.cell, s.port));
++
++        auto ins = [&](const CellInfo *ci) {
++            for (auto &p : ci->ports)
++                if (p.second.type == PORT_IN && p.second.net != nullptr &&
++                    !(kmr_gate == 4 && p.first.in(id_CE, id_SR)))
++                    w = std::min(w, slack_of(ci, p.first));
++        };
++        ins(c.drv);
++        if (c.dlut != nullptr)
++            ins(c.dlut);
++        for (auto &d : mine)
++            for (IdString n : {d.copy, d.copy2})
++                if (n != IdString() && ctx->cells.count(n))
++                    ins(ctx->cells.at(n).get());
++        return w;
++    }
++
++
++    std::pair<double, double> fanin_point(const Cand &c) const
++    {
++        double sx = 0, sy = 0;
++        int n = 0;
++        auto add = [&](const std::vector<Input> &ins, bool d_only) {
++            for (auto &in : ins) {
++                if (in.src == nullptr || in.src->bel == BelId() || (d_only && in.port != id_D))
++                    continue;
++                Loc l = ctx->getBelLocation(in.src->bel);
++                sx += l.x;
++                sy += l.y;
++                n++;
++            }
++        };
++        if (!c.is_ff)
++            add(c.ins, false);
++        else if (c.dlut != nullptr)
++            add(c.lut_ins, false);
++        else
++            add(c.ins, true);
++        if (n == 0) {
++            Loc l = ctx->getBelLocation(c.drv->bel);
++            return std::make_pair(double(l.x), double(l.y));
++        }
++        return std::make_pair(sx / n, sy / n);
++    }
++
++
++
++
++
++    int kmr_pass(int pass, std::vector<Done> &done, int &n_ff, int &n_lut, pool<IdString> &considered)
++    {
++        const delay_t win = kmr_win >= 0 ? kmr_win : delay_t(kmr_frac * clock_period());
++        const delay_t lim = worst_slack + win;
++        struct Entry
++        {
++            delay_t slack;
++            std::string name;
++            IdString net;
++        };
++        std::vector<Entry> list;
++        for (auto &n : ctx->nets) {
++            NetInfo *ni = n.second.get();
++            int fo = int(ni->users.entries());
++            if (fo < kmr_minfo || fo > max_fanout || !timed_net(ni))
++                continue;
++            CellInfo *drv = ni->driver.cell;
++            delay_t ws = SLACK_NONE;
++            int ncrit = 0;
++            for (auto &usr : ni->users) {
++                if (usr.cell == nullptr || usr.cell->bel == BelId())
++                    continue;
++                delay_t s = slack_of(usr.cell, usr.port);
++                if (s == SLACK_NONE)
++                    continue;
++                ws = std::min(ws, s);
++                ncrit += s <= lim;
++            }
++            if (ws == SLACK_NONE || ws > lim)
++                continue;
++            const char *why = nullptr;
++            if (drv->type != id_SLICE_FFX && !(kmr_lut && drv->type == id_SLICE_LUTX))
++                why = drv->type == id_SLICE_LUTX ? "LUT driver (kmlut=0)" : "driver is no flip-flop or LUT";
++            else if (ni->driver.port != id_Q && ni->driver.port != id_O6)
++                why = "not the Q / O6 output";
++            else if (fixed(drv))
++                why = "driver fixed or in a region";
++            else if (excepted.count(drv->name))
++                why = "driver named by a timing exception";
++            else if (kept_by_attribute(drv->attrs) || kept_by_attribute(ni->attrs))
++                why = "KEEP-like attribute";
++            else if (!driver_ok(drv, ni->driver.port))
++                why = drv->type == id_SLICE_FFX ? "flip-flop not plain (type, extra ports or regional clock)"
++                                                : "LUT in a carry / mux / pair cluster or not plain";
++            else if (root_of.count(drv->name) || copies_of.count(drv->name))
++                why = "already split";
++            else if (ncrit < kmr_mincrit)
++                why = "too few critical sinks";
++            if (why != nullptr) {
++                if (verbose && (drv->type == id_SLICE_FFX || kmr_lut))
++                    log_info("  replicate kmr: %s (%s, fanout %d, worst slack %.3f ns, %d critical sinks) no "
++                             "candidate: %s\n",
++                             ctx->nameOf(ni), drv->type.c_str(ctx), fo, ctx->getDelayNS(ws), ncrit, why);
++                continue;
++            }
++            list.push_back({ws, ni->name.str(ctx), ni->name});
++        }
++        std::sort(list.begin(), list.end(), [](const Entry &a, const Entry &b) {
++            return a.slack != b.slack ? a.slack < b.slack : a.name < b.name;
++        });
++        const int n_all = int(list.size());
++        if (int(list.size()) > kmr_nets)
++            list.resize(kmr_nets);
++        log_info("replicate: k-means pass %d: %d nets with fanout >= %d and >= %d sinks within %.3f ns of the worst "
++                 "slack %.3f ns, %d taken\n",
++                 pass, n_all, kmr_minfo, kmr_mincrit, ctx->getDelayNS(win), ctx->getDelayNS(worst_slack),
++                 int(list.size()));
++        int made = 0;
++        loose = true;
++        by_pos = true;
++        for (auto &e : list) {
++            if (int(done.size()) >= max_copies)
++                break;
++            auto f = ctx->nets.find(e.net);
++            if (f == ctx->nets.end())
++                continue;
++            NetInfo *ni = f->second.get();
++            if (ni->driver.cell == nullptr || root_of.count(ni->driver.cell->name) ||
++                copies_of.count(ni->driver.cell->name))
++                continue;
++            Cand c;
++            if (!build(ni, c))
++                continue;
++            std::vector<int> mov;
++            const delay_t clim = kmr_cwin >= 0 ? std::min(lim, c.w0 + kmr_cwin) : lim;
++            for (size_t i = 0; i < c.sinks.size(); i++)
++                if (c.sinks[i].movable && (!kmr_crit || (c.sinks[i].slack != SLACK_NONE && c.sinks[i].slack <= clim)))
++                    mov.push_back(int(i));
++
++
++            const bool all_copy = kmr_crit && mov.size() < c.sinks.size();
++            if (mov.size() < (all_copy ? 1 : 2))
++                continue;
++            considered.insert(ni->name);
++            km_cands++;
++            const delay_t ws_b = worst_slack, loc_b = local_worst(c, {});
++            const auto fp = fanin_point(c);
++            struct Trial
++            {
++                int k;
++                delay_t ws, loc;
++                std::vector<std::vector<int>> gs;
++                int keep, copies;
++            };
++            std::vector<Trial> trials;
++            const auto m_root = root_of, m_net = net_root;
++            const auto m_copies = copies_of;
++            auto restore_maps = [&]() {
++                root_of = m_root;
++                net_root = m_net;
++                copies_of = m_copies;
++            };
++            bool analysed = false;
++            for (int k = all_copy ? 1 : 2; k <= kmr_k && k <= int(mov.size()); k++) {
++                auto gs = kmeans_k(c, mov, k);
++                if (int(gs.size()) < (all_copy ? 1 : 2))
++                    continue;
++                bool seen = false;
++                for (auto &t : trials)
++                    seen = seen || t.gs == gs;
++                if (seen)
++                    continue;
++                int keep = all_copy ? -1 : 0;
++                double kd = 1e30;
++                for (int g = 0; g < int(gs.size()) && !all_copy; g++) {
++                    double sx = 0, sy = 0;
++                    for (int i : gs[g]) {
++                        Loc l = ctx->getBelLocation(c.sinks[i].cell->bel);
++                        sx += l.x;
++                        sy += l.y;
++                    }
++                    double d = std::abs(sx / gs[g].size() - fp.first) + std::abs(sy / gs[g].size() - fp.second);
++                    if (d < kd) {
++                        kd = d;
++                        keep = g;
++                    }
++                }
++                std::vector<Done> mine;
++                if (!kmr_apply(c, gs, keep, mine)) {
++                    restore_maps();
++                    km_rej_legal++;
++                    continue;
++                }
++                analyse();
++                analysed = true;
++                km_trials++;
++                trials.push_back({k, worst_slack, local_worst(c, mine), gs, keep, int(mine.size())});
++                kmr_undo(mine);
++                restore_maps();
++            }
++            const Trial *best = nullptr;
++            for (auto &t : trials)
++                if (best == nullptr || t.ws > best->ws || (t.ws == best->ws && t.loc > best->loc))
++                    best = &t;
++            bool accept = false;
++            if (best != nullptr) {
++                km_wns_up += best->ws >= ws_b + kmr_eps;
++                km_wns_down += best->ws < ws_b;
++                km_local_up += best->loc >= loc_b + kmr_eps;
++                if (kmr_gate == 0)
++                    accept = best->ws >= ws_b + kmr_eps;
++                else if (kmr_gate == 1)
++                    accept = best->loc >= loc_b + kmr_eps && best->ws >= ws_b;
++                else if (kmr_gate == 4)
++                    accept = best->loc >= loc_b + kmr_eps;
++                else
++                    accept = true;
++            }
++            std::vector<Done> mine;
++            if (accept && !kmr_apply(c, best->gs, best->keep, mine)) {
++                restore_maps();
++                accept = false;
++            }
++            if (analysed)
++                analyse();
++            if (verbose) {
++                std::string ts;
++                for (auto &t : trials)
++                    ts += stringf(" k%d(%d copies): %.3f/%.3f", t.k, t.copies, ctx->getDelayNS(t.ws),
++                                  ctx->getDelayNS(t.loc));
++                log_info("  replicate kmr: %s (%s, fanout %d, %d movable) design/own worst slack %.3f/%.3f ns;%s -> %s\n",
++                         ctx->nameOf(ni), c.is_ff ? "FF" : "LUT", int(c.sinks.size()), int(mov.size()),
++                         ctx->getDelayNS(ws_b), ctx->getDelayNS(loc_b), ts.empty() ? " no legal split" : ts.c_str(),
++                         accept ? stringf("k%d kept", best->k).c_str() : "not kept");
++            }
++            if (!accept) {
++                km_rej_gate += best != nullptr;
++                continue;
++            }
++            for (auto &d : mine) {
++                done.push_back(d);
++                (d.is_ff ? n_ff : n_lut)++;
++                n_pair += d.copy2 != IdString();
++                km_copies++;
++                if (verbose)
++                    log_info("    copy %s at %s for %d sinks\n", d.copy.c_str(ctx),
++                             ctx->nameOfBel(ctx->cells.at(d.copy)->bel), int(d.moved.size()));
++            }
++            made++;
++            km_accepted++;
++        }
++        loose = false;
++        by_pos = false;
++        return made;
++    }
++
+     // after a round: a fresh analysis, and the round taken back if it lowered the model's worst slack
+     bool settle(int round, size_t first, std::vector<Done> &done, int &n_ff, int &n_lut)
+     {
+@@ -1838,6 +2252,34 @@
+                 split_ins = x != 0;
+             else if (k == "resa")
+                 resa = int(x);
++            else if (k == "kmr")
++                kmr_on = x != 0;
++            else if (k == "kmfrac")
++                kmr_frac = x;
++            else if (k == "kmwin")
++                kmr_win = delay_t(x);
++            else if (k == "kmnets")
++                kmr_nets = std::max(1, int(x));
++            else if (k == "kmminfo")
++                kmr_minfo = std::max(2, int(x));
++            else if (k == "kmmincrit")
++                kmr_mincrit = std::max(1, int(x));
++            else if (k == "kmk")
++                kmr_k = std::max(2, int(x));
++            else if (k == "kmiters")
++                kmr_iters = std::max(1, int(x));
++            else if (k == "kmlut")
++                kmr_lut = x != 0;
++            else if (k == "kmcrit")
++                kmr_crit = x != 0;
++            else if (k == "kmcwin")
++                kmr_cwin = delay_t(x);
++            else if (k == "kmeps")
++                kmr_eps = delay_t(x);
++            else if (k == "kmgate")
++                kmr_gate = int(x);
++            else if (k == "kmpasses")
++                kmr_passes = std::max(1, int(x));
+             else if (k == "dump")
+                 dump_file = kv.substr(eq + 1);
+             else if (k == "moveorig")
+@@ -1939,6 +2381,49 @@
+             log_info("replicate: split mode: %d nets split, %d copies; model slack worst %.3f ns\n", split_nets_made,
+                      split_copies, ctx->getDelayNS(worst_slack));
+         }
++        if (kmr_on) {
++            km_iters = kmr_iters;
++            const delay_t ws_km = worst_slack;
++            for (int pass = 1; pass <= kmr_passes && int(done.size()) < max_copies; pass++) {
++                const delay_t ws_pass = worst_slack;
++                const size_t first = done.size();
++                const auto m_root = root_of, m_net = net_root;
++                const auto m_copies = copies_of;
++                const int acc0 = km_accepted, cop0 = km_copies;
++                int made = kmr_pass(pass, done, n_ff, n_lut, considered);
++                if (made == 0)
++                    break;
++                const delay_t ws_end = worst_slack;
++                const bool kept = kmr_gate >= 3 || ws_end >= ws_pass + kmr_eps;
++                if (!kept) {
++                    while (done.size() > first) {
++                        const Done &d = done.back();
++                        (d.is_ff ? n_ff : n_lut)--;
++                        n_pair -= d.copy2 != IdString();
++                        undo(d);
++                        done.pop_back();
++                    }
++                    root_of = m_root;
++                    net_root = m_net;
++                    copies_of = m_copies;
++                    km_accepted = acc0;
++                    km_copies = cop0;
++                    km_pass_undone++;
++                    analyse();
++                }
++                log_info("replicate: k-means pass %d: %d nets split, model worst slack %.3f -> %.3f ns: %s\n", pass,
++                         made, ctx->getDelayNS(ws_pass), ctx->getDelayNS(ws_end), kept ? "kept" : "taken back");
++                if (!kept)
++                    break;
++            }
++            km_iters = 12;
++            log_info("replicate: k-means mode (gate %d): %d candidates, %d splits timed, best split raises the design "
++                     "worst slack for %d / lowers it for %d / raises the net's own for %d; %d kept (%d copies), %d "
++                     "not kept by the gate, %d splits not legal, %d passes taken back; model worst slack %.3f -> "
++                     "%.3f ns\n",
++                     kmr_gate, km_cands, km_trials, km_wns_up, km_wns_down, km_local_up, km_accepted, km_copies,
++                     km_rej_gate, km_rej_legal, km_pass_undone, ctx->getDelayNS(ws_km), ctx->getDelayNS(worst_slack));
++        }
+         for (int round = 1; cc_on && round <= cc_rounds && !stop && int(done.size()) < max_copies; round++) {
+             size_t first = done.size();
+             int made = cc_round(done, n_ff, n_lut, considered);

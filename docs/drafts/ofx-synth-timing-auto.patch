@@ -1,0 +1,349 @@
+Draft (synth-gap round 2, docs/wip/synth-gap.md section 7): synth_depth = "auto" maps with the timing mapping and keeps it
+when the depth model (ofx/depth_model.py) puts the mean of its 50 worst endpoints > 0.05 ns earlier than the mapping auto
+chose before; otherwise one extra yosys run with that mapping. Applies with patch -p1 on top of the committed opt-in
+(synth_depth = "timing"). NOT adopted: the product check fails on rv_big (-1.3 %); tested in build/sgsh/ofxn.
+
+diff -ruN a/ofx/cli.py b/ofx/cli.py
+--- a/ofx/cli.py	2026-11-11 19:53:51.158266732 -0500
++++ b/ofx/cli.py	2026-11-11 19:53:51.163257884 -0500
+@@ -228,17 +228,32 @@
+             runner.run(cmd + ["--stop-after", "yosys"] + ([] if dry else ["--run"]) + rtl, env={**env_for(proj), **npe})
+             net = None if dry else defaults.netlist_info(out / f"{proj.top}.json", proj.top)
+             if dry and dp.get("synth_fallback") is not None:
+-                print("ofx: synth_depth: auto (kept on netlists with block RAM and, with DSP48E1, only with dsp_pipeline; "
+-                      "decided after synthesis)")
+-            redo, why = defaults.synth_redo(dp, net["types"]) if net else (None, None)
+-            if why:
++                print("ofx: synth_depth: auto (timing mapping, then the depth mapping on netlists with block RAM and, "
++                      "with DSP48E1, only with dsp_pipeline, else the stock mapping; the depth model keeps one; decided "
++                      "after synthesis)")
++            other, name = defaults.synth_redo(dp, net["types"]) if net else (None, None)
++            if other is not None:
++                js, log = out / f"{proj.top}.json", out / "yosys.log"
++                tjs, tlog = out / f"{proj.top}.timing.json", out / "yosys.timing.log"
++                js.replace(tjs)
++                if log.exists():
++                    log.replace(tlog)
++                ocmd = with_synth(cmd, other)
++                runner.run(ocmd + ["--stop-after", "yosys", "--run"] + rtl, env={**env_for(proj), **npe})
++                keep, why = defaults.synth_gate(tjs, js, proj.top, name)
+                 print(f"ofx: {why}")
+-            if redo is not None:
+-                cmd = with_synth(cmd, redo)
+-                dp = {**dp, "synth": redo or None, "synth_redo": why}
+-                (out / f"{proj.top}.json").unlink()
+-                runner.run(cmd + ["--stop-after", "yosys", "--run"] + rtl, env={**env_for(proj), **npe})
+-                net = defaults.netlist_info(out / f"{proj.top}.json", proj.top)
++                if keep:
++                    js.replace(out / f"{proj.top}.{name}.json")
++                    if log.exists():
++                        log.replace(out / f"yosys.{name}.log")
++                    tjs.replace(js)
++                    if tlog.exists():
++                        tlog.replace(log)
++                    dp = {**dp, "synth_gate": why}
++                else:
++                    cmd = ocmd
++                    dp = {**dp, "synth": other or None, "synth_redo": why, "synth_gate": why}
++                net = defaults.netlist_info(js, proj.top)
+         dec = defaults.decide(dp, net)
+         for w in dec["why"]:
+             print(f"ofx: {w}")
+diff -ruN a/ofx/defaults.py b/ofx/defaults.py
+--- a/ofx/defaults.py	2026-11-11 19:53:51.158004940 -0500
++++ b/ofx/defaults.py	2026-11-11 19:53:51.161716835 -0500
+@@ -78,7 +78,15 @@
+         # the cb_all2 placement (3 seeds, paired): rv_soc +16.3 %, rv_mul +9.0 %, bram +0.7 %, rv_big with
+         # dsp_pipeline +7.7 % (without it -4.7 %), hft_tick -2.0 %. "auto" keeps it only on netlists with block RAM
+         # and without DSP48E1 unless dsp_pipeline is on (synth_redo, decided after synthesis); true / false force it;
+-        # docs/wip/synth-depth-adopt.md
++
++
++
++
++
++
++
++
++
+         "synth_depth": "auto",
+     },
+     "all_off": {
+@@ -123,6 +131,9 @@
+                           "xilinx_srl -fixed -minlen 3",
+                           "techmap -map +/xilinx/lut_map.v -map +/xilinx/cells_map.v -D LUT_WIDTH=6",
+                           "xilinx_dffopt", "opt_lut_ins -tech xilinx"],
++
++
++    "synth_gate_ns": 0.05,
+     # default-on options whose plugin an older install lacks: off with a note instead of an error
+     "default_plugins": {"dsp_init": "xilinx_dsp_init.so", "clkbuf_keep_buffer_inputs": "clkbufmap_gapfix.stock-names"},
+     # default-on nextpnr options an older install's nextpnr lacks: off with a note instead of an error
+@@ -285,10 +296,14 @@
+     if missing:
+         raise DefaultsError(f"yosys plugins missing in the toolchain: {missing}")
+     out["synth"] = synth
+-    # synth_depth = "auto": the depth mapping is kept only where it was measured to help (synth_redo); otherwise the
+-    # netlist is synthesized again with this script, today's default (cli.py, after the yosys stage)
++
++
++
+     out["synth_fallback"] = None
++    out["synth_depth_alt"] = None
+     if opts["synth_depth"] == "auto":
++        out["synth"] = synth_script(dict(opts, synth_depth="timing"), xdc, plugins)[0]
++        out["synth_depth_alt"] = synth
+         out["synth_fallback"] = synth_script(dict(opts, synth_depth=False), xdc, plugins)[0] or ""
+     out["nextpnr_args"] = nextpnr_args(opts)
+     cal = tc / CONFIG["cal_chipdb"].format(fabric=proj.device["fabric"])
+@@ -324,22 +339,37 @@
+ 
+ 
+ def synth_redo(p, types):
+-    """synth_depth = "auto" after the yosys stage: (script to synthesize again with, or None; why). The script ""
+-    is the plain synth_xilinx (build_openxc7.py's default). Kept when the netlist has block RAM (the gain is the LUT
+-    cone behind the RAM outputs: rv_soc +16.3 %, rv_mul +9.0 %, bram +0.7 %) and no DSP48E1, or DSP48E1 with
+-    dsp_pipeline (rv_big +7.7 % over dsp_pipeline alone; without it -4.7 %: the unpipelined multiplier stays the
+-    critical path). Without block RAM nothing measured gains (hft_tick: wide compares on carry chains, the logic
+-    depth of the worst paths does not change, Fmax -1.8 %), so those netlists keep the stock mapping."""
++    """synth_depth = "auto" after the yosys stage of the timing mapping: (script of the mapping it is compared with,
++    its name), or (None, None) when there is no choice to make. The script "" is the plain synth_xilinx
++    (build_openxc7.py's default). That mapping is the one "auto" used before the timing mapping existed: the depth
++    mapping on netlists with block RAM and no DSP48E1, or DSP48E1 with dsp_pipeline (rv_soc +16.3 %, rv_mul +9.0 %,
++    bram +0.7 %, rv_big +7.7 % over dsp_pipeline alone, -4.7 % without it), else the stock mapping (hft_tick -2.0 %
++    with the depth mapping)."""
+     if p.get("synth_fallback") is None:
+         return None, None
+     ram = any(t in types for t in ("RAMB36E1", "RAMB18E1"))
+     dsp = "DSP48E1" in types
+-    if not ram:
+-        return p["synth_fallback"], "synth_depth: auto, no block RAM in the netlist: synthesized again with the stock LUT mapping"
+-    if dsp and not p["options"]["dsp_pipeline"]:
+-        return p["synth_fallback"], ("synth_depth: auto, the netlist has DSP48E1 and dsp_pipeline is off: "
+-                                     "synthesized again with the stock LUT mapping (dsp_pipeline = true keeps it)")
+-    return None, "synth_depth: auto, on (block RAM" + (", DSP48E1 with dsp_pipeline)" if dsp else ", no DSP48E1)")
++    if ram and (not dsp or p["options"]["dsp_pipeline"]):
++        return p["synth_depth_alt"], "depth"
++    return p["synth_fallback"], "stock"
++
++
++def synth_gate(timing_json, other_json, top, other):
++    """synth_depth = "auto": (keep the timing netlist, why). Kept when the depth model (depth_model.py) puts the mean
++    arrival of its 50 worst endpoints more than synth_gate_ns earlier than the other netlist's. Measured (Vivado timer,
++    3 seeds paired, docs/wip/synth-gap.md): every design where the model gains gains (rv_soc, rv_mul, rv_big, hft_tick,
++    aes, axi_xbar, serv, sha512: +1.4 to +27.0 %); bram, where the model is unchanged (0.00 ns: its worst paths are
++    one LUT and a carry chain behind the RAM either way), is -0.3 % with the timing mapping and keeps the depth one."""
++    from . import depth_model
++    try:
++        t, o = depth_model.worst_mean(timing_json, top), depth_model.worst_mean(other_json, top)
++    except Exception as e:
++        return False, f"synth_depth: auto, depth model failed ({e}): the {other} mapping is kept"
++    if t is None or o is None:
++        return False, f"synth_depth: auto, no register endpoints: the {other} mapping is kept"
++    keep = t < o - CONFIG["synth_gate_ns"]
++    return keep, (f"synth_depth: auto, depth model (mean of the 50 worst endpoints) timing {t:.2f} ns, {other} {o:.2f} ns: "
++                  + ("the timing mapping is kept" if keep else f"the {other} mapping is kept"))
+ 
+ 
+ def netlist_info(json_file, top):
+diff -ruN a/ofx/depth_model.py b/ofx/depth_model.py
+--- a/ofx/depth_model.py	1969-12-31 19:00:00.000000000 -0500
++++ b/ofx/depth_model.py	2026-11-11 19:53:51.160380400 -0500
+@@ -0,0 +1,197 @@
++"""Placement-free depth model of a yosys JSON netlist (a copy of flow/synth_depth.py's analyse / summary, kept
++self-contained for ofx): the arrival time of every register / hard-block input from the cell arcs below plus a
++fixed figure per net. A ranking model, not an Fmax. Used by synth_depth = "auto" to decide between two mappings."""
++import json
++import re
++import statistics
++import sys
++import threading
++from pathlib import Path
++
++MODEL = {"net": 0.50, "lut": 0.124, "muxf": 0.25, "carry_in": 0.50, "carry_ci_co": 0.114, "carry_ci_o": 0.33,
++         "ff_q": 0.456, "ram_q": 2.454, "ram_q_reg": 0.882, "lutram_q": 1.30, "lutram_a": 0.124, "srl_q": 1.5,
++         "dsp_ab_p": 3.84, "dsp_pcin_p": 1.52, "dsp_c_p": 1.60, "dsp_q_p": 0.43, "dsp_q_m": 1.70, "dsp_q_ab": 4.0}
++LUT_RE = re.compile(r"^(LUT[1-6]|INV)$")
++FF_RE = re.compile(r"^(FD[RSCP]E(_1)?|LD[CP]E)$")
++LUTRAM_RE = re.compile(r"^(RAM\d+[MX]\d*[SD]?(_1)?|RAM[DS]\d+(E)?)$")
++SRL_RE = re.compile(r"^SRL(C32E|16E)$")
++RAMB_RE = re.compile(r"^RAMB(18|36)E1$")
++
++
++def pint(v, default=0):
++    if isinstance(v, int):
++        return v
++    if isinstance(v, str) and v and set(v) <= set("01"):
++        return int(v, 2)
++    try:
++        return int(v)
++    except (TypeError, ValueError):
++        return default
++
++
++def top_module(js, top=None):
++    mods = json.loads(Path(js).read_text())["modules"]
++    if top and top in mods:
++        return mods[top]
++    for m in mods.values():
++        if pint(m.get("attributes", {}).get("top", 0)):
++            return m
++    return max(mods.values(), key=lambda m: len(m.get("cells", {})))
++
++
++def endpoints(m):
++    M = MODEL
++    cells = m["cells"]
++    driver = {}
++    for name, c in cells.items():
++        dirs = c.get("port_directions", {})
++        for p, bits in c["connections"].items():
++            if dirs.get(p) == "output":
++                for i, b in enumerate(bits):
++                    if isinstance(b, int):
++                        driver[b] = (name, p, i)
++    memo = {}
++    zero = (0.0, 0)
++
++    def best(c, ports):
++        r = None
++        for p in ports:
++            for b in c["connections"].get(p, []):
++                a = arr(b)
++                if a is not None and (r is None or a[0] > r[0]):
++                    r = a
++        return r
++
++    def add(a, d):
++        return (a[0] + d + M["net"], a[1] + 1)
++
++    def arr(bit):
++        if not isinstance(bit, int):
++            return None
++        if bit not in driver:
++            return zero
++        if bit in memo:
++            return memo[bit]
++        memo[bit] = None
++        name, port, idx = driver[bit]
++        c = cells[name]
++        t = c["type"]
++        par = c.get("parameters", {})
++        dirs = c.get("port_directions", {})
++        ins = [p for p in c["connections"] if dirs.get(p) == "input"]
++        r = None
++        if LUT_RE.match(t):
++            a = best(c, ins)
++            r = add(a, M["lut"]) if a else None
++        elif t in ("MUXF7", "MUXF8", "MUXF9"):
++            a = best(c, ins)
++            r = (a[0] + M["muxf"], a[1] + 1) if a else None
++        elif t == "CARRY4":
++            cand = []
++            ci = best(c, ["CI"])
++            if ci:
++                cand.append((ci[0] + (M["carry_ci_co"] if port == "CO" else M["carry_ci_o"]), ci[1] + 1))
++            cy = best(c, ["CYINIT"])
++            if cy:
++                cand.append(add(cy, M["carry_in"] + 0.03 * idx))
++            for p in ("S", "DI"):
++                bits = c["connections"].get(p, [])
++                for i in range(min(idx + 1, len(bits))):
++                    a = arr(bits[i])
++                    if a:
++                        cand.append(add(a, M["carry_in"] + 0.03 * (idx - i)))
++            r = max(cand, key=lambda x: x[0]) if cand else None
++        elif FF_RE.match(t):
++            r = (M["ff_q"] + M["net"], 1)
++        elif RAMB_RE.match(t):
++            reg = pint(par.get("DOA_REG" if port.startswith(("DOA", "DOPA")) else "DOB_REG", 0))
++            r = ((M["ram_q_reg"] if reg else M["ram_q"]) + M["net"], 1)
++        elif LUTRAM_RE.match(t):
++            a = best(c, [p for p in ins if p.startswith(("A", "DPRA", "RADDR", "ADDR")) and not p.startswith("WADDR")])
++            ra = add(a, M["lutram_a"]) if a else None
++            rq = (M["lutram_q"] + M["net"], 1)
++            r = max([x for x in (ra, rq) if x], key=lambda x: x[0])
++        elif SRL_RE.match(t):
++            r = (M["srl_q"] + M["net"], 1)
++        elif t == "DSP48E1":
++            if pint(par.get("PREG", 1)) and port in ("P", "PCOUT", "CARRYOUT"):
++                r = (M["dsp_q_p"] + M["net"], 1)
++            else:
++                cand = []
++                if pint(par.get("MREG", 1)):
++                    cand.append((M["dsp_q_m"] + M["net"], 1))
++                else:
++                    for p, reg in (("A", "AREG"), ("B", "BREG")):
++                        if pint(par.get(reg, 1)):
++                            cand.append((M["dsp_q_ab"] + M["net"], 1))
++                        else:
++                            a = best(c, [p])
++                            if a:
++                                cand.append(add(a, M["dsp_ab_p"]))
++                if not pint(par.get("CREG", 1)):
++                    a = best(c, ["C"])
++                    if a:
++                        cand.append(add(a, M["dsp_c_p"]))
++                a = best(c, ["PCIN"])
++                if a:
++                    cand.append((a[0] + M["dsp_pcin_p"], a[1] + 1))
++                r = max(cand, key=lambda x: x[0]) if cand else None
++        elif t in ("IBUF", "BUFG", "OBUF", "BUFGCTRL"):
++            r = None
++        else:
++            r = (M["ff_q"] + M["net"], 1)
++        memo[bit] = r
++        return r
++
++    ends = []
++    for name, c in cells.items():
++        t = c["type"]
++        dirs = c.get("port_directions", {})
++        par = c.get("parameters", {})
++        if FF_RE.match(t):
++            pins = [p for p in ("D", "CE", "R", "S") if p in c["connections"]]
++        elif RAMB_RE.match(t) or LUTRAM_RE.match(t) or SRL_RE.match(t):
++            pins = [p for p in c["connections"] if dirs.get(p) == "input" and "CLK" not in p and p not in ("C", "WCLK")]
++            if LUTRAM_RE.match(t):
++                pins = [p for p in pins if p.startswith(("D", "WE", "WADDR", "ADDRD", "A"))]
++        elif t == "DSP48E1":
++            pins = []
++            for p, reg in (("A", "AREG"), ("B", "BREG"), ("C", "CREG")):
++                if pint(par.get(reg, 1)) or (p != "C" and pint(par.get("MREG", 1))):
++                    pins.append(p)
++            if pint(par.get("PREG", 1)) and not pins:
++                pins = ["A", "B", "C", "PCIN"]
++        else:
++            continue
++        for p in pins:
++            for b in c["connections"].get(p, []):
++                a = arr(b)
++                if a and a[1] > 0:
++                    ends.append(a[0])
++    return ends
++
++
++def worst_mean(js, top=None, n=50):
++    """Mean model arrival (ns) of the n worst endpoints, or None when the netlist has none. Runs in a thread with a
++    large stack: the arrival recursion is as deep as the longest combinational path."""
++    res = {}
++
++    def work():
++        try:
++            res["ends"] = sorted(endpoints(top_module(js, top)), reverse=True)[:n]
++        except Exception as e:
++            res["error"] = e
++
++    old, old_stack = sys.getrecursionlimit(), threading.stack_size()
++    sys.setrecursionlimit(max(old, 1000000))
++    threading.stack_size(512 * 1024 * 1024)
++    try:
++        t = threading.Thread(target=work)
++        t.start()
++        t.join()
++    finally:
++        threading.stack_size(old_stack)
++        sys.setrecursionlimit(old)
++    if "error" in res:
++        raise res["error"]
++    return statistics.mean(res["ends"]) if res["ends"] else None

@@ -13,6 +13,7 @@ CONFIG = {
     "bambu": ROOT / "toolchain" / "bambu" / "install" / "bin" / "bambu",
     "path_extra": [ROOT / "toolchain" / "oss-cad-suite" / "bin"],
     "out_dir": "hls",
+    "clang_override": "+-ffp-eval-method=source",
     "clock_ns": 10.0,
     "devices": {"artix7": "xc7a100t-1csg324", "spartan7": "xc7a100t-1csg324", "zynq7": "xc7z020-1clg484",
                 "kintex7": "xc7z045-2ffg900"},
@@ -22,7 +23,10 @@ CONFIG = {
     "keys": {"top", "sources", "testbench", "clock_ns", "device", "args", "include"},
     "c_exts": (".c", ".cc", ".cpp", ".cxx"),
     "module_re": r"^\s*module\s+\\?(\w+)",
-    "cycles_re": r"(?:Total cycles|cycles)\s*[:=]?\s*(\d+)",
+    "guard_re": r"^(\s*`(?:ifndef|define)\s+)_(\w+_DEFINED)\b",
+    "libtech": "panda_libtech.v",
+    "init_re": r'"([\w.\-]+\.(?:mem|dat|hex))"',
+    "cycles_re": r"Average execution\s*:\s*(\d+)\s*cycles",
 }
 
 
@@ -37,7 +41,12 @@ def bambu():
 
 def env():
     e = dict(os.environ)
-    e["PATH"] = os.pathsep.join([str(p) for p in CONFIG["path_extra"]] + [e.get("PATH", "")])
+    home = bambu().resolve().parent.parent
+    extra = [str(home / "bin")] + [str(p) for p in CONFIG["path_extra"]]
+    e["PATH"] = os.pathsep.join(extra + [e.get("PATH", "")])
+    e.setdefault("BAMBU_HLS", str(home))
+    e.setdefault("BAMBU_HLS_BACKEND_PATH", os.pathsep.join(str(p) for p in CONFIG["path_extra"]))
+    e.setdefault("CCC_OVERRIDE_OPTIONS", CONFIG["clang_override"])
     return e
 
 
@@ -90,8 +99,8 @@ def key(k):
         h.update(str(f).encode())
         h.update(Path(f).read_bytes())
     b = bambu()
-    extra = {"top": k["top"], "clock_ns": k["clock_ns"], "device": k["device"], "args": CONFIG["args"] + k["args"],
-             "bambu": str(b), "bambu_size": b.stat().st_size if b.exists() else None}
+    extra = {"rtl_format": 4, "top": k["top"], "clock_ns": k["clock_ns"], "device": k["device"],
+             "args": CONFIG["args"] + k["args"], "bambu": str(b), "bambu_size": b.stat().st_size if b.exists() else None}
     h.update(json.dumps(extra, sort_keys=True).encode())
     return h.hexdigest()[:16]
 
@@ -110,13 +119,40 @@ def command(k, tb=None):
 
 def prefix_modules(text, top):
     """Bambu names its library modules generically (register_STD, ADD_EXPR_FU, ...): prefix every module but the
-    top with '<top>__' so that two kernels, or a kernel and the user's RTL, can share a build."""
+    top with '<top>__' so that two kernels, or a kernel and the user's RTL, can share a build. The library wraps
+    each module in an include guard (`ifndef _<module>_DEFINED); the guard macro gets the prefix too, or the second
+    kernel read by the same yosys run would lose every library module it shares with the first."""
+    text = re.sub(CONFIG["guard_re"], rf"\g<1>_{top}__\g<2>", text, flags=re.M)
     mods = [m for m in re.findall(CONFIG["module_re"], text, re.M) if m != top]
     if not mods:
         return text
     alt = "|".join(sorted((re.escape(m) for m in set(mods)), key=len, reverse=True))
     text = re.sub(rf"^(\s*module\s+)({alt})\b", rf"\g<1>{top}__\g<2>", text, flags=re.M)
     return re.sub(rf"^(\s*)({alt})(\s*(?:#|\\?[A-Za-z_]))", rf"\g<1>{top}__\g<2>\g<3>", text, flags=re.M)
+
+
+def collect(work, top, out):
+    """Bambu's RTL as one file: <top>.v and the library modules it uses (panda_libtech.v), modules prefixed, and
+    the memory initialisation files it names (ROMs of constant arrays, "array_<n>.mem") copied next to `out` and
+    referenced by absolute path. A name with no file is a module's default parameter (yosys elaborates the default
+    too): it gets a one-word placeholder."""
+    text = "".join((work / f).read_text() + "\n" for f in (f"{top}.v", CONFIG["libtech"]) if (work / f).exists())
+    text = prefix_modules(text, top)
+    out = Path(out).resolve()
+    out.parent.mkdir(parents=True, exist_ok=True)
+
+    def init_file(m):
+        src = work / m.group(1)
+        dst = out.parent / f"{out.stem}_{src.name}"
+        if src.is_file():
+            dst.write_bytes(src.read_bytes())
+        else:
+            dst.write_text("0\n")
+        return f'"{dst}"'
+
+    text = re.sub(CONFIG["init_re"], init_file, text)
+    out.write_text(text)
+    return out
 
 
 def run_bambu(k, work, cmd, log):
@@ -159,7 +195,7 @@ def generate(proj, out_dir, dry):
         if rc != 0 or not gen.exists():
             sys.stdout.write("".join(log.read_text(errors="replace").splitlines(True)[-30:]))
             raise HlsError(f"Bambu failed for {k['top']} (exit {rc}), see {log}")
-        out.write_text(prefix_modules(gen.read_text(), k["top"]))
+        collect(work, k["top"], out)
     if not dry:
         seen = {}
         for o in outs:

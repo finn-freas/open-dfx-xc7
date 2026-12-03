@@ -38,7 +38,8 @@ CONFIG = {
     "vivado_checks": ("no_clock", "constant_clock", "pulse_width_clock", "unconstrained_internal_endpoints",
                       "no_input_delay", "no_output_delay", "multiple_clock", "generated_clocks", "loops",
                       "partial_input_delay", "partial_output_delay", "latch_loops"),
-    "ofx_checks": ("ignored_constraints", "unrelated_clocks", "async_pins_untimed", "sequential_cells_untimed"),
+    "ofx_checks": ("ignored_constraints", "unrelated_clocks", "clock_crossings_not_signed_off",
+                   "async_pins_untimed", "sequential_cells_untimed"),
     "clock_pins": ("C", "CLK", "CLKARDCLK", "CLKBWRCLK", "CLKARDCLKL", "CLKARDCLKU", "CLKBWRCLKL", "CLKBWRCLKU"),
     "clock_buffers": {"IBUF": ("I", "O"), "IBUFG": ("I", "O"), "BUFG": ("I", "O"), "BUFGCTRL": ("I0", "O"),
                       "BUFH": ("I", "O"), "BUFHCE": ("I", "O")},
@@ -574,6 +575,10 @@ def check_timing(d, rep, eps, names):
     rows["unrelated_clocks"] = (len(unrel), "clock pairs with paths but no common primary and no exception "
                                 "(Vivado times these as 'Timed (unsafe)'; nextpnr only with -o vivado-timing)",
                                 [f"{a} -> {b}" for a, b in unrel])
+    xpairs = unsigned_pairs(d)
+    rows["clock_crossings_not_signed_off"] = (len(xpairs), "clock pairs whose setup and hold nextpnr does not sign "
+                                              "off (clock insertion through an MMCM / PLL or between clock buffers "
+                                              "not modelled)", xpairs)
     timed_pins = {pin(e) for e in eps if "setup" in e}
     nl_ = netlist(str(d))
     apins = [p for p in async_pins(d) if nl_ is None or
@@ -585,6 +590,16 @@ def check_timing(d, rep, eps, names):
                                         "or path start (SRL16E/SRLC32E have timing arcs only with -o vivado-timing)",
                                         silent)
     return [(k, *rows[k]) for k in CONFIG["vivado_checks"] + CONFIG["ofx_checks"]]
+
+
+def unsigned_pairs(d):
+    """The clock pairs (launch -> capture) whose setup or hold slack line says NOT SIGNED OFF, once each."""
+    out = []
+    for u in reports.crossings(d)[2]:
+        pair = u.split(": NOT SIGNED OFF", 1)[0].split(" ", 1)[1]
+        if pair not in out:
+            out.append(pair)
+    return out
 
 
 def async_pins(d):
@@ -928,6 +943,13 @@ def print_one(d, args):
         bad = reports.print_timing([Path(d)])
         print("   per-endpoint slack, hold and N worst paths need nextpnr with --report-paths "
               "(docs/drafts/nextpnr-timing-report.patch; ofx.toml [timing] nextpnr/report_paths)")
+        xpairs = unsigned_pairs(d)
+        print("\ncheck_timing (the rows the log alone gives)")
+        print("------------")
+        print(f"  checking clock_crossings_not_signed_off ({len(xpairs)}) [ofx]: clock pairs whose setup and hold "
+              "nextpnr does not sign off (clock insertion through an MMCM / PLL or between clock buffers not modelled)")
+        for it in xpairs[:args.list]:
+            print(f"       {it}")
         return bad
     print("   timer: nextpnr (one corner, the chipdb's delays); hold and pulse width are always reported")
     names = clock_names(rep)

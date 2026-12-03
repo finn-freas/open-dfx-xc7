@@ -6,6 +6,7 @@ from pathlib import Path
 CONFIG = {
     "cells": Path(__file__).resolve().parent.parent / "toolchain/oss-cad-suite/share/yosys/xilinx/cells_xtra.v",
     "prims": ("GTPE2_CHANNEL", "GTPE2_COMMON", "PCIE_2_1"),
+    "tie_unconnected": ("GTPE2_CHANNEL", "GTPE2_COMMON"),
 }
 
 
@@ -41,7 +42,7 @@ def main():
     path = Path(sys.argv[1])
     d = json.loads(path.read_text())
     src = CONFIG["cells"].read_text()
-    table, added = {}, 0
+    table, added, tied = {}, 0, 0
     for mod in d.get("modules", {}).values():
         for cell in mod.get("cells", {}).values():
             t = cell.get("type")
@@ -54,9 +55,18 @@ def main():
                 if n not in params:
                     params[n] = v
                     added += 1
+            if t in CONFIG["tie_unconnected"]:
+                conn = cell.get("connections", {})
+                for n in table[t]:
+                    m = re.fullmatch(r"IS_(\w+)_INVERTED", n)
+                    if m and not any(isinstance(b, int) or b in ("0", "1") for b in conn.get(m.group(1), [])):
+                        if params.get(n) != "1":
+                            params[n] = "1"
+                            tied += 1
     if table:
         path.write_text(json.dumps(d, indent=2) + "\n")
-    print(f"gt_json_defaults: {sum(1 for _ in table)} primitive type(s), {added} parameter(s) added")
+    print(f"gt_json_defaults: {sum(1 for _ in table)} primitive type(s), {added} parameter(s) added, "
+          f"{tied} unconnected clock pin inversion(s) set")
 
 
 if __name__ == "__main__":

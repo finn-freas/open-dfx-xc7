@@ -8,9 +8,16 @@ CACHE="${OFX_CACHE:-$HOME/ofx-test/cache}"
 WORK="${WORK:-$HOME/ofx-test/regress}"
 JOBS="${OFX_JOBS:-2}"
 DEVICES="${OFX_DEVICES:-xc7a50t}"
-STAGES="${STAGES:-install series noop defaults ofx cli smoke smoke_rvpr identity revalidate}"
+STAGES="${STAGES:-install series noop defaults dsp ofx cli smoke smoke_rvpr identity revalidate}"
+DSP_OLD_REV="${DSP_OLD_REV:-617ab84}"
+PREV_RELEASE_REV="${PREV_RELEASE_REV:-80c2e09}"
+CTL2D_OLD_REV="${CTL2D_OLD_REV:-$PREV_RELEASE_REV}"
+GATE_OLD_REV="${GATE_OLD_REV:-$PREV_RELEASE_REV}"
 CLI_FLAT="${CLI_FLAT:-blinky_a50 blinky_b3 blinky_cma7 vhdl_blinky vhdl_mixed}"
-CLI_DFX="${CLI_DFX:-rv_pr dfx_a50 dfxpp_a50 dfx_vhdl}"
+CLI_DFX="${CLI_DFX:-rv_pr dfx_a50 dfxpp_a50 dfx_vhdl dfx_rvm dfxppt_a50}"
+CLI_DFX_SEED="${CLI_DFX_SEED:-dfx_a50:3}"
+CLI_EQUIV="${CLI_EQUIV:-vhdl_blinky}"
+CLI_EQUIV_BRAM="${CLI_EQUIV_BRAM:-axi_xbar}"
 OFX_BOARD="${OFX_BOARD:-arty-a7-35t}"
 REVAL_DESIGNS="${REVAL_DESIGNS:-rv_pr rv_b rv_c rv2 rv_ppa rv_ppt rv_m}"
 NATIVE_DESIGNS="${NATIVE_DESIGNS:-rv_pr rv_b rv_c rv2 rv_ppa rv_ppt}"
@@ -21,6 +28,8 @@ ID_DESIGN="${ID_DESIGN:-rv_pr}"
 ID_VARIANT="${ID_VARIANT:-router}"
 ID_RMS="${ID_RMS:-xor andn}"
 EXPECTED_FASM="${EXPECTED_FASM:-+CFG_CENTER_MID_X46Y32.ICAP.IN_USE}"
+NIGHTLY_SKIP="${NIGHTLY_SKIP:-0040-xilinx-gen-imports-the-CARRY4-DI-O-CO-timing-arcs.patch}"
+NIGHTLY_DEV="${NIGHTLY_DEV:-xc7a50t}"
 FORMAL_MEM_KB="${FORMAL_MEM_KB:-3000000}"
 MAX_NEXTPNR="${OFX_MAX_NEXTPNR:-2}"
 DRY_RUN=1
@@ -32,15 +41,27 @@ usage: release_regress.sh [--run] [--prefix DIR] [--cache DIR] [--work DIR] [--s
 Release regression for the ofx toolchain built from install/patches:
   install     install/install.sh into the prefix (cached steps are skipped)
   series      the nextpnr, yosys and openFPGALoader series apply with git am on the pinned revs; tree = TREE
-  noop        install/noop_check.py on $NOOP_DESIGNS: the release nextpnr on each recorded netlist against the
-              variant's .frames (the older variants router/replay/rtkeep predate patches 0004/0007, which change
-              pblock designs on purpose; those designs are covered by revalidate and identity)
+  noop        the stock chipdb generated without $NIGHTLY_SKIP
+              is the openXC7 nightly's (sources.toml [chipdb-sha256-nightly]; the release stock chipdb differs from
+              it by that patch's carry DI timing arcs, on purpose); then install/noop_check.py on $NOOP_DESIGNS:
+              the release nextpnr with that nightly chipdb on each recorded netlist against the variant's .frames
+              (the older variants router/replay/rtkeep predate patches 0004/0007, which change pblock designs on
+              purpose; those designs are covered by revalidate and identity)
   defaults    install/defaults_noop.py: the ofx default-on options are no-ops on designs they must not change,
               and all options off is the plain flow
+  dsp         dsp_pipeline (default on): flow/dsp_pipeline_check.py on 29 corner cases (wide_const is simulation-
+              only), flow/dsp_mul_lockstep.py (rv_mul, rv_big product netlists off vs on, MUL firmware; this tree's
+              ofx/defaults.py, the prefix's yosys and plugins, netlists made afresh in the stage's work), and
+              install/dsp_default_rebuild.sh (a DSP project built with $DSP_OLD_REV is rebuilt with this tree)
   ofx         bin/ofx new $OFX_BOARD + ofx build --run, with the release defaults and with every option off
   cli         the ofx CLI end to end in a copy of the repo linked to the prefix: on $CLI_FLAT
-              build --run, timing, drc, power, report, program (dry run); on $CLI_DFX dfx build --run,
-              dfx verify --run (0 FAIL), timing --dfx, dfx load (dry run)
+              build --run, timing, drc, power, report, program (dry run), on $CLI_EQUIV also
+              check equiv --from synth --negctl --run (RTL vs netlist, EQY); on $CLI_EQUIV_BRAM build --run and
+              check equiv --from all --negctl --run (block RAM: both negative controls, the INIT one and the
+              hard-cell pin one, must be detected in each mode); flow/dfx_select_test.py (the dfx
+              candidate choice: fastest timing-clean build, on crafted builds); on $CLI_DFX dfx build --run,
+              dfx verify --run (0 FAIL), timing --dfx, dfx load (dry run); on $CLI_DFX_SEED (example:seed) a copy at
+              that [project] seed: dfx build --run, every nextpnr run with that seed
   smoke       install/smoke_test.sh (rv_ppt): blinky + DFX design from RTL in the prefix, native_check, .frames
   smoke_rvpr  the same for rv_pr (router)
   revalidate  install/revalidate.sh: DFX builds, pr_check STATIC IDENTICAL OUTSIDE REGION, region pips 0/0
@@ -119,7 +140,7 @@ make_gated() {
 st_install() {
     stage_cmd install bash "$HERE/install.sh" --run --prefix "$PREFIX" --cache "$CACHE" --jobs "$JOBS" --devices "$DEVICES" &&
         { [ "$DRY_RUN" = 1 ] || { grep -E 'WARNING|sha256|plugin ' "$LOGS/install.log" || true; [ -x "$REAL_NPNR" ] &&
-            ! grep -q 'differs from openXC7 nightly' "$LOGS/install.log"; }; }
+            ! grep -q 'WARNING .*chipdb.* differs from' "$LOGS/install.log"; }; }
 }
 
 series_am() {
@@ -149,8 +170,48 @@ st_series() {
     return $rc
 }
 
+nightly_chipdb() {
+    local w="$WORK/nightly" src="$CACHE/src/nextpnr" rev p want got fam=artix7
+    rev="$(awk '/^\[/ {i = ($0 == "[nextpnr]"); next} i && $1 == "rev" {gsub(/"/, "", $3); print $3; exit}' "$HERE/sources.toml")"
+    want="$(awk -v d="$NIGHTLY_DEV" '/^\[/ {i = ($0 == "[chipdb-sha256-nightly]"); next} i && $1 == d {gsub(/"/, "", $3); print $3; exit}' "$HERE/sources.toml")"
+    rm -rf "$w"
+    mkdir -p "$w"
+    git -C "$src" worktree prune
+    git -C "$src" worktree add -q --detach "$w/src" "$rev" || return 1
+    for p in "$HERE"/patches/nextpnr/[0-9]*.patch; do
+        case " $NIGHTLY_SKIP " in *" ${p##*/} "*) echo "skipped ${p##*/}"; continue ;; esac
+        git -C "$w/src" apply --whitespace=nowarn "$p" || return 1
+    done
+    env PYTHONDONTWRITEBYTECODE=1 "$PREFIX/env/bin/python3" "$w/src/himbaechel/uarch/xilinx/gen/xilinx_gen.py" \
+        --xray "$CACHE/src/prjxray-db/$fam" --device "$NIGHTLY_DEV" --metadata "$CACHE/src/nextpnr-xilinx-meta/$fam" \
+        --bba "$w/chipdb.bba" > "$w/gen.log" 2>&1 || return 1
+    "$PREFIX/bin/bbasm" --le "$w/chipdb.bba" "$w/chipdb-$NIGHTLY_DEV.bin" || return 1
+    rm -f "$w/chipdb.bba"
+    git -C "$src" worktree remove --force "$w/src"
+    got="$(sha256sum "$w/chipdb-$NIGHTLY_DEV.bin" | cut -d' ' -f1)"
+    if [ -n "$want" ] && [ "$got" = "$want" ]; then
+        echo "PASS the stock chipdb without $NIGHTLY_SKIP is the openXC7 nightly's: sha256 $got"
+    else
+        echo "FAIL the stock chipdb without $NIGHTLY_SKIP: sha256 $got, the nightly's is ${want:-not in sources.toml}"
+        return 1
+    fi
+}
+
+fresh_work() {
+    [ "$DRY_RUN" = 1 ] || [ "${REGRESS_KEEP_WORK:-0}" = 1 ] || [ ! -e "$1" ] && return 0
+    rm -rf "${1:?}.prev" && mv "$1" "$1.prev" && echo "   moved the previous run's $1 to $1.prev"
+}
+
 st_noop() {
-    stage_cmd noop python3 "$HERE/noop_check.py" --run --candidate "$NPNR" --candidate-chipdb "$CHIPDB" \
+    if [ "$DRY_RUN" = 1 ]; then
+        echo "[dry] $WORK/nightly/chipdb-$NIGHTLY_DEV.bin: the generator without $NIGHTLY_SKIP, sha256 = [chipdb-sha256-nightly]"
+    else
+        nightly_chipdb > "$LOGS/noop_nightly.log" 2>&1 || { cat "$LOGS/noop_nightly.log"; return 1; }
+        tail -1 "$LOGS/noop_nightly.log"
+    fi
+    fresh_work "$WORK/noop"
+    stage_cmd noop python3 "$HERE/noop_check.py" --run --candidate "$NPNR" \
+        --candidate-chipdb "$WORK/nightly/chipdb-$NIGHTLY_DEV.bin" \
         --candidate-db "$DB" --out "$WORK/noop" --only $NOOP_DESIGNS
     local rc=$?
     [ "$DRY_RUN" = 1 ] || tail -1 "$LOGS/noop.log"
@@ -158,14 +219,43 @@ st_noop() {
 }
 
 st_defaults() {
+    fresh_work "$WORK/defaults"
     stage_cmd defaults env OFX_PREFIX="$PREFIX" OFX_MAX_NEXTPNR="$MAX_NEXTPNR" python3 "$HERE/defaults_noop.py" --run --prefix "$PREFIX" \
         --out "$WORK/defaults"
     local rc=$?
     [ "$DRY_RUN" = 1 ] || grep -E '^(PASS|FAIL|==)' "$LOGS/defaults.log"
+    rebuild_case ctl2d ctl2d_regress.sh "$CTL2D_OLD_REV" || rc=1
+    rebuild_case synth_gate synth_gate_regress.sh "$GATE_OLD_REV" || rc=1
+    stage_cmd cal_parts python3 "$HERE/cal_parts_check.py" --prefix "$PREFIX" || rc=1
+    [ "$DRY_RUN" = 1 ] || grep -E '^(PASS|FAIL|==)' "$LOGS/cal_parts.log"
+    return $rc
+}
+
+rebuild_case() {
+    local name=$1 script=$2 old=$3 w="$WORK/defaults/$1" rc=0
+    echo "$name: old revision ${old:-?} (the last installed release)"
+    if [ "$DRY_RUN" = 1 ]; then
+        echo "[dry] git worktree of ${old:-?} in $w/old linked to $GATED; install/$script --old $w/old --new <copy of $REPO>"
+        return 0
+    fi
+    if [ -z "$old" ]; then
+        echo "FAIL $name: no old revision (PREV_RELEASE_REV unset)"
+        return 1
+    fi
+    git -C "$REPO" worktree add -q --detach "$w/old" "$old" || return 1
+    mkdir -p "$w/new"
+    cp -a "$REPO/bin" "$REPO/ofx" "$REPO/flow" "$REPO/designs" "$REPO/boards" "$REPO/VERSION" "$REPO/install" "$w/new/"
+    find "$w/new" -name __pycache__ -prune -exec rm -rf {} +
+    for r in old new; do bash "$HERE/link_repo.sh" --run --prefix "$GATED" --repo "$w/$r" > "$LOGS/${name}_link_$r.log" || rc=1; done
+    stage_cmd "$name" env -i HOME="$HOME" LANG=C.UTF-8 PATH="$CLEAN_PATH" OFX_MAX_NEXTPNR="$MAX_NEXTPNR" \
+        bash "$HERE/$script" --old "$w/old" --new "$w/new" --work "$w/work" --run || rc=1
+    grep -E '^(PASS|FAIL|==)' "$LOGS/$name.log" | cut -c1-300
+    git -C "$REPO" worktree remove --force "$w/old"
     return $rc
 }
 
 st_smoke() {
+    fresh_work "$WORK/smoke"
     stage_cmd smoke bash "$HERE/smoke_test.sh" --run --prefix "$GATED" --work "$WORK/smoke"
     local rc=$?
     [ "$DRY_RUN" = 1 ] || grep -E '^(PASS|FAIL|INFO|==)' "$LOGS/smoke.log" | cut -c1-240
@@ -173,6 +263,7 @@ st_smoke() {
 }
 
 st_smoke_rvpr() {
+    fresh_work "$WORK/smoke_rvpr"
     stage_cmd smoke_rvpr env PR_DESIGN=rv_pr PR_VARIANT=router bash "$HERE/smoke_test.sh" --run --prefix "$GATED" \
         --work "$WORK/smoke_rvpr"
     local rc=$?
@@ -181,6 +272,7 @@ st_smoke_rvpr() {
 }
 
 st_revalidate() {
+    fresh_work "$WORK/reval"
     stage_cmd revalidate env MAX_NEXTPNR="$MAX_NEXTPNR" bash "$HERE/revalidate.sh" --run --prefix "$GATED" --work "$WORK/reval" \
         --designs "$REVAL_DESIGNS"
     local rc=$?
@@ -196,6 +288,7 @@ st_identity() {
         return 0
     fi
     identity_recorded || rc=1
+    fresh_work "$w"
     mkdir -p "$w"
     cp -a "$REPO/flow" "$REPO/designs" "$w/"
     find "$w/flow" -name __pycache__ -prune -exec rm -rf {} +
@@ -239,6 +332,39 @@ PY
     return $rc
 }
 
+st_dsp() {
+    local w="$WORK/dsp" rc=0 cases
+    cases="basic_u signed_pipe wide_mixed wide_en wide_rst wide_rst1 wide_init wide_fanout init1_slice init1_in fanout
+           ab_shared enable rst_en async_rst preadd preadd_shared acc macc_c neg_edge mixed_edge two_clk two_clk_in
+           cascade2 inv_dsp clkpol_inv clkpol_neg_inv clkpol_rise xneg_inv"
+    if [ "$DRY_RUN" = 1 ]; then
+        echo "[dry] flow/dsp_pipeline_check.py --prefix $PREFIX --out $w/cases --cases <29 cases>"
+        echo "[dry] flow/dsp_mul_lockstep.py --prefix $PREFIX --out $w/lockstep (rv_mul rv_big; ofx/defaults.py of $REPO)"
+        echo "[dry] git worktree of ${DSP_OLD_REV:-?} in $w/old linked to $GATED; install/dsp_default_rebuild.sh --old $w/old --new <copy of $REPO>"
+        return 0
+    fi
+    fresh_work "$w"
+    mkdir -p "$w"
+    stage_cmd dsp_cases python3 "$REPO/flow/dsp_pipeline_check.py" --prefix "$PREFIX" --out "$w/cases" --cases $cases || rc=1
+    tail -1 "$LOGS/dsp_cases.log"
+    stage_cmd dsp_lockstep python3 "$REPO/flow/dsp_mul_lockstep.py" --prefix "$PREFIX" --out "$w/lockstep" || rc=1
+    grep -E '^(PASS|FAIL)' "$LOGS/dsp_lockstep.log" | cut -c1-300
+    if [ -z "${DSP_OLD_REV:-}" ]; then
+        echo "FAIL dsp_rebuild: DSP_OLD_REV (a commit with the previous dsp_pipeline default) is not set"
+        return 1
+    fi
+    git -C "$REPO" worktree add -q --detach "$w/old" "$DSP_OLD_REV" || return 1
+    mkdir -p "$w/new"
+    cp -a "$REPO/bin" "$REPO/ofx" "$REPO/flow" "$REPO/designs" "$REPO/boards" "$REPO/VERSION" "$REPO/install" "$w/new/"
+    find "$w/new" -name __pycache__ -prune -exec rm -rf {} +
+    for r in old new; do bash "$HERE/link_repo.sh" --run --prefix "$GATED" --repo "$w/$r" > "$LOGS/dsp_link_$r.log" || rc=1; done
+    stage_cmd dsp_rebuild env -i HOME="$HOME" LANG=C.UTF-8 PATH="$CLEAN_PATH" bash "$HERE/dsp_default_rebuild.sh" \
+        --old "$w/old" --new "$w/new" --work "$w/rebuild" --run || rc=1
+    grep -E '^(PASS|FAIL|old|new|again)' "$LOGS/dsp_rebuild.log"
+    git -C "$REPO" worktree remove --force "$w/old"
+    return $rc
+}
+
 identity_recorded() {
     python3 - "$WORK/noop/summary_${NOOP_DESIGNS// /_}.json" $IDENTITY <<'PY' | tee "$LOGS/identity.log"
 import json, sys
@@ -272,7 +398,7 @@ st_ofx() {
     in_ofx() { env -i HOME="$HOME" LANG=C.UTF-8 PATH="$CLEAN_PATH" bash -c "cd '$w' && $1"; }
     in_ofx "python3 bin/ofx new $OFX_BOARD proj/blinky" > "$LOGS/ofx_new.log" 2>&1 || rc=1
     cp -a "$w/proj/blinky" "$w/proj/blinky_off"
-    printf '\n[build]\nhardblock_timing = false\ndsp_cascade = false\ndsp_pipeline = false\nasync_reg = false\nclkbuf_keep_buffer_inputs = false\ndsp_init = false\ncarry_di_bypass = false\ncell_timing = "stub"\nplacer = "heap"\nplacer_tuning = false\n' >> "$w/proj/blinky_off/ofx.toml"
+    printf '\n[build]\nhardblock_timing = false\ndsp_cascade = false\ndsp_pipeline = false\nasync_reg = false\nclkbuf_keep_buffer_inputs = false\ndsp_init = false\ncarry_di_bypass = false\ncell_timing = "stub"\nplacer = "heap"\nplacer_tuning = false\nsynth_depth = false\ncrit_replace = false\ncrit_bel_repair = false\ncrit_reroute = false\nhold_fix = false\n' >> "$w/proj/blinky_off/ofx.toml"
     cp -a "$w/proj/blinky" "$w/proj/blinky_seeds"
     sed -i 's/^seed = 1$/seed = 1\nseeds = 2/' "$w/proj/blinky_seeds/ofx.toml"
     cp -a "$w/proj/blinky" "$w/proj/blinky_miss"
@@ -280,6 +406,56 @@ st_ofx() {
     for p in blinky blinky_off blinky_seeds; do
         stage_cmd "ofx_$p" in_ofx "python3 bin/ofx -p proj/$p build --run" || rc=1
     done
+    p=eth_xc_undecl
+    mkdir -p "$w/proj/$p/constraints"
+    grep -Ev '^\s*(set_false_path|set_max_delay|set_clock_groups|set_property\s+INTERNAL_VREF)\b' \
+        "$w/designs/eth/arty_eth/nextpnr/digilent_arty.xdc" > "$w/proj/$p/constraints/digilent_arty.xdc"
+    printf '[project]\nname = "%s"\ntop = "digilent_arty"\nboard = "%s"\nsources = ["%s", "%s"]\nconstraints = ["constraints/digilent_arty.xdc"]\nseed = 1\nseeds = 1\n' \
+        "$p" "$OFX_BOARD" "$w/designs/eth/arty_eth/VexRiscv.v" "$w/designs/eth/arty_eth/digilent_arty.v" > "$w/proj/$p/ofx.toml"
+    printf '\n[build]\nhold_fix = false\n' >> "$w/proj/$p/ofx.toml"
+    in_ofx "python3 bin/ofx -p proj/$p build --run" > "$LOGS/ofx_$p.log" 2>&1
+    in_ofx "python3 bin/ofx -p proj/$p timing" > "$LOGS/ofx_${p}_timing.log" 2>&1
+    for q in eth_xc eth_xc_hold; do
+        mkdir -p "$w/proj/$q/constraints"
+        cp "$w/designs/eth/arty_eth/nextpnr/digilent_arty.xdc" "$w/proj/$q/constraints/"
+        printf '[project]\nname = "%s"\ntop = "digilent_arty"\nboard = "%s"\nsources = ["%s", "%s"]\nconstraints = ["constraints/digilent_arty.xdc"]\nseed = 1\nseeds = 1\n' \
+            "$q" "$OFX_BOARD" "$w/designs/eth/arty_eth/VexRiscv.v" "$w/designs/eth/arty_eth/digilent_arty.v" > "$w/proj/$q/ofx.toml"
+    done
+    printf '\n[build]\nhold_fix = false\n' >> "$w/proj/eth_xc/ofx.toml"
+    printf '\n[build]\nhold_fix = true\n' >> "$w/proj/eth_xc_hold/ofx.toml"
+    for q in eth_xc eth_xc_hold; do
+        in_ofx "python3 bin/ofx -p proj/$q build --run" > "$LOGS/ofx_$q.log" 2>&1
+    done
+    python3 - "$w/proj" "$LOGS/ofx_${p}_timing.log" <<'PY' | tee "$LOGS/ofx_eth_xc_check.log" || rc=1
+import sys
+from pathlib import Path
+root, bad = Path(sys.argv[1]), 0
+def log(p):
+    f = root / p / "build" / "impl" / "nextpnr.log"
+    return f.read_text(errors="replace") if f.exists() else ""
+u = log("eth_xc_undecl")
+t = Path(sys.argv[2]).read_text(errors="replace")
+warn = [l for l in u.splitlines() if "clock crossings through an MMCM / PLL" in l]
+checks = [("eth_xc_undecl: nextpnr ran", "Program finished" in u),
+          ("eth_xc_undecl: one MMCM / PLL crossing warning", len(warn) == 1),
+          ("eth_xc_undecl: it names the PLL reset pair, 1 endpoint",
+           bool(warn) and "1 register input(s) on 1 clock pair(s)" in warn[0]
+           and "'etherbone_clk' -> 'main_crg_clkin_signal'" in warn[0]),
+          ("eth_xc_undecl: a NOT SIGNED OFF slack line in nextpnr's log", "NOT SIGNED OFF" in u),
+          ("eth_xc_undecl: ofx timing says NOT SIGNED OFF", "NOT SIGNED OFF" in t),
+          ("eth_xc_undecl: check_timing row clock_crossings_not_signed_off is 1",
+           "checking clock_crossings_not_signed_off (1)" in t)]
+a, h = log("eth_xc"), log("eth_xc_hold")
+checks += [("eth_xc: nextpnr ran", "Program finished" in a),
+           ("eth_xc: no clock crossing warning", "clock crossings" not in a),
+           ("eth_xc: no NOT SIGNED OFF", "NOT SIGNED OFF" not in a),
+           ("eth_xc_hold: crossings declared by constraint", "declared asynchronous (by constraint" in h),
+           ("eth_xc_hold: none left not modelled", "hold-model: not modelled:" not in h)]
+for name, ok in checks:
+    print(("PASS " if ok else "FAIL ") + name)
+    bad += not ok
+sys.exit(1 if bad else 0)
+PY
     if stage_cmd ofx_blinky_miss in_ofx "python3 bin/ofx -p proj/blinky_miss build --run"; then
         echo "FAIL blinky_miss: the build passed a 1000 MHz clock"
         rc=1
@@ -335,6 +511,21 @@ for d in sys.argv[1:3]:
         bad += not ok
 sys.exit(1 if bad else 0)
 PY
+    local bambu="${OFX_BAMBU:-$REPO/toolchain/bambu/install/bin/bambu}"
+    if [ -x "$bambu" ]; then
+        mkdir -p "$w/proj/hls_isqrt"
+        cp -a "$REPO/examples/hls_isqrt/c" "$REPO/examples/hls_isqrt/src" "$REPO/examples/hls_isqrt/constraints" \
+            "$REPO/examples/hls_isqrt/ofx.toml" "$w/proj/hls_isqrt/"
+        stage_cmd ofx_hls_sim in_ofx "OFX_BAMBU='$bambu' python3 bin/ofx -p proj/hls_isqrt hls --sim --run" || rc=1
+        stage_cmd ofx_hls_build in_ofx "OFX_BAMBU='$bambu' python3 bin/ofx -p proj/hls_isqrt build --run" || rc=1
+        if grep -q '^hls sim isqrt: PASS' "$LOGS/ofx_hls_sim.log" && ls "$w/proj/hls_isqrt/build/impl/"*.bit > /dev/null 2>&1; then
+            echo "PASS hls_isqrt: $(grep '^hls sim isqrt' "$LOGS/ofx_hls_sim.log" | sed 's/ (.*//'); bitstream $(basename "$w/proj/hls_isqrt/build/impl/"*.bit)" | tee "$LOGS/ofx_hls.log"
+        else
+            echo "FAIL hls_isqrt: no co-simulation PASS or no bitstream" | tee "$LOGS/ofx_hls.log"; rc=1
+        fi
+    else
+        echo "SKIP hls_isqrt: no Bambu at $bambu (install/bambu.sh)" | tee "$LOGS/ofx_hls.log"
+    fi
     return $rc
 }
 
@@ -342,6 +533,8 @@ st_cli() {
     local w="$WORK/cli" rc=0 e d n
     if [ "$DRY_RUN" = 1 ]; then
         echo "[dry] in $w (repo copy linked to $GATED): flat $CLI_FLAT: build --run, timing, drc, power, report, program"
+        echo "[dry] $CLI_EQUIV_BRAM: build --run, check equiv --from all --negctl --run (INIT and hard-cell pin controls)"
+        echo "[dry] flow/dfx_select_test.py (dfx candidate choice on crafted candidate builds)"
         echo "[dry] dfx $CLI_DFX: dfx build --run, dfx verify --run, timing --dfx, dfx load (dry)"
         return 0
     fi
@@ -375,8 +568,50 @@ st_cli() {
             fi
         fi
         cli_step "${e}_report" "python3 bin/ofx -p $d report" || rc=1
+        if [[ " $CLI_EQUIV " == *" $e "* ]]; then
+            if [ -x "$w/toolchain/oss-cad-suite/bin/eqy" ]; then
+                cli_step "${e}_equiv_synth" "python3 bin/ofx -p $d check equiv --from synth --negctl --run" || rc=1
+            else
+                echo "SKIP ${e}_equiv_synth: no eqy under toolchain/oss-cad-suite of the linked repo" | tee -a "$LOGS/cli.log"
+            fi
+        fi
         cli_step "${e}_program_dry" "python3 bin/ofx -p $d program" || rc=1
     done
+    for e in $CLI_EQUIV_BRAM; do
+        d="examples/$e"
+        if [ ! -x "$w/toolchain/oss-cad-suite/bin/eqy" ]; then
+            echo "SKIP ${e}_equiv_all: no eqy under toolchain/oss-cad-suite of the linked repo" | tee -a "$LOGS/cli.log"
+            continue
+        fi
+        cli_step "${e}_build" "python3 bin/ofx -p $d build --run" || { rc=1; continue; }
+        local modes="synth bits" from=all
+        if [ -x "$REPO/toolchain/fasm2bels/venv/bin/python" ]; then
+            ln -sfn "$(readlink -f "$REPO/toolchain/fasm2bels")" "$w/toolchain/fasm2bels"
+        else
+            modes=synth; from=synth
+            echo "SKIP ${e}_equiv_bits: no fasm2bels at $REPO/toolchain/fasm2bels (not part of the install): the bitstream-mode check did not run" | tee -a "$LOGS/cli.log"
+        fi
+        cli_step "${e}_equiv_$from" "python3 bin/ofx -p $d check equiv --from $from --negctl --run" || rc=1
+        for m in $modes; do
+            f="$w/$d/build/equiv/$m/summary.txt"
+            if [ -f "$f" ] && grep -q "^equiv $m $e: PROVEN" "$f"; then
+                echo "PASS ${e}_${m}_proven $(grep -o "PROVEN ([^)]*)" "$f" | head -1)" | tee -a "$LOGS/cli.log"
+            else
+                echo "FAIL ${e}_${m}_proven: no 'equiv $m $e: PROVEN' line in $f" | tee -a "$LOGS/cli.log"; rc=1
+            fi
+            if [ -f "$f" ] && grep -q 'negative control (.*: detected (counterexample)' "$f"; then
+                echo "PASS ${e}_${m}_init_negctl detected" | tee -a "$LOGS/cli.log"
+            else
+                echo "FAIL ${e}_${m}_init_negctl: no detected INIT control in $f" | tee -a "$LOGS/cli.log"; rc=1
+            fi
+            if [ -f "$f" ] && grep -q 'negative control, hard-cell pin.*detected (counterexample)' "$f"; then
+                echo "PASS ${e}_${m}_pin_negctl detected" | tee -a "$LOGS/cli.log"
+            else
+                echo "FAIL ${e}_${m}_pin_negctl: no detected hard-cell pin control in $f" | tee -a "$LOGS/cli.log"; rc=1
+            fi
+        done
+    done
+    cli_step "dfx_select_unit" "python3 flow/dfx_select_test.py --out '$w/dfx_select_test'" || rc=1
     for e in $CLI_DFX; do
         d="examples/$e"
         cli_step "${e}_dfx_build" "python3 bin/ofx -p $d dfx build --run" || { rc=1; continue; }
@@ -389,6 +624,20 @@ st_cli() {
             cli_step "${e}_load_dry" "python3 bin/ofx -p $d dfx load $(basename "${n%.check.json}") --via jtag" || rc=1
         else
             echo "FAIL ${e}: no partial with a .check.json safety record" | tee -a "$LOGS/cli.log"; rc=1
+        fi
+    done
+    local es s k
+    for es in $CLI_DFX_SEED; do
+        e=${es%%:*}; s=${es#*:}; d="examples/${e}_seed$s"
+        rsync -a --exclude build "$w/examples/$e/" "$w/$d/"
+        sed -i "s/^seed = .*/seed = $s/" "$w/$d/ofx.toml"
+        cli_step "${e}_seed${s}_dfx_build" "python3 bin/ofx -p $d dfx build --run" || { rc=1; continue; }
+        n=$(grep -h '^\[run\] nextpnr: ' "$w/$d"/build/dfx/*/*/*.log | wc -l)
+        k=$(grep -h '^\[run\] nextpnr: ' "$w/$d"/build/dfx/*/*/*.log | grep -c -- "--seed $s ")
+        if [ "$n" -gt 0 ] && [ "$k" = "$n" ]; then
+            echo "PASS ${e}_seed${s}_args: all $n nextpnr runs with --seed $s" | tee -a "$LOGS/cli.log"
+        else
+            echo "FAIL ${e}_seed${s}_args: $k of $n nextpnr runs with --seed $s ([project] seed not passed through)" | tee -a "$LOGS/cli.log"; rc=1
         fi
     done
     echo "== cli: $(grep -c '^PASS' "$LOGS/cli.log") PASS, $(grep -c '^FAIL' "$LOGS/cli.log") FAIL ($(grep -c '^SKIP' "$LOGS/cli.log") of them known-gap SKIPs)" | tee -a "$LOGS/cli.log"

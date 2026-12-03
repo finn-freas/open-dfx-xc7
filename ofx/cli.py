@@ -6,11 +6,13 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 from . import BOARDS, FLOW, ROOT, VERSION
 from . import project as P
 from . import defaults, reports, runner, templates, timing, vhdl
+from . import ctl2d as ctl2dmod
 from . import cli_ip
 from . import hls as hlsmod
 from . import drc as drcmod
@@ -31,6 +33,10 @@ CONFIG = {
     "formal_timeout_s": 600,
     "formal_mem_kb": 3000000,
     "greybox_builds": ("grey_s", "greybuf_p"),
+    "equiv_dir": "equiv",
+    "auto_done": "synth_auto.txt",
+    "ctl2d_dir": "ctl2d",
+    "ctl2d_done": "ctl2d.json",
     "region_tiles_re": r"^(\d+) tiles, (\d+) frames",
 }
 
@@ -196,6 +202,17 @@ def cmd_build(a):
             extra["vhdl"]["generics"] = proj.vhdl_generics
     if proj.timing["nextpnr"]:
         extra["timing"] = {"nextpnr": str(proj.timing["nextpnr"]), "report_paths": proj.timing["report_paths"]}
+    fe = getattr(a, "frontend", None) or proj.frontend
+    if fe != P.CONFIG["frontend"] or proj.slang_args or proj.include_dirs or proj.defines:
+        extra["frontend"] = {"frontend": fe, "slang_args": proj.slang_args, "include_dirs": proj.include_dirs,
+                             "defines": proj.defines}
+    if fe == "slang":
+        extra["frontend"]["slang_plugin_sha256"] = defaults.slang_sha256()
+    elif fe == "auto":
+        slang_stale(out, dry)
+    deps = dep_files(st["sources"], proj.include_dirs)
+    if deps:
+        extra["deps"] = deps
     try:
         dp = defaults.plan(proj, st["xdc"])
     except defaults.DefaultsError as e:
@@ -211,20 +228,44 @@ def cmd_build(a):
     npa, npe = timing_nextpnr_args(proj)
     cmd = [CONFIG["py"], runner.flow("build_openxc7.py"), st["dir"], "--top", proj.top, "--xdc", st["xdc"],
            "--part", proj.part, "--seed", str(proj.seed), "--out", out] + npa
+    cmd += ["--frontend", fe] + [f"--slang-arg={x}" for x in proj.slang_args]
+    cmd += [f"--incdir={d}" for d in proj.include_dirs] + [f"--define={x}" for x in proj.defines]
     if proj.seeds > 1:
         cmd += ["--seeds", str(proj.seeds)] + (["--seeds-auto"] if proj.seeds_auto else [])
     if proj.device.get("db_extra"):
         cmd += ["--chipdb", proj.device["chipdb"], "--db-root", proj.device["db_root"]]
     cmd += defaults_args(dp)
-    rtl = ["--rtl"] + [str(s) for s in st["sources"]]
+    rtl = rtl_root_args(st["sources"]) + ["--rtl"] + [str(s) for s in st["sources"]]
     for n in dp["notes"]:
         print(f"ofx: {n}")
     if dp["release"]:
         print(f"ofx {dp['release']} defaults: {json.dumps(dp['options'], sort_keys=True)}")
         net = None
         if defaults.needs_netlist(dp):
+            js = out / f"{proj.top}.json"
+            c2rec = ctl2d_kept(out, proj.top) if "ctl2d" in dp and not dry else None
+            rec = auto_record(out, proj.top) if dp.get("synth_fallback") is not None and not dry else None
+            if dp.get("synth_fallback") is not None and not dry and js.exists() and c2rec is None and rec is None:
+                js.unlink()
             runner.run(cmd + ["--stop-after", "yosys"] + ([] if dry else ["--run"]) + rtl, env={**env_for(proj), **npe})
-            net = None if dry else defaults.netlist_info(out / f"{proj.top}.json", proj.top)
+            net = None if dry else defaults.netlist_info(js, proj.top)
+            if dry and dp.get("synth_fallback") is not None:
+                print("ofx: synth_depth: auto (depth mapping kept on netlists with block RAM and, with DSP48E1, only "
+                      "with dsp_pipeline, else the stock one; where it is kept, the timing mapping replaces it when the "
+                      "depth-model gate says so; decided after synthesis)")
+            if not dry and dp.get("synth_fallback") is not None and c2rec is None:
+                script, mapping, whys = auto_choose(proj, out, cmd, rtl, dp, net["types"], rec,
+                                                    {**env_for(proj), **npe})
+                for w in whys:
+                    print(f"ofx: {w}")
+                if script != dp["synth"]:
+                    cmd = with_synth(cmd, script)
+                    dp = {**dp, "synth": script or None}
+                dp = {**dp, "synth_auto": {"mapping": mapping, "why": whys}}
+                net = defaults.netlist_info(js, proj.top)
+            if "ctl2d" in dp:
+                cmd, dp = run_ctl2d(proj, out, cmd, rtl, dp, c2rec, dry, {**env_for(proj), **npe})
+                net = None if dry else defaults.netlist_info(js, proj.top)
         dec = defaults.decide(dp, net)
         for w in dec["why"]:
             print(f"ofx: {w}")
@@ -260,7 +301,7 @@ def cmd_hls(a):
     for top, r in res.items():
         ok = r["rc"] == 0
         bad += not ok
-        print(f"hls sim {top}: {'PASS' if ok else 'FAIL'}" + (f", {r['cycles']} cycles" if r["cycles"] else "")
+        print(f"hls sim {top}: {'PASS' if ok else 'FAIL'}" + (f", {r['cycles']} cycles per call" if r["cycles"] else "")
               + f" ({r['log']})")
     if bad:
         sys.exit(1)
@@ -302,12 +343,246 @@ def incremental_cmd(proj, cmd, rtl, ref, out, xdc, dry, env, routes=False):
     return cmd + (["--opt", f"prerouted={inc / 'inc.prerouted'}"] if routes else [])
 
 
+def with_synth(cmd, script):
+    """The build command with its --synth script replaced ("" = build_openxc7.py's plain synth_xilinx)."""
+    i = cmd.index("--synth")
+    return cmd[:i] + (["--synth", script] if script else []) + cmd[i + 2:]
+
+
+def auto_record(out, top):
+    """synth_depth "auto": the mapping ("stock" / "depth" / "timing") recorded for <top>.json when it is still that
+    netlist and its implementation exists (an unchanged build), else None. Such a build keeps its netlist without
+    synthesizing again, so a project never changes mapping between runs without a change of its sources or plan."""
+    try:
+        rec = (out / CONFIG["auto_done"]).read_text().split()
+        if len(rec) >= 2 and (out / f"{top}.fasm").exists() and rec[0] == defaults.file_sha256(out / f"{top}.json"):
+            return rec[1]
+    except OSError:
+        pass
+    return None
+
+
+def ctl2d_kept(out, top):
+    """[build] ctl2d: the record of an earlier ctl2d run in this build directory when <top>.json is still the netlist
+    it chose and the implementation of it exists (an unchanged build), else None."""
+    try:
+        rec = json.loads((out / CONFIG["ctl2d_dir"] / CONFIG["ctl2d_done"]).read_text())
+        if (out / f"{top}.fasm").exists() and rec["sha256"] == defaults.file_sha256(out / f"{top}.json"):
+            return rec
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return None
+
+
+def auto_choose(proj, out, cmd, rtl, dp, types, rec, env):
+    """synth_depth "auto" after the first synthesis: defaults.auto_mapping decides (synth_redo, then the timing gate);
+    each further synthesis runs through build_openxc7.py's yosys stage into <top>.<mapping>.json / yosys.<mapping>.log,
+    the first one waits as <top>.first.json; the kept netlist and its log end as <top>.json / yosys.log, the others
+    stay next to them. CONFIG["auto_done"] records "sha256 mapping seconds" (seconds of the further syntheses and the
+    model). rec: the mapping an earlier build recorded for <top>.json (auto_record). Returns (script, mapping, why)."""
+    top = proj.top
+    js, log = out / f"{top}.json", out / "yosys.log"
+    if rec is not None:
+        print(f"[skip] yosys: {js.name} is the {rec} synthesis kept before ({CONFIG['auto_done']})")
+        _, script, mapping, whys = defaults.auto_mapping(dp, types, top, js, None, rec)
+        return script, mapping, whys
+    t0 = time.time()
+    first, flog = out / f"{top}.first.json", out / "yosys.first.log"
+    js.replace(first)
+    if log.exists():
+        log.replace(flog)
+    logs = {first: flog}
+
+    def run(script, mapping):
+        dst, dlog = out / f"{top}.{mapping}.json", out / f"yosys.{mapping}.log"
+        dst.unlink(missing_ok=True)
+        runner.run(with_synth(cmd, script) + ["--stop-after", "yosys", "--run"] + rtl, env=env)
+        js.replace(dst)
+        if log.exists():
+            log.replace(dlog)
+        logs[dst] = dlog
+        return dst
+    chosen, script, mapping, whys = defaults.auto_mapping(dp, types, top, first, run)
+    chosen.replace(js)
+    if logs[chosen].exists():
+        logs[chosen].replace(log)
+    secs = time.time() - t0
+    (out / CONFIG["auto_done"]).write_text(f"{defaults.file_sha256(js)} {mapping} {secs:.1f}\n")
+    if len(logs) > 1:
+        whys = whys + [f"synth_depth: auto, further synthesis and model {secs:.1f} s"]
+    return script, mapping, whys
+
+
+def run_ctl2d(proj, out, cmd, rtl, dp, rec, dry, env):
+    """[build] ctl2d after the synthesis (and the synth_depth redo): select the flip-flops (ofx/ctl2d.py), synthesize
+    again with their set / reset / enable unmapped before map_ffs, keep check (a third synthesis when only some of
+    them improved), accept check; <top>.json ends as the chosen netlist, the others stay in <impl>/ctl2d.
+    Returns (build command, plan) with the chosen synthesis script."""
+    if dry:
+        print("ofx: ctl2d: on (flip-flops selected and synthesized again after the synthesis)")
+        return cmd, dp
+    js = out / f"{proj.top}.json"
+    work = out / CONFIG["ctl2d_dir"]
+    if not dp["synth"]:
+        print("ofx: ctl2d: not applied (the build has no synthesis script to split)")
+        return cmd, dp
+    if rec is not None:
+        print(f"[skip] ctl2d: {js.name} is the netlist ctl2d chose ({rec['result']['chosen']})")
+        return with_synth(cmd, rec["synth"]), {**dp, "synth": rec["synth"] or None, "ctl2d": {**dp["ctl2d"], **rec["result"]}}
+    downstream = [out / "nextpnr.rc"] + [out / f"{proj.top}{e}" for e in ("_routed.json", ".fasm", ".frames", ".bit")]
+    if work.exists():
+        shutil.rmtree(work)
+        js.unlink(missing_ok=True)
+        for p in downstream:
+            p.unlink(missing_ok=True)
+        runner.run(cmd + ["--stop-after", "yosys", "--run"] + rtl, env=env)
+    for p in downstream:
+        p.unlink(missing_ok=True)
+    work.mkdir(parents=True)
+    base = dp["synth"]
+
+    def keep(tag, script):
+        shutil.copy(js, work / f"{tag}.json")
+        if (out / "yosys.log").exists():
+            shutil.copy(out / "yosys.log", work / f"yosys_{tag}.log")
+        return ctl2dmod.Netlist(work / f"{tag}.json", proj.top), script
+
+    def synth(tag, pick, inits):
+        try:
+            script = ctl2dmod.splice(base, ctl2dmod.unmap_cmds(pick, inits))
+        except ctl2dmod.Ctl2dError as e:
+            sys.exit(f"ofx: {e}")
+        (work / f"{tag}.sel").write_text("\n".join(ctl2dmod.pick_lines(pick)) + "\n")
+        js.unlink(missing_ok=True)
+        runner.run(with_synth(cmd, script) + ["--stop-after", "yosys", "--run"] + rtl, env=env)
+        return keep(tag, script)
+
+    nets = {"pass1": keep("pass1", base)}
+    p1 = nets["pass1"][0]
+    pick = p1.select()
+    res = {"selected": {k: len(v) for k, v in pick.items()}, "pass1": p1.summary()}
+    chosen = "pass1"
+    if any(pick.values()):
+        inits = p1.inits(set().union(*pick.values()))
+        nets["pass2"] = synth("pass2", pick, inits)
+        kept, lines = ctl2dmod.keep_check(p1, nets["pass2"][0], pick)
+        (work / "keep.txt").write_text("\n".join(lines) + "\n")
+        res["kept"] = {k: len(v) for k, v in kept.items()}
+        cands = []
+        if kept == pick:
+            cands = ["pass2"]
+        elif any(kept.values()):
+            nets["pass3"] = synth("pass3", kept, {n: b for n, b in inits.items() if any(n in v for v in kept.values())})
+            cands = ["pass3", "pass2"]
+        for c in cands:
+            res[c] = nets[c][0].summary()
+        chosen = ctl2dmod.accept(p1, [(c, nets[c][0]) for c in cands]) or "pass1"
+    res["chosen"] = chosen
+    nl, script = nets[chosen]
+    res["moved"] = p1.moved(nl)
+    shutil.copy(work / f"{chosen}.json", js)
+    rec = {"sha256": defaults.file_sha256(js), "synth": script, "result": res}
+    (work / CONFIG["ctl2d_done"]).write_text(json.dumps(rec, indent=1) + "\n")
+    s0, s1 = res["pass1"], nl.summary()
+    print(f"ofx: ctl2d: selected {res['selected']['srst']} set/reset + {res['selected']['ce']} enable wires"
+          + (f", kept {res['kept']['srst']} + {res['kept']['ce']}" if "kept" in res else "")
+          + f"; {chosen} chosen, {res['moved']} flip-flops changed; pin-aware model worst {s0['worst']:.2f} -> "
+          f"{s1['worst']:.2f} ns, worst-50 {s0['top']:.2f} -> {s1['top']:.2f} ns")
+    return with_synth(cmd, script) if script else cmd, {**dp, "synth": script or None,
+                                                        "ctl2d": {**dp["ctl2d"], **res}}
+
+
 def defaults_args(dp):
     args = []
     if dp["synth"]:
         args += ["--synth", dp["synth"]]
     args += [f"--nextpnr-arg={x}" for x in dp["nextpnr_args"]]
     return args
+
+
+def slang_stale(out, dry):
+    """frontend = "auto": a build directory whose netlist yosys-slang read (build_openxc7.py frontend.json, with the
+    plugin's sha256) is cleaned when the plugin a build would load now has other bytes. Not in the build key: auto
+    learns which front end reads the design only while it builds, and a design the built-in parser reads does not
+    depend on the plugin."""
+    try:
+        rec = json.loads((out / "frontend.json").read_text())
+    except (OSError, ValueError):
+        return
+    if not isinstance(rec, dict) or rec.get("frontend") != "slang" or rec.get("slang_plugin_sha256") == defaults.slang_sha256():
+        return
+    print(f"[{'dry' if dry else 'run'}] the yosys-slang plugin changed since it read this build "
+          f"({defaults.slang_plugin()}): clean {out}", flush=True)
+    if not dry:
+        shutil.rmtree(out)
+
+
+def rtl_root_args(sources):
+    """yosys runs in the deepest directory holding every source and reads the sources by their path relative to it.
+    yosys names cells after the source path and ABC's LUT mapping follows those names, so with absolute paths the
+    netlist was another draw than the benches' (read in the source directory; Vivado timer up to 13 % apart on one
+    seed, docs/wip/bench-vs-product.md). With it the netlist is the one the benches measured (flow/ofx_netlist.py)
+    and does not depend on the project's absolute path. yosys looks up an `include or $readmemh file in its working
+    directory first, so build_openxc7.py keeps the rtl root only when the frontend elaborates the same design there as
+    with the absolute paths in the repository (the way before); otherwise it reads them that way, with a line saying so."""
+    if not sources:
+        return []
+    return ["--rtl-root", os.path.commonpath([str(Path(s).resolve().parent) for s in sources])]
+
+
+DEP_STR_RE = re.compile(r'"((?:[^"\\\n]|\\.){1,1024})"')
+DEP_INC_RE = re.compile(r'`include\s+"([^"\n]+)"')
+DEP_HDL = (".v", ".sv", ".vh", ".svh", ".h", ".inc")
+DEP_WRITE_RE = re.compile(r"\$(?:dumpfile|writemem[hb]|fopen)\s*\(\s*$")
+DEP_WRITE_LOOKBACK = 64
+DEP_SKIP_DIRS = (Path("/proc"), Path("/sys"), Path("/dev"))
+
+
+def dep_literals(text):
+    """the string literals of text, without those that name a file a simulation writes ($dumpfile, $writememh,
+    $writememb, $fopen); a name also used elsewhere (a parameter, $readmemh) stays"""
+    return {m.group(1) for m in DEP_STR_RE.finditer(text)
+            if not DEP_WRITE_RE.search(text[max(0, m.start() - DEP_WRITE_LOOKBACK):m.start()])}
+
+
+def dep_files(sources, include_dirs):
+    """{path: sha256} of every file a string literal in the sources (and in the files they include) names, at every
+    place yosys may find it: the including file's directory, the rtl root (rtl_root_args), the include dirs and the
+    repository (build_openxc7.py's working directory when it keeps the old resolution). Every literal, not only the
+    argument of `include / $readmemh / $readmemb: a memory file is often named through a parameter
+    (`parameter MEM_INIT = "main.hex"` ... `$readmemh(MEM_INIT, ram)`); a literal that names some other existing file
+    only costs a rebuild when that file changes. Included files and HDL files found this way are read in turn. Not
+    counted: the files a simulation writes (dep_literals) and anything under /proc, /sys, /dev. For the `ofx build`
+    and `ofx dfx build` keys: an edited include or memory file synthesizes again."""
+    roots = [Path(p) for p in rtl_root_args(sources)[1:]] + [ROOT] + [Path(d) for d in include_dirs]
+    todo, seen, out = [Path(s) for s in sources], set(), {}
+    while todo:
+        f = todo.pop()
+        if f in seen:
+            continue
+        seen.add(f)
+        try:
+            text = f.read_text(errors="replace")
+        except OSError:
+            continue
+        incs = set(DEP_INC_RE.findall(text))
+        for lit in dep_literals(text):
+            name = Path(lit)
+            for b in [Path("/")] if name.is_absolute() else [f.parent] + roots:
+                p = b / name
+                try:
+                    if not p.is_file():
+                        continue
+                    r = p.resolve()
+                    if any(x.is_relative_to(d) for x in (p, r) for d in DEP_SKIP_DIRS):
+                        continue
+                    if str(r) not in out:
+                        out[str(r)] = defaults.file_sha256(r)
+                        if lit in incs or r.suffix in DEP_HDL:
+                            todo.append(r)
+                except (OSError, ValueError):
+                    continue
+    return out
 
 
 def board_ofl(proj, a):
@@ -370,6 +645,37 @@ def cmd_drc(a):
 def cmd_power(a):
     b, xdc, _ = checked_target(a, "power")
     powermod.main(b, xdc, a.json, a.model)
+
+
+def cmd_check_equiv(a):
+    proj = load(a)
+    dry = is_dry(a)
+    st = staged(proj, dry)
+    b = impl_dir(proj)
+    js, log = b / f"{proj.top}.json", b / "yosys.log"
+    if not dry and not (js.exists() and log.exists()):
+        sys.exit(f"ofx check equiv: nothing synthesized yet in {b} (run `ofx build --run`)")
+    out = proj.build / CONFIG["equiv_dir"]
+    modes = ["synth", "bits"] if a.from_ == "all" else [a.from_]
+    results = []
+    for m in modes:
+        cmd = [CONFIG["py"], runner.flow("equiv.py"), m, "--top", proj.top, "--json", js, "--out", out / m]
+        if m == "synth":
+            ycwd = b / "yosys.cwd"
+            cwd = (["--cwd", ycwd.read_text().strip()] if ycwd.exists() else
+                   ["--cwd" if x == "--rtl-root" else x for x in rtl_root_args(st["sources"])])
+            cmd += ["--log", log, "--gold", a.gold] + cwd
+        else:
+            cmd += ["--routed", b / f"{proj.top}_routed.json", "--bit", b / f"{proj.top}.bit", "--xdc", st["xdc"],
+                    "--part", proj.part, "--family", proj.device["family"]]
+        cmd += (["--negctl"] if a.negctl else []) + (["--seq"] if a.seq else []) + ([] if dry else ["--run"])
+        results.append((m, runner.run(cmd, env=env_for(proj), dry=dry, check=False)))
+    if dry:
+        return
+    bad = [m for m, rc in results if rc != 0]
+    print(f"equiv: {len(results) - len(bad)} of {len(results)} proven"
+          + (f"; not proven: {', '.join(bad)}" if bad else "") + f" (details under {out})")
+    sys.exit(1 if bad else 0)
 
 
 def cmd_report(a):
@@ -506,10 +812,26 @@ def child_runs(proj, st, dd, dkey, key, a, dry):
     return True
 
 
+def dfx_argv(proj, rms, dry):
+    """The build_pr_native.py arguments of `ofx dfx build`: the RMs (one partition), the project's nextpnr seed
+    ([project] seed: every place and route of the DFX flow takes it, candidate builds seed + 1000 k) and --run."""
+    argv = []
+    if len(proj.dfx["partitions"]) == 1:
+        argv += ["--rms"] + (rms or proj.dfx["partitions"][0]["default_rms"])
+        if proj.dfx["timing_allow_fail"]:
+            argv += ["--timing-allow-fail"] + proj.dfx["timing_allow_fail"]
+    argv += ["--seed", str(proj.seed)]
+    if not dry:
+        argv.append("--run")
+    return argv
+
+
 def cmd_dfx_build(a):
     proj = load(a)
     if not proj.dfx:
         sys.exit("ofx dfx build: the project has no [dfx] section")
+    for n in defaults.dfx_ignored(proj):
+        print(f"ofx: {n}", flush=True)
     dry = is_dry(a)
     st = staged(proj, dry)
     for q in proj.dfx["partitions"]:
@@ -518,22 +840,36 @@ def cmd_dfx_build(a):
             sys.exit(f"ofx: command failed (exit {rc}): region DRC {q['region']}")
     dd = design_dict(proj, st)
     dkey = {"design": dd, "part": proj.part, "freq": proj.freq_mhz()}
+    so = defaults.dfx_dsp_init()
+    if so:
+        dkey["synth_dsp"] = {"xilinx_dsp_init": defaults.file_sha256(so)}
     if st["inputs"] != st["sources"] or any(vhdl.is_vhdl(f) for q in proj.dfx["partitions"] for f in q["rms"].values()):
         dkey["vhdl"] = {"std": proj.vhdl_std, "units": proj.vhdl_units}
         if proj.vhdl_generics:
             dkey["vhdl"]["generics"] = proj.vhdl_generics
+    deps = dep_files([f for f in dfx_inputs(proj, st) if Path(f).suffix in DEP_HDL], proj.include_dirs)
+    if deps:
+        dkey["deps"] = deps
+    if proj.seed != P.CONFIG["seed"]:
+        dkey["seed"] = proj.seed
     key = runner.digest(dfx_inputs(proj, st), dkey)
     if not child_runs(proj, st, dd, dkey, key, a, dry):
         runner.fresh(dfx_root(proj), key, dry)
-    argv = []
-    if len(proj.dfx["partitions"]) == 1:
-        argv += ["--rms"] + (a.rms or proj.dfx["partitions"][0]["default_rms"])
-        if proj.dfx["timing_allow_fail"]:
-            argv += ["--timing-allow-fail"] + proj.dfx["timing_allow_fail"]
-    if not dry:
-        argv.append("--run")
+    argv = dfx_argv(proj, a.rms, dry)
     job = {"flow": str(FLOW), "design": dd, "argv": argv, "chipdb": proj.device["chipdb"],
            "variant": proj.dfx["variant"]}
+    print(f"dfx {proj.dfx.get('stack_why', proj.dfx['stack'])}", flush=True)
+    for n in defaults.dfx_notes():
+        print(f"ofx: {n}", flush=True)
+    if proj.dfx["stack"] == "release":
+        try:
+            vdef, chipdb, why = defaults.dfx_release(proj)
+        except defaults.DefaultsError as e:
+            sys.exit(f"ofx: {e}")
+        if vdef is None:
+            sys.exit(f"ofx dfx build: [dfx] stack = \"release\" is not available: {why}")
+        job.update(variant_def=vdef, chipdb=chipdb)
+        print(f"dfx stack: release ({' '.join(vdef['args'])}; chipdb {chipdb})", flush=True)
     if proj.device.get("db_extra"):
         job["db_root"] = proj.device["db_root"]
     if runner.nextpnr_limit() is not None:
@@ -818,6 +1154,9 @@ def main(argv=None):
                         "(flow/incremental.py)")
     b.add_argument("--incremental-routes", action="store_true",
                    help="with --incremental, also replay the reference's routes (slice-level reuse)")
+    b.add_argument("--frontend", choices=P.CONFIG["frontends"],
+                   help="SystemVerilog front end, overrides [project] frontend (default auto: yosys read_verilog -sv "
+                        "when it reads the design, else yosys-slang)")
     b.set_defaults(fn=cmd_build)
     hl = sub.add_parser("hls", help="high-level synthesis: C/C++ [[hls]] kernels to Verilog with Bambu (ofx build "
                                      "runs it too); --sim co-simulates each kernel's C testbench against its RTL "
@@ -859,6 +1198,19 @@ def main(argv=None):
     dr.set_defaults(fn=cmd_drc)
     pw.add_argument("--model", help="power model JSON (default ofx/power_model.json)")
     pw.set_defaults(fn=cmd_power, part=None)
+    ck = sub.add_parser("check", help="formal checks of the built design")
+    cks = ck.add_subparsers(dest="ccmd", required=True)
+    eq = cks.add_parser("equiv", help="formal equivalence with EQY: RTL vs the yosys netlist (--from synth), the "
+                                      "yosys netlist vs the netlist decoded from the bitstream (--from bits), or both "
+                                      "(dry run unless --run)")
+    eq.add_argument("--from", dest="from_", choices=["synth", "bits", "all"], default="synth")
+    eq.add_argument("--gold", choices=["auto", "rtl", "coarse"], default="auto",
+                    help="synth: RTL after prep (rtl) or through synth_xilinx up to fine (coarse; lines up inferred "
+                         "BRAM/LUTRAM/DSP); default auto")
+    eq.add_argument("--negctl", action="store_true", help="negative control: one LUT inverted must give a counterexample, else the check fails")
+    eq.add_argument("--seq", action="store_true", help="always add the sequential strategies (induction depth 40, PDR)")
+    eq.add_argument("--run", action="store_true")
+    eq.set_defaults(fn=cmd_check_equiv)
     r = sub.add_parser("report", help="report summary from the nextpnr logs")
     r.add_argument("--dfx", action="store_true", help="the DFX builds instead of the flat build")
     r.set_defaults(fn=cmd_report)

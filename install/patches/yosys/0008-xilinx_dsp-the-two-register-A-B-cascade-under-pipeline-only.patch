@@ -1,0 +1,69 @@
+From bb755d370f78c0a1fdce2b3cfb159dc7c584738a Mon Sep 17 00:00:00 2001
+From: ofx <ofx@localhost>
+Date: Mon, 23 Nov 2026 07:32:41 -0500
+Subject: [PATCH] xilinx_dsp: the two-register A/B cascade under -pipeline only
+ with -pipeline-cascade
+
+-pipeline keeps the input-register merge and the register move behind adder
+trees; the [AB]COUT -> [AB]CIN cascade through two fabric registers
+([AB]CASCREG=2), which moves a fabric delay line (a FIR's) into the DSP
+cascade, now needs -pipeline-cascade as well. Line-neutral above help():
+no NEW_ID line of xilinx_dsp.cc moves.
+---
+ techlibs/xilinx/xilinx_dsp.cc | 16 +++++++++++-----
+ 1 file changed, 11 insertions(+), 5 deletions(-)
+
+diff --git a/techlibs/xilinx/xilinx_dsp.cc b/techlibs/xilinx/xilinx_dsp.cc
+index 8f0410788..9bbe809cd 100644
+--- a/techlibs/xilinx/xilinx_dsp.cc
++++ b/techlibs/xilinx/xilinx_dsp.cc
+@@ -1117,20 +1117,22 @@ struct XilinxDspPass : public Pass {
+ 		log("          - registers that drive one 'A' or 'B' input but are split over\n");
+ 		log("            several cells (e.g. a sign bit with a reset of its own) are\n");
+ 		log("            merged first, so that they can be packed as A2REG/B2REG;\n");
+-		log("          - [AB]COUT -> [AB]CIN cascades are also found through two\n");
+-		log("            registers when the upstream DSP uses A1REG/B1REG\n");
+-		log("            ([AB]CASCREG=2);\n");
+ 		log("          - a register after a fabric adder tree of DSP outputs (e.g. the\n");
+ 		log("            partial products of a wide multiplier) is moved back to the\n");
+ 		log("            DSP outputs and packed into PREG where 'PCOUT' is unused.\n");
+ 		log("\n");
++		log("    -pipeline-cascade\n");
++		log("        (with -pipeline) [AB]COUT -> [AB]CIN cascades are also found through\n");
++		log("        two registers when the upstream DSP uses A1REG/B1REG ([AB]CASCREG=2),\n");
++		log("        which moves a fabric delay line into the DSP cascade.\n");
++		log("\n");
+ 	}
+ 	void execute(std::vector<std::string> args, RTLIL::Design *design) override
+ 	{
+ 		log_header(design, "Executing XILINX_DSP pass (pack resources into DSPs).\n");
+ 
+ 		std::string family = "xc7";
+-		bool pipeline = false;
++		bool pipeline = false, pipeline_cascade = false;
+ 		size_t argidx;
+ 		for (argidx = 1; argidx < args.size(); argidx++)
+ 		{
+@@ -1142,6 +1144,10 @@ struct XilinxDspPass : public Pass {
+ 				pipeline = true;
+ 				continue;
+ 			}
++			if (args[argidx] == "-pipeline-cascade") {
++				pipeline_cascade = true;
++				continue;
++			}
+ 			break;
+ 		}
+ 		extra_args(args, argidx, design);
+@@ -1192,7 +1198,7 @@ struct XilinxDspPass : public Pass {
+ 			//   chains
+ 			{
+ 				xilinx_dsp_cascade_pm pm(module, module->selected_cells());
+-				pm.ud_xilinx_dsp_cascade.pipeline = pipeline && family == "xc7";
++				pm.ud_xilinx_dsp_cascade.pipeline = pipeline && pipeline_cascade && family == "xc7";
+ 				pm.run_xilinx_dsp_cascade();
+ 			}
+ 
+-- 
+2.53.0
+

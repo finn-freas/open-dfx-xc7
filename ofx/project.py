@@ -19,9 +19,14 @@ CONFIG = {
     "partpins": "auto",
     "variants": {"auto": "partpin2", "anchors": "router"},
     "timed_variants": {"auto": "pp3hb28_t", "anchors": "pp3hb28_t"},
+    "stack": "auto",
+    "stacks": ("auto", "variants", "release"),
+    "release_variant": "release",
     "module": "rm_slot",
     "decoupler_rtl": ROOT / "designs" / "common" / "dfx_decoupler.v",
     "report_paths": 0,
+    "frontend": "auto",
+    "frontends": ("auto", "builtin", "slang"),
     "timing_nextpnr": "build/nextpnr-build/timrep/nextpnr-himbaechel",
 }
 
@@ -103,6 +108,16 @@ class Project:
         self.constraints = [self.path(s) for s in p.get("constraints", [])]
         self.build = self.path(p.get("build_dir", CONFIG["build_dir"]))
         self.clocks = {k: float(v) for k, v in self.raw.get("clocks", {}).items()}
+        self.frontend = p.get("frontend", CONFIG["frontend"])
+        if self.frontend not in CONFIG["frontends"]:
+            raise ProjectError(f"{self.file}: frontend must be one of {list(CONFIG['frontends'])}, not {self.frontend!r}")
+        for k in ("slang_args", "include_dirs", "defines"):
+            v = p.get(k, [])
+            if not isinstance(v, list) or not all(isinstance(x, str) for x in v):
+                raise ProjectError(f"{self.file}: {k} must be a list of strings")
+        self.slang_args = list(p.get("slang_args", []))
+        self.include_dirs = [self.path(d) for d in p.get("include_dirs", [])]
+        self.defines = list(p.get("defines", []))
         try:
             self.vhdl_std = vhdl.check_std(str(p.get("vhdl_std", vhdl.CONFIG["std"])))
         except vhdl.VhdlError as e:
@@ -156,8 +171,26 @@ class Project:
         if not parts:
             raise ProjectError("[dfx] needs at least one [[dfx.partition]]")
         timed = bool(d.get("timed", False))
-        variant = d.get("variant") or (CONFIG["timed_variants"][mode] if timed else CONFIG["variants"][mode])
-        out = {"partpins": mode, "variant": variant, "timed": timed,
+        stack = d.get("stack", CONFIG["stack"])
+        if stack not in CONFIG["stacks"]:
+            raise ProjectError(f"[dfx] stack must be one of {list(CONFIG['stacks'])}, not {stack!r}")
+        stack_why = f"[dfx] stack = {stack!r}"
+        if stack == "auto":
+            if d.get("variant") or timed:
+                ok, why = False, "[dfx] variant / timed set"
+            elif len(parts) > 1:
+                ok, why = False, "several partitions"
+            else:
+                ok, why = defaults.dfx_auto(self, mode)
+            stack = "release" if ok else "variants"
+            stack_why = f"[dfx] stack = \"auto\": {stack} ({why})"
+        if stack == "release" and d.get("variant"):
+            raise ProjectError("[dfx] stack = \"release\" and variant exclude each other")
+        if stack == "release" and len(parts) > 1:
+            raise ProjectError("[dfx] stack = \"release\" is for one partition (several are not validated on it)")
+        variant = d.get("variant") or (CONFIG["release_variant"] if stack == "release" else
+                                       CONFIG["timed_variants"][mode] if timed else CONFIG["variants"][mode])
+        out = {"partpins": mode, "variant": variant, "stack": stack, "stack_why": stack_why, "timed": timed,
                "rar": bool(d.get("rar", False)), "compress": bool(d.get("compress", False)),
                "decoupler": bool(d.get("decoupler", False)), "timing_allow_fail": list(d.get("timing_allow_fail", [])),
                "configs": [list(c) for c in d.get("configs", [])], "partitions": []}

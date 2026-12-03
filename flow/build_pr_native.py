@@ -117,6 +117,12 @@ CONFIG = {
     "variant": "router",
     "timing_allow_fail": [],
     "chipdb": f"toolchain/openxc7/share/nextpnr/himbaechel/xilinx/chipdb-{device.get('fabric')}.bin",
+    "dsp_init_plugin": "toolchain/openxc7/share/ofx/yosys-plugins/xilinx_dsp_init.so",
+    "map_dsp": ("memory_dff; alumacc -macc-only; maccmap -unmap; opt_clean; techmap -map +/mul2dsp.v -map "
+                "+/xilinx/xc7_dsp_map.v -D DSP_A_MAXWIDTH=25 -D DSP_B_MAXWIDTH=18 -D DSP_A_MAXWIDTH_PARTIAL=18 "
+                "-D DSP_A_MINWIDTH=2 -D DSP_B_MINWIDTH=2 -D DSP_Y_MINWIDTH=9 -D DSP_SIGNEDONLY=1 -D DSP_NAME=$__MUL25X18; "
+                "select a:mul2dsp; setattr -unset mul2dsp; opt_expr -fine; wreduce; select -clear; "
+                "xilinx_dsp_init -family xc7; chtype -set $mul t:$__soft_mul"),
 }
 
 ROOT = CONFIG["root"]
@@ -143,6 +149,103 @@ def run(name, out, cmd, dry, ok=(0,)):
         print(f"        exit {r.returncode}, see {log}")
 
 
+def run_pnr(name, d, top, cmd, dry):
+    """run() for the build_openxc7 build cmd in d, skipped on its bitstream. A bitstream made before build_openxc7
+    kept nextpnr's exit code (no nextpnr.rc) after a nextpnr run that failed timing (an ERROR timing line in its log:
+    a re-run then skipped that nextpnr on its fasm) is removed first, so build_openxc7 runs nextpnr again. Only that
+    evidence counts here: an error count alone can come from an error nextpnr caught before it went on to exit 0."""
+    bit = d / f"{top}.bit"
+    if not dry and bit.exists() and not (d / build_openxc7.CONFIG["rc_file"]).exists() and failed_timing(d):
+        print(f"[redo] {name}: {bit.name} was made from a nextpnr run that failed timing")
+        bit.unlink()
+    run(name, bit, cmd, dry)
+
+
+def failed_timing(d):
+    """Whether nextpnr.log in d has a timing miss reported as an error (a run without --timing-allow-fail: exit 1)."""
+    try:
+        text = (d / "nextpnr.log").read_text(errors="replace")
+    except OSError:
+        return False
+    return any(l.startswith("ERROR") and TIMING_FAIL.match(l) for l in post_fix_lines(text))
+
+
+TIMING_FAIL = re.compile(r"(?:Warning|ERROR): +((?:Max frequency for|Max delay for) .*\(FAIL at .*|Hold/min time violation.*)")
+HOLD_VERDICT = re.compile(r"Info: Hold-fix verdict: (\d+) hold violation\(s\) remain\.")
+HOLD_LEFT = re.compile(r"(Warning|ERROR): Hold/min time violation: \d+ remain after hold-fix")
+
+
+def post_fix_lines(text):
+    """The lines of a nextpnr log that carry its timing verdict: all of them, except that after a hold-fix verdict
+    line the hold / min time violation lines are replaced by that verdict (one line when violations remain: a Warning
+    when nextpnr logged it as one, --timing-allow-fail, otherwise an ERROR)."""
+    lines = text.splitlines()
+    verdicts = [HOLD_VERDICT.match(l) for l in lines]
+    last = [m for m in verdicts if m]
+    if not last:
+        return lines
+    n = int(last[-1].group(1))
+    left = [m.group(1) for m in map(HOLD_LEFT.match, lines) if m]
+    out = [l for l in lines if not (TIMING_FAIL.match(l) and "Hold/min time violation" in l)]
+    if n:
+        out.append(f"{left[-1] if left else 'ERROR'}: Hold/min time violation: {n} remain after hold-fix")
+    return out
+
+
+def timing_misses(d):
+    """Why nextpnr would have failed the build in d without --timing-allow-fail ([] = it meets timing): the timing
+    lines that option turns from errors into warnings (common/kernel/timing_log.cc: a clock or clock pair below its
+    target, a max delay over its requirement, a hold / min time violation), anywhere in its nextpnr.log as nextpnr's
+    own verdict counts every timing report of the run."""
+    log = d / "nextpnr.log"
+    if not log.exists():
+        return [f"no {log.name}"]
+    out = []
+    for line in post_fix_lines(log.read_text(errors="replace")):
+        m = TIMING_FAIL.match(line)
+        if m and m.group(1).strip() not in out:
+            out.append(m.group(1).strip())
+    return out
+
+
+def fmax_of(d):
+    r = d / "report.json"
+    return min(v["achieved"] for v in json.loads(r.read_text())["fmax"].values()) if r.exists() else -1.0
+
+
+def pick(label, cands, allow_fail=False):
+    """(the candidate build with the highest Fmax among those that meet timing, Fmax of each, timing misses of each);
+    exits when none meets timing, unless allow_fail (then the fastest)."""
+    scores = {c.name: fmax_of(c) for c in cands}
+    misses = {c.name: timing_misses(c) for c in cands}
+    if all(misses.values()) and not allow_fail:
+        sys.exit(f"{label}: no candidate meets timing ("
+                 + "; ".join(f"{n}: {'; '.join(m)}" for n, m in misses.items())
+                 + f"), builds under {cands[0].parent}")
+    return max(cands, key=lambda c: (not misses[c.name], scores[c.name], -cands.index(c))), scores, misses
+
+
+def select_build(label, cands, dst, top, dry, allow_fail=False):
+    """Copy the candidate build with the highest Fmax (nextpnr timer) among those that meet timing to dst; record
+    the choice. Candidates are built with --timing-allow-fail, so one that misses timing does not end the flow
+    before the next is built; the timing verdict is taken here, on the candidates: none meets timing -> stop
+    (with allow_fail: the fastest one is taken). flow/dfx_select_test.py tests it."""
+    if (dst / f"{top}.bit").exists():
+        return dst
+    print(f"[{'dry' if dry else 'run'}] select {label}: best of {[c.name for c in cands]} -> {dst.name}")
+    if dry:
+        return dst
+    best, scores, misses = pick(label, cands, allow_fail)
+    shutil.copytree(best, dst)
+    sel = {"from": best.name, "fmax": scores}
+    if any(misses.values()):
+        sel["timing_misses"] = {n: m for n, m in misses.items() if m}
+        print(f"[run] select {label}: {', '.join(n for n, m in misses.items() if m)} missed timing; "
+              f"took {best.name}")
+    (dst / "selected.json").write_text(json.dumps(sel, indent=1) + "\n")
+    return dst
+
+
 def write(name, out, text, dry):
     if out.exists():
         print(f"[skip] {name}: {out.name} exists")
@@ -155,6 +258,20 @@ def write(name, out, text, dry):
 
 def yosys(script):
     return [build_openxc7.tool("yosys"), "-p", script]
+
+
+def synth_xilinx(top, flags=""):
+    """synth_xilinx for the static design or an RM: with the release plugin xilinx_dsp_init in the toolchain its
+    map_dsp step runs xilinx_dsp_init (CONFIG["map_dsp"]), otherwise the plain command."""
+    base = f"synth_xilinx -flatten -abc9 -arch xc7{' ' + flags if flags else ''} -top {top}"
+    so = ROOT / CONFIG["dsp_init_plugin"]
+    if not so.exists():
+        return base
+    return f"plugin -i {so}; {base} -run begin:map_dsp; {CONFIG['map_dsp']}; {base} -run coarse:"
+
+
+def synth_rm():
+    return synth_xilinx("rm_slot", "-noiopad -noclkbuf")
 
 
 def shared_slicem_sites(spec):
@@ -242,7 +359,7 @@ def main_multi(a, dry, var):
     tag = lambda cfg: "_".join(cfg)
     static = out / "static_synth.json"
     rtl = " ".join(str(src / f) for f in CONFIG["static_rtl"])
-    run("synth static", static, yosys(f"read_verilog -sv {rtl}; synth_xilinx -flatten -abc9 -arch xc7 -top {top}; "
+    run("synth static", static, yosys(f"read_verilog -sv {rtl}; {synth_xilinx(top)}; "
                                       f"write_json {static}"), dry)
     nframes = check_partitions(parts)
     write("region.txt", out / "region.txt", "".join(f"{p['name']} {p['inst']} {p['region']}\n" for p in parts), dry)
@@ -260,8 +377,8 @@ def main_multi(a, dry, var):
         for rm in p["rms"]:
             rj = d / f"rm_{rm}_synth.json"
             run(f"synth {p['name']} rm {rm}", rj,
-                yosys(f"read_verilog -sv {shell} {rmsrc / CONFIG['rms'][rm]}; synth_xilinx -flatten -abc9 -arch xc7 "
-                      f"-noiopad -noclkbuf -top rm_slot; rename -enumerate -pattern rmx_% rm_slot; {ren}write_json {rj}"), dry)
+                yosys(f"read_verilog -sv {shell} {rmsrc / CONFIG['rms'][rm]}; {synth_rm()}; "
+                      f"rename -enumerate -pattern rmx_% rm_slot; {ren}write_json {rj}"), dry)
             synth[(p["name"], rm)] = rj
     cfg0 = tuple(p["rms"][0] for p in parts)
     configs = [tuple(c) for c in CONFIG["configs"]]
@@ -289,7 +406,8 @@ def main_multi(a, dry, var):
                "--xdc", str(xdcf), "--nextpnr", str(npnr), "--chipdb", str(chipdb), "--out", str(d), "--run"]
         cmd += ["--db-root", str(ROOT / var["db_root"])] if var.get("db_root") else []
         cmd += [x for o in opts for x in ("--opt", o)] + [f"--nextpnr-arg={x}" for x in var["args"]]
-        run(f"pnr {name}", d / f"{top}.bit", cmd, dry)
+        cmd += ["--seed", str(a.seed)] if a.seed is not None else []
+        run_pnr(f"pnr {name}", d, top, cmd, dry)
         return d
 
     def compose(name, sources, no_cells=()):
@@ -370,7 +488,7 @@ def main_auto(a, dry, var):
     inst = CONFIG["rm_inst"]
     static = out / "static_synth.json"
     rtl = " ".join(str(src / f) for f in CONFIG["static_rtl"])
-    run("synth static", static, yosys(f"read_verilog -sv {rtl}; synth_xilinx -flatten -abc9 -arch xc7 -top {top}; "
+    run("synth static", static, yosys(f"read_verilog -sv {rtl}; {synth_xilinx(top)}; "
                                       f"write_json {static}"), dry)
     viol = region.pair_violations(region.load_grid(), CONFIG["region"])
     if viol:
@@ -401,8 +519,8 @@ def main_auto(a, dry, var):
         linked[key] = link(key, rj)
     for rm in a.rms:
         rj = out / f"rm_{rm}_synth.json"
-        run(f"synth rm {rm}", rj, yosys(f"read_verilog -sv {rm_shell} {rmsrc / CONFIG['rms'][rm]}; synth_xilinx -flatten "
-                                        f"-abc9 -arch xc7 -noiopad -noclkbuf -top rm_slot; rename -enumerate -pattern rmx_% "
+        run(f"synth rm {rm}", rj, yosys(f"read_verilog -sv {rm_shell} {rmsrc / CONFIG['rms'][rm]}; {synth_rm()}; "
+                                        f"rename -enumerate -pattern rmx_% "
                                         f"rm_slot; write_json {rj}"), dry)
         linked[rm] = link(rm, rj)
     place_key, place_name = "greybuf", "greybuf_p"
@@ -411,8 +529,8 @@ def main_auto(a, dry, var):
         run("gen union core", uv, [py, str(FLOW / "gen_shell2.py"), str(spec), str(uv), "--union"] + union, dry)
         rj = out / "rm_union_synth.json"
         reads = "".join(f"read_verilog -sv {rmsrc / CONFIG['rms'][r]}; rename rm_core rm_core_{r}; " for r in union)
-        run("synth union", rj, yosys(f"{reads}read_verilog -sv {rm_shell} {uv}; synth_xilinx -flatten -abc9 -arch xc7 "
-                                     f"-noiopad -noclkbuf -top rm_slot; rename -enumerate -pattern rmx_% rm_slot; "
+        run("synth union", rj, yosys(f"{reads}read_verilog -sv {rm_shell} {uv}; {synth_rm()}; "
+                                     f"rename -enumerate -pattern rmx_% rm_slot; "
                                      f"write_json {rj}"), dry)
         linked["union"] = link("union", rj)
         place_key, place_name = "union", "union_p"
@@ -432,28 +550,16 @@ def main_auto(a, dry, var):
             cmd += ["--seed", str(seed)]
         elif a.seed is not None:
             cmd += ["--seed", str(a.seed)]
-        run(f"pnr {name}", d / f"{top}.bit", cmd, dry)
+        run_pnr(f"pnr {name}", d, top, cmd, dry)
         return d
 
     def cand_seed(k):
         return (a.seed if a.seed is not None else 1) + CONFIG["candidate_seed_step"] * k
 
-    def fmax_of(d):
-        r = d / "report.json"
-        return min(v["achieved"] for v in json.loads(r.read_text())["fmax"].values()) if r.exists() else -1.0
+    def select(label, cands, dst, allow_fail=False):
+        return select_build(label, cands, dst, top, dry, allow_fail)
 
-    def select(label, cands, dst):
-        """Copy the candidate build with the highest Fmax (nextpnr timer) to dst; record the choice."""
-        if (dst / f"{top}.bit").exists():
-            return dst
-        print(f"[{'dry' if dry else 'run'}] select {label}: best of {[c.name for c in cands]} -> {dst.name}")
-        if dry:
-            return dst
-        scores = {c.name: fmax_of(c) for c in cands}
-        best = max(cands, key=lambda c: (scores[c.name], -cands.index(c)))
-        shutil.copytree(best, dst)
-        (dst / "selected.json").write_text(json.dumps({"from": best.name, "fmax": scores}, indent=1) + "\n")
-        return dst
+    taf = ["--timing-allow-fail"]
 
     def replay_xdc(name, loc):
         xf = out / name
@@ -501,7 +607,8 @@ def main_auto(a, dry, var):
         for fix in modes:
             gopts, gxdc = grey_inputs(fix)
             for k in range(n_static):
-                cands.append(pnr("grey", f"grey_s_c{'f' if fix else 'u'}{k}", gxdc, gopts + pin_opts, seed=cand_seed(k)))
+                cands.append(pnr("grey", f"grey_s_c{'f' if fix else 'u'}{k}", gxdc, gopts + pin_opts, taf,
+                                 seed=cand_seed(k)))
         ds = select("greybox static", cands, out / "grey_s")
     ref = out / "static"
     keep = [x for p in CONFIG["rm_ports"] for x in ("--keep", rf"{inst}\.{p}")]
@@ -532,7 +639,8 @@ def main_auto(a, dry, var):
             single = len(tries) == 1
             sfx = "" if single else f"_c{k}"
             seed = None if single or isinstance(k, str) else cand_seed(k)
-            dpx = pnr(key, f"{rm}_p{sfx}", Path(str(px) + ".xdc"), [], pargs, seed=seed)
+            dpx = pnr(key, f"{rm}_p{sfx}", Path(str(px) + ".xdc"), [], tuple(pargs) + (() if single else tuple(taf)),
+                      seed=seed)
             mp = out / f"{rm}_place{sfx}"
             run(f"dump {rm} placement{sfx}", Path(str(mp) + ".preplaced"),
                 [py, str(FLOW / "replay_dump.py"), str(dpx / f"{top}_routed.json"), str(mp), "--exclude", "",
@@ -542,8 +650,9 @@ def main_auto(a, dry, var):
                 write(f"{rm} + static placement{sfx}", both, Path(str(ref) + ".preplaced").read_text()
                       + Path(str(mp) + ".preplaced").read_text(), dry)
             opts = [f"preplaced={both}", f"prerouted={pp}.prerouted", f"partition-pins={pp}.partpins"]
-            cands.append(pnr(rm, f"{rm}_n{sfx}", rxdc, opts, seed=seed))
-        builds[rm] = cands[0] if len(cands) == 1 else select(f"module {rm}", cands, out / f"{rm}_n")
+            cands.append(pnr(rm, f"{rm}_n{sfx}", rxdc, opts, () if single else taf, seed=seed))
+        builds[rm] = cands[0] if len(cands) == 1 else select(f"module {rm}", cands, out / f"{rm}_n",
+                                                             allow_fail=rm in a.timing_allow_fail)
     checks = out / "checks"
     for d in [dp, ds] + list(builds.values()):
         pj = checks / f"pips_{d.name}.json"
@@ -614,7 +723,7 @@ def main():
     top = CONFIG["top"]
     static = out / "static_synth.json"
     rtl = " ".join(str(src / f) for f in CONFIG["static_rtl"])
-    run("synth static", static, yosys(f"read_verilog -sv {rtl}; synth_xilinx -flatten -abc9 -arch xc7 -top {top}; "
+    run("synth static", static, yosys(f"read_verilog -sv {rtl}; {synth_xilinx(top)}; "
                                       f"write_json {static}"), dry)
     shell = out / "rm_shell_native.v"
     shell_src = rmsrc / CONFIG["rm_shell"]
@@ -643,8 +752,8 @@ def main():
         synth_list.insert(0, (a.rms[0], f"{a.rms[0]}_ref", shell))
     for rm, key, sh in synth_list:
         rj = out / f"rm_{key}_synth.json"
-        run(f"synth rm {key}", rj, yosys(f"read_verilog -sv {sh} {rmsrc / CONFIG['rms'][rm]}; synth_xilinx -flatten -abc9 "
-                                         f"-arch xc7 -noiopad -noclkbuf -top rm_slot; rename -enumerate -pattern rmx_% rm_slot; "
+        run(f"synth rm {key}", rj, yosys(f"read_verilog -sv {sh} {rmsrc / CONFIG['rms'][rm]}; {synth_rm()}; "
+                                         f"rename -enumerate -pattern rmx_% rm_slot; "
                                          f"write_json {rj}"), dry)
         lj = out / f"cfg_{key}_linked.json"
         run(f"link {key}", lj, yosys(f"read_json {static}; delete =A:blackbox; read_json {rj}; delete =A:blackbox; "
@@ -664,7 +773,7 @@ def main():
         cmd += ["--db-root", str(ROOT / var["db_root"])] if var.get("db_root") else []
         cmd += [x for o in opts for x in ("--opt", o)] + [f"--nextpnr-arg={x}" for x in list(var["args"]) + list(extra)]
         cmd += ["--seed", str(a.seed)] if a.seed is not None else []
-        run(f"pnr {name}", d / f"{top}.bit", cmd, dry)
+        run_pnr(f"pnr {name}", d, top, cmd, dry)
         return d
 
     first = a.rms[0]

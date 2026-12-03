@@ -32,15 +32,19 @@ fi
 [ "${1:-}" = run ] || { echo "usage: $0 prep | run NAME..."; exit 1; }
 shift
 source "$ROOT/vivado/vivado_slot.sh"
+source "$ROOT/flow/tcl_stage.sh"
 mkdir -p "$OUT" "$WORK"
 cp "$ROOT/vivado/viv_strategy.tcl" "$WORK/run.tcl"
-cp "$ROOT/vivado/build_rte.tcl" "$WORK/run_rte.tcl"
 for n in "$@"; do
   [ -f "$OUT/$n/status.txt" ] && continue
   vivado_acquire3
   echo "$(date +%T) $n on $VIV_HELD"
   log="$OUT/vivado_${n}.log"
-  tcl="$WORK/run.tcl"; [ -f "$SRC/$n/mode.txt" ] && tcl="$WORK/run_rte.tcl"
+  tcl="$WORK/run.tcl"
+  if [ -f "$SRC/$n/mode.txt" ]; then
+    T=$(tcl_run_dir "$OUT" "$n") && tcl_stage "$T" "$ROOT/vivado/build_rte.tcl" "$ROOT/vivado/mux_group.tcl" || { echo "tcl_stage failed for $n"; vivado_release; continue; }
+    tcl="$T/build_rte.tcl"
+  fi
   (cd "$WORK" && exec cmd.exe /c "$(wslpath -w "$VIVADO_BAT")" -mode batch -nojournal -log "$(wslpath -m "$log")" \
     -source "$(wslpath -m "$tcl")" -tclargs "$(wslpath -m "$SRC")" "$(wslpath -m "$OUT")" "$n" \
     > "$WORK/stdout_$n.txt" 2>&1 < /dev/null)

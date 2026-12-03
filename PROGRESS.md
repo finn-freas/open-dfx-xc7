@@ -1,6 +1,7 @@
 # PROGRESS
 
-## Current status (2026-11-05, evening). Everything is offline; nothing has run on hardware.
+## Current status: see docs/RESUME.md "STATE 2026-11-22" (this section was written 2026-11-05, evening).
+- Everything is offline; nothing has run on hardware (as of 2026-11-05).
 - **Feature checklist against Vivado DFX:** docs/dfx-vs-vivado.md.
 - **Default flow:** native confinement in a patched nextpnr (docs/phase8, 9, 11).
   - Regions: CLB only, bottom half, two clock rows (shared frames), CLB+BRAM+DSP, and two independent partitions.

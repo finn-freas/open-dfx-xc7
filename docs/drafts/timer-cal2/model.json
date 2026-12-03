@@ -1,0 +1,123 @@
+{
+ "classes": [
+  [
+   "single",
+   "^(NN|SS|EE|WW|NE|NW|SE|SW|NL|NR|SL|SR|EL|ER|WL|WR)1BEG"
+  ],
+  [
+   "double",
+   "^(NN|SS|EE|WW|NE|NW|SE|SW)2BEG"
+  ],
+  [
+   "quad",
+   "^(NN|SS|EE|WW|NE|NW|SE|SW)4BEG"
+  ],
+  [
+   "hex",
+   "^(NN|SS|EE|WW|NE|NW|SE|SW)6BEG"
+  ],
+  [
+   "long",
+   "^(LH|LV|LVB)(_L)?\\d+$"
+  ],
+  [
+   "bounce",
+   "^(BYP_ALT|FAN_ALT|BYP_BOUNCE|FAN_BOUNCE|GFAN)"
+  ],
+  [
+   "imux",
+   "^IMUX(_L)?\\d+$"
+  ],
+  [
+   "byp",
+   "^BYP(_L)?\\d+$"
+  ],
+  [
+   "ctrl",
+   "^(FAN(_L)?\\d+|CTRL(_L)?\\d+)$"
+  ],
+  [
+   "hard_out",
+   "^(BRAM|DSP|INT_INTERFACE|IO_INT_INTERFACE|BRAM_INT_INTERFACE)_.*LOGIC_OUTS"
+  ],
+  [
+   "bram_in",
+   "^BRAM_"
+  ],
+  [
+   "out_q",
+   "^CLBL[LM]_LOGIC_OUTS[0-7]$"
+  ],
+  [
+   "out_direct",
+   "^CLBL[LM]_LOGIC_OUTS(8|9|1[0-5])$"
+  ],
+  [
+   "out_mux",
+   "^CLBL[LM]_LOGIC_OUTS(1[6-9]|2[0-3])$"
+  ],
+  [
+   "cout",
+   "^CLBL[LM]_(L|LL|M)_COUT_N$"
+  ],
+  [
+   "clb_ce",
+   "^CLBL[LM]_(L|LL|M)_CE$"
+  ],
+  [
+   "clb_sr",
+   "^CLBL[LM]_(L|LL|M)_SR$"
+  ],
+  [
+   "clb_x",
+   "^CLBL[LM]_(L|LL|M)_[A-D]X$"
+  ],
+  [
+   "clb_we",
+   "^CLBL[LM]_(L|LL|M)_WE$"
+  ],
+  [
+   "clb_lut",
+   "^CLBL[LM]_(L|LL|M)_[A-D][1-6]$"
+  ]
+ ],
+ "add": {
+  "bram_in": 13.3,
+  "byp": -157.5,
+  "clb_ce": 121.3,
+  "ctrl": -185.3,
+  "double": -5.4,
+  "hard_out": 20.1,
+  "hex": 13.8,
+  "imux": -353.9,
+  "long": 17.0,
+  "out_mux": 146.3,
+  "out_q": 12.6,
+  "quad": 17.4,
+  "single": -6.8,
+  "bounce": -5
+ },
+ "pin": {
+  "A1": 121.5,
+  "A2": 121.5,
+  "A3": 122.7,
+  "A4": 72.0,
+  "A5": 68.3,
+  "A6": -20
+ },
+ "train": [
+  "rrt2:rv_soc_p5_ua_dxy_s1_full_exact",
+  "rrt2:bram_p5_cb2_cdi_s1_full_exact",
+  "exact:rv_big_p5_ua_dxy_s1_full_exact",
+  "exact:rv_mul_p5_ua_dxy_dq_s1_full_exact"
+ ],
+ "cell": {
+  "margin": 0.0,
+  "lut_o6": 124,
+  "lut_o5": 150,
+  "site_carry": 0,
+  "ff_ce_setup": 16,
+  "ff_sr_setup": 335,
+  "uncertainty": 35
+ }
+}

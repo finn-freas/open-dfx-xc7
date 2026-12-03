@@ -1,0 +1,697 @@
+diff --git a/himbaechel/uarch/xilinx/CMakeLists.txt b/himbaechel/uarch/xilinx/CMakeLists.txt
+index 7d7352c0..1dc47575 100644
+--- a/himbaechel/uarch/xilinx/CMakeLists.txt
++++ b/himbaechel/uarch/xilinx/CMakeLists.txt
+@@ -10,6 +10,7 @@ set(SOURCES
+     hardblock_timing.cc
+     hardblock_timing.inc
+     hold_fix.cc
++    lut_pair.cc
+     mmcm_tables.cc
+     pack_carry.cc
+     pack.cc
+diff --git a/himbaechel/uarch/xilinx/lut_pair.cc b/himbaechel/uarch/xilinx/lut_pair.cc
+new file mode 100644
+index 00000000..0ce2fe78
+--- /dev/null
++++ b/himbaechel/uarch/xilinx/lut_pair.cc
+@@ -0,0 +1,514 @@
++/*
++ *  nextpnr -- Next Generation Place and Route
++ *
++ *  Permission to use, copy, modify, and/or distribute this software for any
++ *  purpose with or without fee is hereby granted, provided that the above
++ *  copyright notice and this permission notice appear in all copies.
++ *
++ *  THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
++ *  WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
++ *  MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
++ *  ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
++ *  WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
++ *  ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
++ *  OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
++ *
++ */
++
++
++
++
++
++
++
++
++
++
++
++
++
++
++
++
++
++
++
++
++
++
++
++
++
++
++
++
++
++#include <algorithm>
++#include <cstdio>
++#include <limits>
++#include <tuple>
++#include "log.h"
++#include "nextpnr.h"
++#include "timing.h"
++#include "util.h"
++#include "xilinx.h"
++
++#define HIMBAECHEL_CONSTIDS "uarch/xilinx/constids.inc"
++#include "himbaechel_constids.h"
++
++NEXTPNR_NAMESPACE_BEGIN
++
++void XilinxImpl::pair_init()
++{
++    if (ctx->args.options.count("lut-pair-crit")) {
++        std::string s = ctx->args.options.at("lut-pair-crit").as<std::string>();
++        int thr = 0, mode = 1, pre = 700, radius = 6;
++        if (sscanf(s.c_str(), "%d,%d,%d,%d", &thr, &mode, &pre, &radius) < 1)
++            log_error("-o lut-pair-crit expects THR[,MODE[,PRE[,RADIUS]]], got '%s'\n", s.c_str());
++        pair_thr = thr;
++        pair_mode = mode;
++        pair_pre_ps = pre;
++        pair_radius = std::max(0, radius);
++        log_info("lut-pair-crit: critical below %s%d ps, rules %d, %d ps per arc before placement, repair radius %d\n",
++                 (mode & 8) ? "worst slack + " : "", thr, mode & 7, pre, pair_radius);
++    }
++    if (ctx->args.options.count("slice-fill")) {
++        std::string s = ctx->args.options.at("slice-fill").as<std::string>();
++        int l = 0, f = -1;
++        if (sscanf(s.c_str(), "%d,%d", &l, &f) < 1)
++            log_error("-o slice-fill expects L[,F], got '%s'\n", s.c_str());
++        fill_lut = l;
++        fill_ff = f < 0 ? l : f;
++        log_info("slice-fill: at most %d LUT cells and %d flip-flops in a slice\n", fill_lut, fill_ff);
++    }
++}
++
++
++bool XilinxImpl::fill_free_cell(const CellInfo *c) const
++{
++    if (c->cluster == ClusterId())
++        return true;
++    const CellInfo *root = ctx->getClusterRootCell(c->cluster);
++    return root != nullptr && root->type == id_SLICE_LUTX && !root->constr_abs_z;
++}
++
++bool XilinxImpl::slice_fill_ok(const LogicTileStatus &lts) const
++{
++    for (int h = 0; h < 2; h++) {
++        int nl = 0, nl_free = 0, nf = 0, nf_free = 0;
++        for (int k = 0; k < 4; k++) {
++            int e = h * 4 + k;
++            for (int b : {int(BEL_6LUT), int(BEL_5LUT)}) {
++                const CellInfo *c = lts.cells[(e << 4) | b];
++                if (c != nullptr) {
++                    nl++;
++                    nl_free += fill_free_cell(c);
++                }
++            }
++            for (int b : {int(BEL_FF), int(BEL_FF2)}) {
++                const CellInfo *c = lts.cells[(e << 4) | b];
++                if (c != nullptr) {
++                    nf++;
++                    nf_free += fill_free_cell(c);
++                }
++            }
++        }
++        if (fill_lut > 0 && nl > fill_lut && nl_free > 0)
++            return false;
++        if (fill_ff > 0 && nf > fill_ff && nf_free > 0)
++            return false;
++    }
++    return true;
++}
++
++
++int XilinxImpl::pair_violation(const LogicTileStatus &lts, int i) const
++{
++    CellInfo *l6c = lts.cells[(i << 4) | BEL_6LUT];
++    CellInfo *l5c = lts.cells[(i << 4) | BEL_5LUT];
++    CellInfo *ff1c = lts.cells[(i << 4) | BEL_FF];
++    CellInfo *ff2c = lts.cells[(i << 4) | BEL_FF2];
++    if ((pair_mode & 1) && l6c != nullptr && l5c != nullptr && (pair_is_crit(l6c) || pair_is_crit(l5c))) {
++        const bool one_cluster = l6c->cluster != ClusterId() && l6c->cluster == l5c->cluster;
++        if (!one_cluster)
++            return 1;
++    }
++    if ((pair_mode & 2) && l5c != nullptr && pair_is_crit(l5c)) {
++        const bool free_z = l5c->cluster == ClusterId() || (l5c->cluster == l5c->name && !l5c->constr_abs_z);
++        if (free_z) {
++            const NetInfo *o = l5c->getPort(id_O6);
++            if (o == nullptr)
++                o = l5c->getPort(id_O5);
++            if (o != nullptr)
++                for (auto &usr : o->users) {
++                    const bool own_ff = (usr.cell == ff1c || usr.cell == ff2c) && usr.port == id_D;
++                    if (!own_ff)
++                        return 2;
++                }
++        }
++    }
++    if ((pair_mode & 4) && ff2c != nullptr && pair_is_crit(ff2c)) {
++        const bool free_z = ff2c->cluster == ClusterId() ||
++                            (l5c != nullptr && ff2c->cluster == l5c->name && !l5c->constr_abs_z);
++        if (free_z)
++            return 4;
++    }
++    return 0;
++}
++
++void XilinxImpl::pair_flags(bool placed)
++{
++    if (!(pair_mode & 7))
++        return;
++    TimingAnalyser tmg(ctx);
++    tmg.setup_only = true;
++    tmg.setup();
++    if (!placed) {
++        for (auto &n : ctx->nets) {
++            NetInfo *ni = n.second.get();
++            if (ni->driver.cell == nullptr)
++                continue;
++            for (auto &usr : ni->users) {
++                if (usr.cell == nullptr)
++                    continue;
++                int cnt = 0;
++                if (ctx->getPortTimingClass(usr.cell, usr.port, cnt) == TMG_CLOCK_INPUT)
++                    continue;
++                tmg.set_route_delay(CellPortKey(usr), DelayPair(delay_t(pair_pre_ps)));
++            }
++        }
++        tmg.run(false);
++    } else {
++        tmg.run();
++    }
++    const delay_t none = std::numeric_limits<delay_t>::max();
++    auto port_slack = [&](const CellInfo *c, IdString p) {
++        float s = tmg.get_setup_slack(CellPortKey(c->name, p));
++        return (s > -1.0e9f && s < 1.0e9f) ? delay_t(s) : none;
++    };
++    auto cell_slack = [&](const CellInfo *ci) {
++        delay_t sl = none;
++        for (auto &port : ci->ports) {
++            const NetInfo *ni = port.second.net;
++            if (ni == nullptr)
++                continue;
++            if (port.second.type == PORT_IN && ci->type == id_SLICE_LUTX)
++                sl = std::min(sl, port_slack(ci, port.first));
++            else if (port.second.type == PORT_OUT)
++                for (auto &usr : ni->users)
++                    if (usr.cell != nullptr)
++                        sl = std::min(sl, port_slack(usr.cell, usr.port));
++        }
++        return sl;
++    };
++    std::vector<std::pair<CellInfo *, delay_t>> sl;
++    delay_t worst = none;
++    for (auto &c : ctx->cells) {
++        CellInfo *ci = c.second.get();
++        if (!ci->type.in(id_SLICE_LUTX, id_SLICE_FFX))
++            continue;
++        delay_t s = cell_slack(ci);
++        sl.emplace_back(ci, s);
++        worst = std::min(worst, s);
++    }
++    const delay_t thr = (pair_mode & 8) ? (worst == none ? none : worst + pair_thr) : pair_thr;
++    pair_crit.assign(ctx->cells.size(), 0);
++    int n_lut = 0, n_ff = 0, c_lut = 0, c_ff = 0;
++    for (auto &e : sl) {
++        const bool lut = e.first->type == id_SLICE_LUTX;
++        (lut ? n_lut : n_ff)++;
++        if (e.second == none || e.second >= thr)
++            continue;
++        if (size_t(e.first->flat_index) < pair_crit.size())
++            pair_crit[e.first->flat_index] = 1;
++        (lut ? c_lut : c_ff)++;
++    }
++    log_info("lut-pair-crit (%s): worst slack %.3f ns, threshold %.3f ns, critical %d of %d LUTs, %d of %d "
++             "flip-flops\n",
++             placed ? "placed" : "before placement", worst == none ? 0.0 : ctx->getDelayNS(worst),
++             thr == none ? 0.0 : ctx->getDelayNS(thr), c_lut, n_lut, c_ff, n_ff);
++}
++
++void XilinxImpl::pair_break(const char *stage)
++{
++    if (!(pair_mode & 7))
++        return;
++    pair_rules_off = true;
++    dict<std::pair<int, int>, std::vector<BelId>> lut_bels, ff_bels;
++    for (auto bel : ctx->getBels()) {
++        if (!is_logic_tile(bel))
++            continue;
++        Loc l = ctx->getBelLocation(bel);
++        const int f = l.z & 0xF;
++        if (f == BEL_6LUT || f == BEL_5LUT)
++            lut_bels[std::make_pair(l.x, l.y)].push_back(bel);
++        else if (f == BEL_FF || f == BEL_FF2)
++            ff_bels[std::make_pair(l.x, l.y)].push_back(bel);
++    }
++    for (auto *m : {&lut_bels, &ff_bels})
++        for (auto &e : *m)
++            std::stable_sort(e.second.begin(), e.second.end(), [&](BelId a, BelId b) {
++                return (ctx->getBelLocation(a).z & 1) < (ctx->getBelLocation(b).z & 1);
++            });
++
++    auto movable = [&](const CellInfo *c) {
++        return c->belStrength <= STRENGTH_STRONG && c->region == nullptr && !c->isPseudo() &&
++               !c->attrs.count(id_X_LUT_AS_DRAM) && !c->attrs.count(id_X_LUT_AS_SRL);
++    };
++
++    auto unit_of = [&](CellInfo *c, std::vector<CellInfo *> &mem) {
++        mem.clear();
++        if (c == nullptr || c->bel == BelId() || !movable(c))
++            return false;
++        if (c->cluster == ClusterId()) {
++            mem.push_back(c);
++            return true;
++        }
++        CellInfo *root = ctx->getClusterRootCell(c->cluster);
++        if (root == nullptr || root->type != id_SLICE_LUTX || root->constr_abs_z || root->bel == BelId() ||
++            root->constr_children.size() > 3 || !movable(root))
++            return false;
++        mem.push_back(root);
++        for (auto *ch : root->constr_children) {
++            if (!ch->type.in(id_SLICE_LUTX, id_SLICE_FFX) || ch->bel == BelId() || !ch->constr_children.empty() ||
++                !movable(ch))
++                return false;
++            mem.push_back(ch);
++        }
++        return true;
++    };
++    typedef std::vector<std::pair<CellInfo *, BelId>> Target;
++    auto unit_target = [&](const std::vector<CellInfo *> &mem, BelId root_bel, Target &target) {
++        target.clear();
++        if (root_bel == BelId())
++            return false;
++        if (mem.size() == 1 && mem.front()->cluster == ClusterId()) {
++            target.emplace_back(mem.front(), root_bel);
++            return true;
++        }
++        if (!ctx->getClusterPlacement(mem.front()->cluster, root_bel, target) || target.size() != mem.size())
++            return false;
++        for (auto &t : target)
++            if (t.second == BelId())
++                return false;
++        return true;
++    };
++    auto letter_clean = [&](BelId bel) {
++        auto &ts = tile_status.at(bel.tile);
++        if (!ts.lts)
++            return true;
++        int z = ctx->getBelLocation(bel).z;
++        return pair_violation(*ts.lts, (z >> 4) & 7) == 0;
++    };
++
++    auto apply = [&](const Target &target) {
++        std::vector<std::tuple<CellInfo *, BelId, PlaceStrength>> old;
++        for (auto &t : target)
++            old.emplace_back(t.first, t.first->bel, t.first->belStrength);
++        for (auto &o : old)
++            ctx->unbindBel(std::get<1>(o));
++        bool ok = true;
++        size_t bound = 0;
++        for (size_t i = 0; i < target.size() && ok; i++) {
++            auto &t = target[i];
++            if (t.second == BelId() || !ctx->checkBelAvail(t.second) ||
++                !ctx->isValidBelForCellType(t.first->type, t.second)) {
++                ok = false;
++                break;
++            }
++            ctx->bindBel(t.second, t.first, std::get<2>(old[i]));
++            bound++;
++        }
++        if (ok)
++            for (auto &t : target)
++                if (!ctx->isBelLocationValid(t.second) || !letter_clean(t.second)) {
++                    ok = false;
++                    break;
++                }
++        if (ok)
++            for (auto &o : old)
++                if (!ctx->isBelLocationValid(std::get<1>(o)) || !letter_clean(std::get<1>(o))) {
++                    ok = false;
++                    break;
++                }
++        if (!ok) {
++            for (size_t i = 0; i < bound; i++)
++                ctx->unbindBel(target[i].second);
++            for (auto &o : old)
++                ctx->bindBel(std::get<1>(o), std::get<0>(o), std::get<2>(o));
++        }
++        return ok;
++    };
++    auto half_bel = [&](BelId bel, bool primary) {
++        Loc l = ctx->getBelLocation(bel);
++        const int f = l.z & 0xF;
++        if (f == BEL_6LUT || f == BEL_5LUT)
++            l.z = (l.z & ~0xF) | (primary ? BEL_6LUT : BEL_5LUT);
++        else
++            l.z = (l.z & ~0xF) | (primary ? BEL_FF : BEL_FF2);
++        return ctx->getBelByLocation(l);
++    };
++    auto in = [](const std::vector<CellInfo *> &v, const CellInfo *c) {
++        return std::find(v.begin(), v.end(), c) != v.end();
++    };
++
++    auto relocate = [&](const std::vector<CellInfo *> &mem) {
++        CellInfo *root = mem.front();
++        Loc cur = ctx->getBelLocation(root->bel);
++        auto &bels = root->type == id_SLICE_LUTX ? lut_bels : ff_bels;
++        Target target;
++        for (int d = 0; d <= pair_radius; d++)
++            for (int dx = -d; dx <= d; dx++) {
++                const int ry = d - std::abs(dx);
++                for (int dy : {-ry, ry}) {
++                    auto it = bels.find(std::make_pair(cur.x + dx, cur.y + dy));
++                    if (it == bels.end())
++                        continue;
++                    for (BelId nb : it->second) {
++                        if (nb == root->bel || !ctx->isValidBelForCellType(root->type, nb))
++                            continue;
++                        if (!unit_target(mem, nb, target))
++                            continue;
++                        bool free = true;
++                        for (auto &t : target) {
++                            CellInfo *o = ctx->getBoundBelCell(t.second);
++                            if (o != nullptr && !in(mem, o)) {
++                                free = false;
++                                break;
++                            }
++                        }
++                        if (free && apply(target))
++                            return true;
++                    }
++                    if (ry == 0)
++                        break;
++                }
++            }
++        return false;
++    };
++
++    struct Site
++    {
++        int tile, letter;
++    };
++    auto scan = [&]() {
++        std::vector<Site> v;
++        for (size_t ti = 0; ti < tile_status.size(); ti++) {
++            if (!tile_status[ti].lts)
++                continue;
++            for (int i = 0; i < 8; i++)
++                if (pair_violation(*tile_status[ti].lts, i))
++                    v.push_back({int(ti), i});
++        }
++        return v;
++    };
++    int n_shift = 0, n_swap = 0, n_moved = 0, n_cleared = 0;
++    auto viol = scan();
++    const int n_viol = int(viol.size());
++    int by_rule[5] = {0, 0, 0, 0, 0};
++    std::vector<CellInfo *> mem, omem;
++    Target target, t2;
++    for (auto &s : viol) {
++        auto &lts = *tile_status[s.tile].lts;
++        int rule = pair_violation(lts, s.letter);
++        if (rule == 0)
++            continue;
++        by_rule[rule]++;
++        CellInfo *l6c = lts.cells[(s.letter << 4) | BEL_6LUT];
++        CellInfo *l5c = lts.cells[(s.letter << 4) | BEL_5LUT];
++        CellInfo *ff2c = lts.cells[(s.letter << 4) | BEL_FF2];
++        bool done = false;
++        if (rule == 2 || rule == 4) {
++            CellInfo *culprit = rule == 2 ? l5c : ff2c;
++            if (unit_of(culprit, mem)) {
++
++                CellInfo *root = mem.front();
++                if (unit_target(mem, half_bel(root->bel, true), target)) {
++                    std::vector<CellInfo *> others;
++                    for (auto &t : target) {
++                        CellInfo *o = ctx->getBoundBelCell(t.second);
++                        if (o != nullptr && !in(mem, o) && !in(others, o))
++                            others.push_back(o);
++                    }
++                    if (others.empty()) {
++                        done = apply(target);
++                        n_shift += done;
++                    } else {
++                        Target all = target;
++                        bool can = true;
++                        std::vector<CellInfo *> seen;
++                        for (CellInfo *o : others) {
++                            if (in(seen, o))
++                                continue;
++                            if (!unit_of(o, omem) || !unit_target(omem, half_bel(omem.front()->bel, false), t2)) {
++                                can = false;
++                                break;
++                            }
++                            for (auto *m : omem)
++                                seen.push_back(m);
++                            for (auto &t : t2)
++                                all.push_back(t);
++                        }
++                        for (auto &t : all) {
++                            CellInfo *o = ctx->getBoundBelCell(t.second);
++                            const bool stays = o != nullptr && !in(mem, o) && !in(seen, o);
++                            if (stays)
++                                can = false;
++                        }
++                        if (can) {
++                            done = apply(all);
++                            n_swap += done;
++                        }
++                    }
++                }
++                if (!done && unit_of(culprit, mem)) {
++                    done = relocate(mem);
++                    n_moved += done;
++                }
++            }
++        } else {
++            CellInfo *first = l5c, *second = l6c;
++            if (pair_is_crit(l5c) && !pair_is_crit(l6c))
++                std::swap(first, second);
++            for (CellInfo *victim : {first, second}) {
++                if (done || !unit_of(victim, mem))
++                    continue;
++                done = relocate(mem);
++                n_moved += done;
++            }
++        }
++    }
++
++    for (auto &s : scan()) {
++        auto &lts = *tile_status[s.tile].lts;
++        while (int rule = pair_violation(lts, s.letter)) {
++            for (int b : {int(BEL_6LUT), int(BEL_5LUT), int(BEL_FF2)}) {
++                CellInfo *c = lts.cells[(s.letter << 4) | b];
++                const bool involved = rule == 1 ? (b != BEL_FF2) : (rule == 2 ? b == BEL_5LUT : b == BEL_FF2);
++                if (c != nullptr && involved && size_t(c->flat_index) < pair_crit.size())
++                    pair_crit[c->flat_index] = 0;
++            }
++            n_cleared++;
++        }
++    }
++    pair_rules_off = false;
++    int n_pairs = 0, n_lone5 = 0, n_ff2 = 0;
++    for (auto &ts : tile_status) {
++        if (!ts.lts)
++            continue;
++        for (int i = 0; i < 8; i++) {
++            const bool l6 = ts.lts->cells[(i << 4) | BEL_6LUT] != nullptr;
++            const bool l5 = ts.lts->cells[(i << 4) | BEL_5LUT] != nullptr;
++            n_pairs += l6 && l5;
++            n_lone5 += l5 && !l6;
++            n_ff2 += ts.lts->cells[(i << 4) | BEL_FF2] != nullptr;
++        }
++    }
++    log_info("lut-pair-crit (%s): %d positions break a rule (shared LUT %d, 5LUT %d, x5FF %d): %d moved to the "
++             "primary bel, %d swapped halves, %d moved away, %d marks dropped; now %d shared LUTs, %d lone 5LUTs, "
++             "%d x5FF\n",
++             stage, n_viol, by_rule[1], by_rule[2], by_rule[4], n_shift, n_swap, n_moved, n_cleared, n_pairs,
++             n_lone5, n_ff2);
++}
++
++NEXTPNR_NAMESPACE_END
+diff --git a/himbaechel/uarch/xilinx/sa_refine.cc b/himbaechel/uarch/xilinx/sa_refine.cc
+index 0601770d..bd5f2ff4 100755
+--- a/himbaechel/uarch/xilinx/sa_refine.cc
++++ b/himbaechel/uarch/xilinx/sa_refine.cc
+@@ -87,6 +87,9 @@ struct SARefine
+     double p_hard = 0.05;
+     int hard_win = 12;
+     int slicemask = 3;
++
++
++    int xmux_ps = 0;
+ 
+     std::vector<NetInfo *> nets;
+     std::vector<int> saved_net_udata;
+@@ -164,17 +167,18 @@ struct SARefine
+         if (sb.tile == db.tile) {
+             Loc sl = ctx->getBelLocation(sb), dl = ctx->getBelLocation(db);
+             const bool same_slice = (sl.z >> 6) == (dl.z >> 6);
+-            if (!same_slice)
+-                return tile_ps;
+             const int st = sl.z & 0xF;
++            const delay_t xm = (st == BEL_5LUT || st == BEL_FF2) ? xmux_ps : 0;
++            if (!same_slice)
++                return tile_ps + xm;
+             const bool ff_src = st == BEL_FF || st == BEL_FF2;
+             const bool lut_in = dp.in(id_A1, id_A2, id_A3, id_A4, id_A5, id_A6);
+             if (lut_in)
+-                return site_lut_ps;
++                return site_lut_ps + xm;
+             if (!ff_src && (dp == id_D || dp.in(id_S0, id_S1, id_S2, id_S3, id_DI0, id_DI1, id_DI2, id_DI3) ||
+                             dp.in(id_I0, id_I1)))
+                 return 0;
+-            return site_other_ps;
++            return site_other_ps + xm;
+         }
+         Loc sl = ctx->getBelLocation(sb), dl = ctx->getBelLocation(db);
+         delay_t m = impl->delay_matrix_lookup(dl.x - sl.x, dl.y - sl.y);
+@@ -184,6 +188,11 @@ struct SARefine
+                       20 * std::max(ay - 6, 0) + 300)) /
+                 2;
+         }
++        if (xmux_ps) {
++            const int st = sl.z & 0xF;
++            if (st == BEL_5LUT || st == BEL_FF2)
++                return alpha_ps + delay_t(beta * m) + xmux_ps;
++        }
+         return alpha_ps + delay_t(beta * m);
+     }
+ 
+@@ -973,6 +982,8 @@ struct SARefine
+                 rmin = std::max(1, int(x));
+             else if (k == "kinds")
+                 kinds = int(x);
++            else if (k == "xmux")
++                xmux_ps = int(x);
+             else if (k == "greedy")
+                 greedy_end = int(x);
+             else
+@@ -1113,7 +1124,11 @@ void XilinxImpl::sa_refine()
+     const bool replay = ctx->args.options.count("preplaced") || ctx->args.options.count("prerouted");
+     if (!asked || replay)
+         return;
+-    SARefine(ctx, this).run(ctx->args.options.at("sa-refine").as<std::string>());
++    const std::string sa_opts = ctx->args.options.at("sa-refine").as<std::string>();
++
++    if (sa_opts.find("xmux=") != std::string::npos && ctx->args.options.count("lut6-first"))
++        lut6_first();
++    SARefine(ctx, this).run(sa_opts);
+ }
+ 
+ NEXTPNR_NAMESPACE_END
+diff --git a/himbaechel/uarch/xilinx/xilinx.cc b/himbaechel/uarch/xilinx/xilinx.cc
+index 3c845d7f..a6105560 100644
+--- a/himbaechel/uarch/xilinx/xilinx.cc
++++ b/himbaechel/uarch/xilinx/xilinx.cc
+@@ -84,6 +84,12 @@ po::options_description XilinxImpl::getUArchOptions()
+                            "detour, larger ones by a feedthrough LUT; optional value sets the max passes (default 8)");
+     specific.add_options()("lut6-first", "after placement, move a LUT alone on a 5LUT to its 6LUT and a flip-flop alone on "
+                            "an x5FF to its xFF where the tile stays legal (their outputs then avoid the slower xMUX pin)");
++    specific.add_options()("lut-pair-crit", po::value<std::string>(),
++                           "THR[,MODE[,PRE[,RADIUS]]]: cells with setup slack below THR ps do not share a physical "
++                           "LUT (MODE bit 0), stay off the 5LUT (bit 1) and the x5FF (bit 2); bit 3: THR is relative "
++                           "to the worst slack; bit 4: no estimate before placement (PRE ps per arc)");
++    specific.add_options()("slice-fill", po::value<std::string>(),
++                           "L[,F]: at most L LUT cells and F flip-flops in a slice (of 8 each)");
+     specific.add_options()("lut-a6-perm", "with a chipdb that has the A6 LUT permutation pips: let the router put "
+                            "an input of a LUT that sits alone on the 6LUT on the A6 pin (off: those pips are unused)");
+     specific.add_options()("carry-di-bypass", po::value<std::string>()->implicit_value(""),
+@@ -1036,6 +1042,9 @@ void XilinxImpl::prePlace()
+     index_control_sets();
+     init_hardblock_timing();
+     cell_tags_set = true;
++    pair_init();
++    if ((pair_mode & 7) && !(pair_mode & (16 | 32)))
++        pair_flags(false);
+     for (auto &cell : ctx->cells) {
+         CellInfo *ci = cell.second.get();
+         if (ci->bel != BelId())
+@@ -1210,6 +1219,10 @@ void XilinxImpl::postPlace()
+     // 30), with the measured delay matrix giving its estimates.  Off unless asked for, until it is measured on xc7
+     // (docs/physopt-pass-proposal.md in the tools repository).
+     replace_around_brams();
++    if ((pair_mode & 7) && !(pair_mode & 32)) {
++        pair_flags(true);
++        pair_break("after legalisation");
++    }
+     sa_refine();
+     const bool timing_opt_asked = ctx->args.options.count("timing-opt");
+     if (timing_opt_asked) {
+@@ -1225,6 +1238,10 @@ void XilinxImpl::postPlace()
+         log_info("timing-opt: radius %d tiles, %d rounds\n", cfg.radius, cfg.iterations);
+         timing_opt(ctx, cfg);
+     }
++    if (pair_mode & 7) {
++        pair_flags(true);
++        pair_break("after refinement");
++    }
+     if (ctx->args.options.count("lut6-first"))
+         lut6_first();
+     fixup_placement();
+diff --git a/himbaechel/uarch/xilinx/xilinx.h b/himbaechel/uarch/xilinx/xilinx.h
+index 347989d6..64e5b86d 100644
+--- a/himbaechel/uarch/xilinx/xilinx.h
++++ b/himbaechel/uarch/xilinx/xilinx.h
+@@ -282,6 +282,23 @@ struct XilinxImpl : HimbaechelAPI
+     void configurePlacerStatic(PlacerStaticCfg &cfg) override;
+     void configureRouter2(Router2Cfg &cfg) override;
+ 
++
++    int pair_mode = 0, pair_pre_ps = 700, pair_radius = 6;
++    delay_t pair_thr = 0;
++    int fill_lut = 0, fill_ff = 0;
++    bool pair_rules_off = false;
++    std::vector<uint8_t> pair_crit;
++    bool pair_is_crit(const CellInfo *c) const
++    {
++        return c != nullptr && size_t(c->flat_index) < pair_crit.size() && pair_crit[c->flat_index];
++    }
++    void pair_init();
++    void pair_flags(bool placed);
++    void pair_break(const char *stage);
++    int pair_violation(const LogicTileStatus &lts, int i) const;
++    bool fill_free_cell(const CellInfo *c) const;
++    bool slice_fill_ok(const LogicTileStatus &lts) const;
++
+     void fixup_placement();
+     void fixup_routing();
+     void fixup_hold();
+diff --git a/himbaechel/uarch/xilinx/xilinx_place.cc b/himbaechel/uarch/xilinx/xilinx_place.cc
+index 18d0d941..331de00e 100644
+--- a/himbaechel/uarch/xilinx/xilinx_place.cc
++++ b/himbaechel/uarch/xilinx/xilinx_place.cc
+@@ -100,6 +100,12 @@ bool XilinxImpl::xc7_logic_tile_valid(IdString tile_type, const LogicTileStatus
+         if (needs_a6_or_second_output)
+             return false;
+     }
++    if ((pair_mode & 7) && !pair_rules_off)
++        for (int i = 0; i < 8; i++)
++            if (pair_violation(lts, i))
++                return false;
++    if ((fill_lut > 0 || fill_ff > 0) && !slice_fill_ok(lts))
++        return false;
+     // Per-position site-exit (OUTMUX) budget, run UNCONDITIONALLY.  Each
+     // letter position has exactly ONE selectable output pin ([A-D]MUX: O5,
+     // XOR = carry O, CY = carry CO, A5Q, ...) besides the dedicated O6 pin

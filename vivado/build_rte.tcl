@@ -114,6 +114,261 @@ proc dump_paths_cells {fn n} {
     close $f
 }
 
+proc xf_on {src} { return [expr {([info exists ::env(RTE_XF)] && $::env(RTE_XF) eq "1") || [file exists $src/xf.flag]}] }
+
+source [file join [file dirname [file normalize [info script]]] mux_group.tcl]
+set ::tcl_run_dir [file dirname [file normalize [info script]]]
+proc tcl_md5_record {out} {
+    set f [file join $::tcl_run_dir tcl_md5.txt]
+    if {[file exists $f]} { file copy -force $f [file join $out tcl_md5.txt] }
+}
+
+proc xf_ram_tie {cell loc lf} {
+    set n 0
+    set site [lindex [split $loc /] 0]
+    if {![regexp {^([A-D])5?FF$} [lindex [split $loc /] end] -> L]} { return 0 }
+    set dnet [get_nets -quiet -of_objects [get_pins -quiet -of_objects [get_cells $cell] -filter {REF_PIN_NAME == D}]]
+    if {$dnet eq ""} { return 0 }
+    set tops {}
+    foreach c [get_cells -quiet -of_objects [get_bels -of_objects [get_sites $site]]] {
+        set pc [get_property PARENT $c]
+        set top $c
+        if {$pc ne "" && [get_cells -quiet $pc] ne "" && [get_property PRIMITIVE_LEVEL [get_cells $pc]] eq "MACRO"} { set top [get_cells $pc] }
+        if {[string match RAM* [get_property REF_NAME $top]] && [lsearch -exact $tops $top] < 0} { lappend tops $top }
+    }
+    foreach top $tops {
+        set outs [get_pins -quiet -of_objects $top -filter "DIRECTION == OUT && REF_PIN_NAME =~ DO${L}*"]
+        set ins [get_pins -quiet -of_objects $top -filter "DIRECTION == IN && REF_PIN_NAME =~ DI${L}*"]
+        if {![llength $outs] || ![llength $ins]} { continue }
+        set read 0
+        foreach p $outs {
+            set on [get_nets -quiet -of_objects $p]
+            if {$on ne "" && [llength [get_pins -quiet -leaf -of_objects $on -filter {DIRECTION == IN}]]} { set read 1 }
+        }
+        if {$read} { continue }
+        foreach p $ins {
+            set net [get_nets -quiet -of_objects $p]
+            if {$net ne "" && [get_property TYPE $net] ni {GROUND POWER}} { continue }
+            if {$net ne ""} { disconnect_net -objects $p }
+            connect_net -net $dnet -objects $p
+            set_false_path -to [get_pins -leaf -of_objects [get_nets -of_objects $p] -filter "NAME =~ [get_property NAME $top]/*"]
+            puts $lf "xf_ram_tie $p [expr {$net eq {} ? {-} : $net}] -> $dnet"
+            incr n
+        }
+    }
+    return $n
+}
+
+proc xr_ram_tie_bits {cell loc lf} {
+    set n 0
+    set site [lindex [split $loc /] 0]
+    if {![regexp {^([A-D])5?FF$} [lindex [split $loc /] end] -> L]} { return 0 }
+    set dnet [get_nets -quiet -of_objects [get_pins -quiet -of_objects [get_cells $cell] -filter {REF_PIN_NAME == D}]]
+    if {$dnet eq ""} { return 0 }
+    set tops {}
+    foreach c [get_cells -quiet -of_objects [get_bels -of_objects [get_sites $site]]] {
+        set pc [get_property PARENT $c]
+        set top $c
+        if {$pc ne "" && [get_cells -quiet $pc] ne "" && [get_property PRIMITIVE_LEVEL [get_cells $pc]] eq "MACRO"} { set top [get_cells $pc] }
+        if {[string match RAM* [get_property REF_NAME $top]] && [lsearch -exact $tops $top] < 0} { lappend tops $top }
+    }
+    foreach top $tops {
+        set tn [get_property NAME $top]
+        foreach p [get_pins -quiet -of_objects $top -filter "DIRECTION == OUT && REF_PIN_NAME =~ DO${L}*"] {
+            set on [get_nets -quiet -of_objects $p]
+            if {$on ne "" && [llength [get_pins -quiet -leaf -of_objects $on -filter {DIRECTION == IN}]]} { continue }
+            set suffix [string range [get_property NAME $p] [string length "$tn/DO$L"] end]
+            set q [get_pins -quiet "$tn/DI$L$suffix"]
+            if {$q eq ""} { continue }
+            set net [get_nets -quiet -of_objects $q]
+            if {$net ne "" && [get_property TYPE $net] ni {GROUND POWER}} { continue }
+            if {$net ne ""} { disconnect_net -objects $q }
+            connect_net -net $dnet -objects $q
+            set_false_path -to [get_pins -leaf -of_objects [get_nets -of_objects $q] -filter "NAME =~ $tn/*"]
+            puts $lf "xr_ram_tie_bit $q [expr {$net eq {} ? {-} : $net}] -> $dnet"
+            incr n
+        }
+    }
+    return $n
+}
+
+proc xf_place_lines {lines lf} {
+    set carry [xf_carry_members $lines]
+    set member [dict merge $carry [xf_mux_members $lines]]
+    if {[dict size $carry]} { puts $lf "xf_carry_groups [llength [lsort -unique [dict values $carry]]]" }
+    set groups {}
+    foreach k {1 2 3 4} {
+        foreach line $lines {
+            if {[xf_class [lindex $line 1]] == $k && [dict exists $member [lindex $line 1]]} {
+                dict lappend groups [dict get $member [lindex $line 1]] $line
+            }
+        }
+    }
+    set todo {}
+    foreach k {1 2 3 4} {
+        foreach line $lines {
+            if {[xf_class [lindex $line 1]] != $k} { continue }
+            if {[dict exists $member [lindex $line 1]]} { continue }
+            lappend todo $line
+        }
+        if {$k == 2} { dict for {site gl} $groups { lappend todo [list GROUP $gl] } }
+    }
+    set placed {}
+    set fail {}
+    set ramdone 0
+    for {set round 0} {$round < 6 && [llength $todo]} {incr round} {
+        set fail {}
+        set again {}
+        foreach line $todo {
+            lassign $line cell loc
+            if {$cell eq "GROUP"} {
+                lassign [xf_place_group $loc $lf] ok bad
+                lappend placed {*}$ok
+                foreach b $bad { lappend fail $b; lappend again [lrange $b 0 1] }
+                continue
+            }
+            set c [get_cells -quiet $cell]
+            if {$c eq ""} { puts $lf "missing $cell"; continue }
+            if {[catch { place_cell $c $loc } err]} {
+                lappend fail [list $cell $loc [string map {"\n" " "} $err]]
+                lappend again [list $cell $loc]
+                continue
+            }
+            lappend placed $c
+        }
+        puts $lf "xf_round $round tried [llength $todo] refused [llength $again]"
+        if {$round > 0 && [llength $again] == [llength $todo]} {
+            set k 0
+            while {$k == 0 && $ramdone < 2} {
+                incr ramdone
+                foreach line $again {
+                    if {$ramdone == 1} {
+                        incr k [xf_ram_tie [lindex $line 0] [lindex $line 1] $lf]
+                    } else {
+                        incr k [xr_ram_tie_bits [lindex $line 0] [lindex $line 1] $lf]
+                    }
+                }
+            }
+            if {$k == 0} { break }
+        }
+        set todo $again
+    }
+    foreach f $fail { puts $lf "fail [lindex $f 0] [lindex $f 1] [lindex $f 2]" }
+    return [list $placed [llength $fail]]
+}
+
+proc xf_verify_place {src out} {
+    set vf [open $out/verify_place.txt w]
+    set bad 0
+    foreach line [read_lines $src/place.txt] {
+        lassign $line cell loc
+        set c [get_cells -quiet $cell]
+        if {$c eq ""} { incr bad; puts $vf "MISSING $cell"; continue }
+        if {[string first / $loc] < 0} {
+            set have [get_property LOC $c]
+        } else {
+            set have [get_property LOC $c]/[lindex [split [get_property BEL $c] .] end]
+        }
+        if {$have ne $loc} { incr bad; puts $vf "MOVED $cell want $loc have $have" }
+    }
+    foreach line [read_lines $src/macros.txt] {
+        set m [lindex $line 0]
+        foreach {sub loc} [lrange $line 1 end] {
+            set c [get_cells -quiet $m/$sub]
+            set have [expr {$c eq "" ? "" : [get_bels -quiet -of_objects $c]}]
+            if {$have ne $loc} { incr bad; puts $vf "MOVED $m/$sub want $loc have $have" }
+        }
+    }
+    puts $vf "SUMMARY moved $bad"
+    close $vf
+}
+
+proc lr_on {src} { return [expr {([info exists ::env(RTE_LR)] && $::env(RTE_LR) eq "1") || [file exists $src/lr.flag]}] }
+
+proc lr_place_macros {src lf} {
+    set placed {}
+    set rpm {}
+    set nfail 0
+    set singles {}
+    foreach line [read_lines $src/macros_lr.txt] {
+        set m [lindex $line 0]
+        set subs [lrange $line 1 end]
+        if {[llength $subs] == 2} {
+            lassign $subs sub loc
+            set b [lindex [split $loc /] end]
+            lappend singles [list [lindex [split $loc /] 0] [string map {D 0 A 1 B 2 C 3} [string index $b 0]] $m/$sub $loc]
+            continue
+        }
+        set site [lindex [split [lindex $subs 1] /] 0]
+        if {[catch { set_property LOC $site [get_cells $m] } err]} { puts $lf "lr_fail $m $site [string map {"\n" " "} $err]"; incr nfail; continue }
+        foreach {sub loc} $subs {
+            set c [get_cells $m/$sub]
+            set got [get_bels -quiet -of_objects $c]
+            if {$got ne $loc} { puts $lf "lr_bel $m/$sub want $loc got $got" }
+            lappend rpm $c
+        }
+    }
+    foreach s [lsort -index 1 [lsort -index 0 $singles]] {
+        lassign $s site k cell loc
+        set c [get_cells -quiet $cell]
+        if {$c eq ""} { puts $lf "lr_missing $cell"; incr nfail; continue }
+        if {[catch { place_cell $c $loc } err]} { puts $lf "lr_fail $cell $loc [string map {"\n" " "} $err]"; incr nfail; continue }
+        set got [get_bels -quiet -of_objects $c]
+        if {$got ne $loc} { puts $lf "lr_bel $cell want $loc got $got" }
+        lappend placed $c
+    }
+    if {[llength $rpm]} { set_property IS_LOC_FIXED 1 $rpm }
+    if {[llength $placed]} {
+        set_property IS_LOC_FIXED 1 $placed
+        set_property IS_BEL_FIXED 1 $placed
+    }
+    set n [expr {[llength $rpm] + [llength $placed]}]
+    puts $lf "lr_placed $n lr_failed $nfail"
+    return [list $n $nfail]
+}
+
+proc lr_want_add {name loc} {
+    set c [get_cells -quiet $name]
+    if {[llength $c] == 1} { set ::lr_want([get_property NAME $c]) $loc } else { set ::lr_nocell($name) $loc }
+}
+
+proc lr_verify_all {src out} {
+    array unset ::lr_want
+    array unset ::lr_nocell
+    foreach line [read_lines $src/place.txt] { lr_want_add [lindex $line 0] [lindex $line 1] }
+    foreach f {macros.txt macros_lr.txt} {
+        foreach line [read_lines $src/$f] {
+            set m [lindex $line 0]
+            foreach {sub loc} [lrange $line 1 end] { lr_want_add $m/$sub $loc }
+        }
+    }
+    foreach line [read_lines $src/io_lr.txt] { lr_want_add [lindex $line 0] [lindex $line 1] }
+    set cs [get_cells -hierarchical -filter {IS_PRIMITIVE && PRIMITIVE_LEVEL != MACRO && REF_NAME != GND && REF_NAME != VCC}]
+    set vf [open $out/verify_all.txt w]
+    set checked 0
+    set moved 0
+    set unlisted 0
+    set ul {}
+    foreach n [get_property NAME $cs] ref [get_property REF_NAME $cs] loc [get_property LOC $cs] bel [get_property BEL $cs] {
+        if {![info exists ::lr_want($n)]} {
+            incr unlisted
+            dict incr ul $ref
+            puts $vf "UNLISTED $n $ref $loc/[lindex [split $bel .] end]"
+            continue
+        }
+        set w $::lr_want($n)
+        unset ::lr_want($n)
+        incr checked
+        set have [expr {[string first / $w] < 0 ? $loc : "$loc/[lindex [split $bel .] end]"}]
+        if {$have ne $w} { incr moved; puts $vf "MOVED $n $ref want $w have $have" }
+    }
+    set missing [expr {[array size ::lr_want] + [array size ::lr_nocell]}]
+    foreach n [lrange [concat [array names ::lr_nocell] [array names ::lr_want]] 0 49] { puts $vf "MISSING $n" }
+    puts $vf "UNLISTED_BY_TYPE $ul"
+    puts $vf "SUMMARY checked $checked moved $moved unlisted $unlisted missing $missing"
+    close $vf
+}
+
 proc place_fixed {src out} {
     set lf [open $out/place_log.txt w]
     set nlock 0
@@ -140,8 +395,14 @@ proc place_fixed {src out} {
         }
     }
     if {[llength $mfixed]} { set_property IS_LOC_FIXED 1 $mfixed }
+    if {[lr_on $src]} { incr placed [lindex [lr_place_macros $src $lf] 0] }
     set nfail 0
-    foreach line [read_lines $src/place.txt] {
+    set xf [xf_on $src]
+    if {$xf} {
+        lassign [xf_place_lines [read_lines $src/place.txt] $lf] fixed nfail
+        incr placed [llength $fixed]
+    }
+    foreach line [if {$xf} { list } else { read_lines $src/place.txt }] {
         lassign $line cell loc
         set c [get_cells -quiet $cell]
         if {$c eq ""} { puts $lf "missing $cell"; continue }
@@ -149,6 +410,15 @@ proc place_fixed {src out} {
         incr placed
         lappend fixed $c
     }
+    set nloc 0
+    foreach line [read_lines $src/loc.txt] {
+        lassign $line cell site
+        set c [get_cells -quiet $cell]
+        if {$c eq ""} { puts $lf "missing $cell"; continue }
+        if {[catch { set_property LOC $site $c } err]} { puts $lf "locfail $cell $site $err"; continue }
+        incr nloc
+    }
+    if {$nloc} { puts $lf "loc_only $nloc" }
     if {[llength $fixed]} {
         set_property IS_LOC_FIXED 1 $fixed
         set_property IS_BEL_FIXED 1 $fixed
@@ -243,6 +513,10 @@ foreach name $CONFIG_NAMES {
     array unset ::nodecache
     set top [string trim [read [open $src/top.txt]]]
     set mode [string trim [read [open $src/mode.txt]]]
+    set imf [open $out/import_mode.txt w]
+    puts $imf "mode $mode xf [xf_on $src] lr [lr_on $src]"
+    close $imf
+    tcl_md5_record $out
     set tf [open $out/times.txt w]
     set ::cur_step read
     set rc [catch {
@@ -273,6 +547,8 @@ foreach name $CONFIG_NAMES {
             step $tf route { route_design }
         } else {
             step $tf place { place_fixed $src $out; place_design }
+            if {[xf_on $src]} { xf_verify_place $src $out }
+            if {[lr_on $src] || ([info exists ::env(RTE_VALL)] && $::env(RTE_VALL) eq "1")} { lr_verify_all $src $out }
             step $tf setroute { set_routes $src $out }
             step $tf route { if {[catch { route_design -preserve } rerr]} { set ef2 [open $out/route_error.txt w]; puts $ef2 $rerr; close $ef2 } }
         }
@@ -282,6 +558,16 @@ foreach name $CONFIG_NAMES {
         write_slack $out/slack.txt
         if {[file exists $src/dump.flag]} {
             dump_cells $out/cells.txt
+            catch {
+                set lpf [open $out/lut_pins.txt w]
+                foreach c [get_cells -hierarchical -filter {PRIMITIVE_GROUP == LUT}] {
+                    foreach pn [get_pins -of_objects $c -filter {DIRECTION == IN}] {
+                        set bp [lindex [split [get_bel_pins -quiet -of_objects $pn] /] end]
+                        puts $lpf "[get_property NAME $c]\t[get_property REF_PIN_NAME $pn]\t$bp\t[get_property -quiet SETUP_SLACK $pn]"
+                    }
+                }
+                close $lpf
+            }
             dump_paths_cells $out/paths.txt 1000
         }
         set seqc [get_cells -hierarchical -filter {IS_SEQUENTIAL && REF_NAME != ICAPE2}]
@@ -293,6 +579,7 @@ foreach name $CONFIG_NAMES {
             puts $pf "[get_property SLACK $p]\t[get_property DATAPATH_NET_DELAY $p]\t[get_property DATAPATH_LOGIC_DELAY $p]\t[join $pins { }]"
         }
         close $pf
+        if {![info exists ::env(RTE_NET_DELAYS)] || $::env(RTE_NET_DELAYS) ne "0"} {
         set df [open $out/net_delays.txt w]
         foreach n [get_nets -hierarchical -top_net_of_hierarchical_group -filter {ROUTE_STATUS != NOLOADS}] {
             catch {
@@ -302,6 +589,7 @@ foreach name $CONFIG_NAMES {
             }
         }
         close $df
+        }
         if {$::CONFIG_ROUTE_DUMP} { catch { dump_routes $out/routes_dump.txt } }
         if {[info exists ::env(RTE_LUT_ARCS)] && $::env(RTE_LUT_ARCS) eq "1"} { catch { dump_lut_arcs $out/lut_arcs.txt } }
     } err]

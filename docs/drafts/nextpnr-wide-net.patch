@@ -1,0 +1,256 @@
+diff --git a/common/place/placer_static.cc b/common/place/placer_static.cc
+index 72c8fea2..a8de80fe 100644
+--- a/common/place/placer_static.cc
++++ b/common/place/placer_static.cc
+@@ -1153,6 +1153,36 @@ class StaticPlacer
+                 }
+             }
+         }
++        if (!wide_groups.empty()) {
++
++            std::vector<RealPair> pgrad(mcells.size(), RealPair(0, 0));
++            double psum = 0, wsum = 0;
++            for (auto &grp : wide_groups) {
++                RealPair c(0, 0);
++                for (auto &m : grp)
++                    c += cell_loc(m.first, ref);
++                c = c * (1.0f / float(grp.size()));
++                for (auto &m : grp) {
++                    RealPair ps = cell_loc(m.first, ref);
++                    pgrad.at(m.first->udata) += RealPair(m.second * std::tanh(wl_coeff.x * (c.x - ps.x)),
++                                                         m.second * std::tanh(wl_coeff.y * (c.y - ps.y)));
++                }
++            }
++            for (int i = 0; i < int(mcells.size()); i++) {
++                auto &mc = mcells.at(i);
++                auto &wg = ref ? mc.ref_wl_grad : mc.wl_grad;
++                wsum += std::abs(wg.x) + std::abs(wg.y);
++                psum += std::abs(pgrad.at(i).x) + std::abs(pgrad.at(i).y);
++            }
++            if (psum > 0) {
++                float r = std::min(cfg.wide_pull_ratio, 0.05f * float(wide_updates));
++                float beta = float(r * wsum / psum);
++                for (int i = 0; i < int(mcells.size()); i++) {
++                    auto &mc = mcells.at(i);
++                    (ref ? mc.ref_wl_grad : mc.wl_grad) += pgrad.at(i) * beta;
++                }
++            }
++        }
+         if (init_penalty) {
+             // set initial density penalty
+             double wirelen_sum = 0, force_sum = 0;
+@@ -1460,6 +1490,9 @@ class StaticPlacer
+         float w;
+     };
+     std::vector<TimingArc> timing_arcs;
++    std::vector<std::vector<std::pair<CellInfo *, float>>> wide_groups;
++    int wide_updates = 0;
++    bool wide_active = false;
+     int arc_updates = 0;
+     bool arcs_active = false;
+ 
+@@ -1480,6 +1513,40 @@ class StaticPlacer
+             }
+         }
+         tmg.run(false);
++        if (cfg.wide_pull_fanout > 0) {
++            float max_logic_overlap = 0;
++            for (auto &g : groups)
++                max_logic_overlap = std::max(max_logic_overlap, g.overlap);
++            if (!wide_active && iter > 0 && max_logic_overlap < cfg.arc_start_overlap)
++                wide_active = true;
++            wide_groups.clear();
++            if (wide_active) {
++                wide_updates++;
++                int nusers = 0;
++                for (auto &net : nets) {
++                    NetInfo *ni = net.ni;
++                    if (net.skip || ni->driver.cell == nullptr || int(ni->users.entries()) < cfg.wide_pull_fanout)
++                        continue;
++                    std::vector<std::pair<CellInfo *, float>> grp;
++                    std::set<CellInfo *> seen;
++                    for (auto usr : ni->users) {
++                        if (usr.cell->udata == -1 || usr.cell == ni->driver.cell || seen.count(usr.cell))
++                            continue;
++                        float c = tmg.get_criticality(CellPortKey(usr));
++                        if (c < cfg.wide_pull_min_crit)
++                            continue;
++                        seen.insert(usr.cell);
++                        grp.emplace_back(usr.cell, c * c);
++                    }
++                    if (grp.size() >= 2) {
++                        nusers += int(grp.size());
++                        wide_groups.push_back(std::move(grp));
++                    }
++                }
++                log_info("   wide-net pull: %d nets, %d critical users (update %d)\n", int(wide_groups.size()), nusers,
++                         wide_updates);
++            }
++        }
+         if (cfg.arc_ratio > 0) {
+             float max_logic_overlap = 0;
+             for (auto &g : groups)
+diff --git a/common/place/placer_static.h b/common/place/placer_static.h
+index e8c17547..500c9922 100644
+--- a/common/place/placer_static.h
++++ b/common/place/placer_static.h
+@@ -91,6 +91,11 @@ struct PlacerStaticCfg
+     // Preconditioner from the cell's summed net (timing) weights instead of its pin count (Mai et al. TCAD 2024).
+     bool weighted_precond = false;
+     float arc_ratio = 0.0f, arc_exp = 8.0f, arc_min_crit = 0.5f, arc_start_overlap = 0.3f;
++
++
++
++    int wide_pull_fanout = 0;
++    float wide_pull_ratio = 0.2f, wide_pull_min_crit = 0.8f;
+     // groups of cells that should be placed together.
+     // groups < logic_groups are logic like LUTs and FFs, further groups for BRAM/DSP/misc
+     std::vector<StaticCellGroupCfg> cell_groups;
+diff --git a/himbaechel/uarch/xilinx/sa_refine.cc b/himbaechel/uarch/xilinx/sa_refine.cc
+index f2a06c5b..4788ee22 100755
+--- a/himbaechel/uarch/xilinx/sa_refine.cc
++++ b/himbaechel/uarch/xilinx/sa_refine.cc
+@@ -914,6 +914,13 @@ struct SARefine
+     int crp_rounds = 0, crp_cells = 200, crp_r = 2, crp_wl = 30, crp_try = 3, crp_gain = 20;
+     double crp_win = 0.3, crp_time = 300;
+     long crp_eval = 0, crp_sta = 0;
++
++
++
++
++    int crp_gfo = 0, crp_gr = 2, crp_gwl = 400;
++    long crp_gcells = 0, crp_gkept = 0;
++    int crp_wl_cur = 30;
+ 
+     static bool slack_ok(delay_t sl) { return sl > -1000000000 && sl < 1000000000; }
+ 
+@@ -1014,7 +1021,7 @@ struct SARefine
+         crp_estimate(b, a);
+         undo();
+         crp_eval++;
+-        if (a - b >= crp_gain && dwl <= crp_wl)
++        if (a - b >= crp_gain && dwl <= crp_wl_cur)
+             cands.push_back({delay_t(a - b), dwl, target});
+     }
+ 
+@@ -1093,6 +1100,41 @@ struct SARefine
+         }
+         if (sn > 0)
+             around(int(std::lround(sx / sn)), int(std::lround(sy / sn)), crp_r);
++        crp_wl_cur = crp_wl;
++        bool gather = false;
++        if (crp_gfo > 0) {
++            for (auto &port : ci->ports) {
++                NetInfo *ni = port.second.net;
++                if (ni == nullptr || port.second.type != PORT_IN || !net_tm[ni->udata] ||
++                    int(ni->users.entries()) < crp_gfo || ni->driver.cell == nullptr ||
++                    ni->driver.cell->bel == BelId())
++                    continue;
++                delay_t sl = tmg.get_setup_slack(CellPortKey(ci->name, port.first));
++                if (!slack_ok(sl) || sl > s0 + win)
++                    continue;
++                Loc dl = ctx->getBelLocation(ni->driver.cell->bel);
++                around(dl.x, dl.y, crp_gr);
++                double gx = dl.x, gy = dl.y;
++                int gn = 1;
++                for (auto &usr : ni->users) {
++                    if (!usr.cell || usr.cell->bel == BelId())
++                        continue;
++                    delay_t us = tmg.get_setup_slack(CellPortKey(usr));
++                    if (!slack_ok(us) || us > s0 + win)
++                        continue;
++                    Loc ul = ctx->getBelLocation(usr.cell->bel);
++                    gx += ul.x;
++                    gy += ul.y;
++                    gn++;
++                }
++                around(int(std::lround(gx / gn)), int(std::lround(gy / gn)), crp_gr);
++                gather = true;
++            }
++            if (gather) {
++                crp_wl_cur = std::max(crp_wl, crp_gwl);
++                crp_gcells++;
++            }
++        }
+ 
+         std::vector<CrpCand> cands;
+         std::vector<std::pair<CellInfo *, BelId>> target;
+@@ -1157,8 +1199,11 @@ struct SARefine
+             auto orig = mv_old;
+             analyse();
+             crp_sta++;
+-            if (worst_slack >= ws_b && slack_q(0.005) >= q_b - 1e-9 && cell_slack(ci) > s0)
++            if (worst_slack >= ws_b && slack_q(0.005) >= q_b - 1e-9 && cell_slack(ci) > s0) {
++                if (gather)
++                    crp_gkept++;
+                 return true;
++            }
+             if (!rebind(orig))
+                 log_error("critical-cell re-placement: cannot restore a rejected move\n");
+             analyse();
+@@ -1216,6 +1261,10 @@ struct SARefine
+         log_info("critical-cell re-placement done: %d moves kept, %ld candidates scored, %ld timing analyses; model "
+                  "slack worst %.3f -> %.3f ns, 0.5%% %.3f -> %.3f ns\n",
+                  total, crp_eval, crp_sta, ctx->getDelayNS(ws0), ctx->getDelayNS(worst_slack), q0, slack_q(0.005));
++        if (crp_gfo > 0)
++            log_info("critical-cell re-placement wide-net gather (fanout >= %d, radius %d, wirelength cap %d): %ld "
++                     "cells with a critical wide-net input tried, %ld of their moves kept\n",
++                     crp_gfo, crp_gr, crp_gwl, crp_gcells, crp_gkept);
+     }
+ 
+     double total_hpwl()
+@@ -1307,6 +1356,12 @@ struct SARefine
+                 crp_gain = int(x);
+             else if (k == "crptime")
+                 crp_time = x;
++            else if (k == "crpgfo")
++                crp_gfo = std::max(0, int(x));
++            else if (k == "crpgr")
++                crp_gr = std::max(0, int(x));
++            else if (k == "crpgwl")
++                crp_gwl = int(x);
+             else
+                 log_error("-o sa-refine: unknown key '%s'\n", k.c_str());
+         }
+diff --git a/himbaechel/uarch/xilinx/xilinx.cc b/himbaechel/uarch/xilinx/xilinx.cc
+index 20356a09..828af0df 100644
+--- a/himbaechel/uarch/xilinx/xilinx.cc
++++ b/himbaechel/uarch/xilinx/xilinx.cc
+@@ -140,6 +140,9 @@ po::options_description XilinxImpl::getUArchOptions()
+     specific.add_options()("static-ff-area", po::value<float>(),
+                            "static placer: area of a flipflop in slice-bel units of 1/16 (default 1.4: control-set "
+                            "and input-pin limits keep a slice from filling up)");
++    specific.add_options()("static-wide-pull", po::value<std::string>(),
++                           "static placer: FANOUT[,RATIO[,MINCRIT]] pull the critical users of every net with at least "
++                           "FANOUT users toward their centroid (default off; RATIO 0.2, MINCRIT 0.8)");
+     specific.add_options()("static-grad-y", po::value<float>(),
+                            "static placer: weight of the vertical wirelength gradient (default 1); >1 flattens the placement");
+     specific.add_options()("static-hpwl-y", po::value<int>(),
+@@ -1365,6 +1368,27 @@ void XilinxImpl::configurePlacerStatic(PlacerStaticCfg &cfg)
+                                : 1;
+     if (ctx->args.options.count("static-grad-y"))
+         cfg.grad_scale_y = ctx->args.options.at("static-grad-y").as<float>();
++    if (ctx->args.options.count("static-wide-pull")) {
++        std::string v = ctx->args.options.at("static-wide-pull").as<std::string>();
++        std::vector<float> f;
++        size_t p = 0;
++        while (p <= v.size()) {
++            size_t q = v.find(',', p);
++            if (q == std::string::npos)
++                q = v.size();
++            if (q > p)
++                f.push_back(std::stof(v.substr(p, q - p)));
++            p = q + 1;
++        }
++        if (f.size() > 0)
++            cfg.wide_pull_fanout = std::max(0, int(f[0]));
++        if (f.size() > 1)
++            cfg.wide_pull_ratio = f[1];
++        if (f.size() > 2)
++            cfg.wide_pull_min_crit = f[2];
++        log_info("static placer wide-net pull: fanout >= %d, ratio %.2f, min criticality %.2f\n",
++                 cfg.wide_pull_fanout, cfg.wide_pull_ratio, cfg.wide_pull_min_crit);
++    }
+ 
+     cfg.glbBufTypes.insert(id_PSEUDO_GND);
+     cfg.glbBufTypes.insert(id_PSEUDO_VCC);

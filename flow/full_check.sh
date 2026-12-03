@@ -4,6 +4,7 @@ LOG="${LOG:-build/full_check}"
 cd "$(dirname "$0")/.."
 mkdir -p "$LOG"
 steps=(
+  "equiv_seq|python3 flow/equiv_seq_check.py --run"
   "regress|DRY_RUN=0 flow/regress.sh"
   "partials|DESIGNS='pr_uart rv_pr rv_b rv_c rv_flash' flow/make_partials.sh"
   "byteman|DESIGNS='pr_uart rv_pr rv_b rv_c rv_flash' flow/byteman_check.sh"

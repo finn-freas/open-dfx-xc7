@@ -4,7 +4,7 @@ set CONFIG_SRC    [lindex $argv 2]
 set CONFIG_XDC    [lindex $argv 3]
 set CONFIG_OUT    [lindex $argv 4]
 set CONFIG_PERIOD [expr {$argc > 5 ? [lindex $argv 5] : 10.0}]
-set CONFIG_RMS    [expr {$argc > 6 ? [split [lindex $argv 6] ,] : {xor andn add rot}}]
+set CONFIG_RMS    [expr {$argc > 6 ? [split [lindex $argv 6] ",:"] : {xor andn add rot}}]
 set CONFIG_PART   xc7a35tcsg324-1
 set CONFIG_RP     u_rm
 set CONFIG_PBLOCK pblock_rm

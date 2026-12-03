@@ -160,6 +160,52 @@ Not yet compared with Vivado. The cycle-by-cycle comparison with fifo_generator'
 subcommand) is written but has no Vivado references yet, so flag timing (empty/full latency, prog thresholds,
 counts) is unchecked against Vivado.
 
+### GTP transceiver (`ofx ip gt`, 2026-11-10)
+
+`ofx/ip_gt.py`: an attribute calculator and wrapper generator for one GTPE2_CHANNEL + GTPE2_COMMON, in place of the
+7 Series Transceivers Wizard for the attributes that follow from the public user guide (UG482 v1.9).
+
+```
+ofx ip gt --preset 1000base-x-ll --name gt_ll --dir ip --run       # presets: 1000base-x, 1000base-x-ll, sgmii, 2g5-8b10b
+ofx ip gt --rate 3.125 --refclk 125 --encoding 8b10b --clk-cor K28.5,D16.2 --cc-min-lat 8 --cc-max-lat 10
+```
+
+| derived | from |
+|---|---|
+| PLLx_FBDIV, PLLx_FBDIV_45, PLLx_REFCLK_DIV, TXOUT_DIV, RXOUT_DIV | equations 2-1 / 2-2, table 2-7, PLL range 1.6 to 3.3 GHz; exact solutions only; N1 = 5 for a 20-bit datapath, then smallest M, then smallest D |
+| TX_DATA_WIDTH, RX_DATA_WIDTH; TX8B10BEN / RX8B10BEN | table 3-1 (20 for 8b/10b or raw 10-bit code groups, 16 for raw bytes) |
+| RXCDR_CFG | tables 4-13 (scrambled / PRBS), 4-14 (SSC), 4-15 (8b/10b), by RXOUT_DIV and reference tolerance |
+| TXBUF_EN, TX_XCLK_SEL, TXSYNC_OVRD, TXOUTCLKSEL; RXBUF_EN, RX_XCLK_SEL, RXSYNC_*, RXOUTCLKSEL | "TX Buffer Bypass", "RX Buffer Bypass" |
+| ALIGN_COMMA_*, ALIGN_M/PCOMMA_*, DEC_*COMMA_* | K28.5 in both disparities |
+| CLK_CORRECT_USE, CLK_COR_SEQ_* | the ordered set given (`--clk-cor K28.5,D16.2`) |
+| TX_CLK25_DIV, RX_CLK25_DIV | ceil(reference / 25 MHz): GT convention, not stated in UG482 |
+
+Not derivable from public text; they stay at the UNISIM default: PMA_RSV*, RXLPM_*, RX_BIAS_CFG, RX_CM_*, RX_OS_CFG,
+RXPI_* / TXPI_*, CFOK_*, PLLx_CFG / PLLx_LOCK_CFG, BIAS_CFG, the TX drive and emphasis settings, ES_*, TERM_RCAL_*,
+the phase-alignment tuning words (TXPH_CFG, *DLY_CFG). CLK_COR_MIN_LAT / CLK_COR_MAX_LAT are inputs: UG482 says the
+wizard chooses them. A link on real hardware needs the analog values from a wizard run or a characterization report.
+
+The wrapper has the reference buffer, both primitives, the BUFG(s), a reset counter, and for buffer bypass the TX
+phase-alignment sequencer and the RX delay-alignment pulse of `examples/gtp_1000x_ll`; user ports are 16-bit data +
+K flags (8b/10b) or 20-bit code groups (raw), `tx_usrclk` / `rx_usrclk`, `pll_lock`, `tx_ready`, `rx_ready`,
+`rx_aligned`. The flow constrains the user clocks itself (flow/gt_clocks.py).
+
+Validation (`python3 flow/gt_ip_check.py`, RESULT PASS): the calculator is given the specification of each of the
+three examples whose GT tile bits equal Vivado's and compared with the attributes in their sources.
+
+| example | attributes the example chose | equal | differ | example at default, calculator derives |
+|---|---|---|---|---|
+| gtp_lbm (2.5 Gb/s, 8b/10b) | 9 (rate, width, dividers) | 9 | 0 | RXCDR_CFG (RXOUT_DIV 2 row), TX_XCLK_SEL TXOUT, CLK_CORRECT_USE FALSE, DEC_VALID_COMMA_ONLY FALSE |
+| gtp_1000x (1.25 Gb/s, 8b/10b, buffers, /I2/) | 32 | 32 (30 derived, 2 latency inputs) | 0 | RXCDR_CFG (RXOUT_DIV 4 row) |
+| gtp_1000x_ll (1.25 Gb/s, raw, buffer bypass) | 25 | 25 | 0 | RXCDR_CFG (RXOUT_DIV 4 row) |
+
+The port selects (TXOUTCLKSEL, RXOUTCLKSEL, 8b/10b enables) are equal in all three. The three generated wrappers
+elaborate in yosys; the 1000BASE-X and low-latency wrappers were built end to end under a small top: every
+GTP_CHANNEL / GTP_COMMON FASM line equals the example's except RXCDR_CFG (404 and 436 lines, 2 differ), i.e. the
+calculator reproduces the Vivado-checked configuration and adds the CDR setting of table 4-15. That added value has
+not been compared with a wizard run. Not covered: PLL1 sharing, multi-lane, 64b/66b gearbox, line rates that need a
+fractional ratio.
+
 ## Pending: Vivado references
 
 The clk_wiz, fifo_generator and blk_mem_gen references have not been generated. After about 2.5 hours behind the

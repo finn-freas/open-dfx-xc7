@@ -1,0 +1,24 @@
+--- a/himbaechel/uarch/xilinx/gen/xilinx_gen.py
++++ b/himbaechel/uarch/xilinx/gen/xilinx_gen.py
+@@ -34,9 +34,21 @@
+         return "SITE_CARRY"
+     return "SITE_NULL"
+ 
++def slice_outmux_class(bel_name, bel_pin):
++
++
++
++    if not (len(bel_name) == 7 and bel_name[0] in "ABCD" and bel_name[1:] == "OUTMUX"):
++        return None
++    cls = "SITE_OUTMUX_" + ("5Q" if re.fullmatch(r"[A-D]5Q", bel_pin) else bel_pin)
++    return cls if cls in CELL_CAL.get("site_pips", {}) else None
++
+ def slice_ff_bypass_class(bel_name, bel_pin):
+     if bel_name == "COUTUSED":
+         return site_carry_class(bel_name)
++    om = slice_outmux_class(bel_name, bel_pin)
++    if om:
++        return om
+     if "SLICE_FF_BYPASS" not in CELL_CAL.get("site_pips", {}):
+         return "SITE_NULL"
+     if bel_name[0] in "ABCD" and bel_name[1:] in ("FFMUX", "5FFMUX") and bel_pin in ("AX", "BX", "CX", "DX"):

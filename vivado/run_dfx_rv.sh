@@ -22,7 +22,7 @@ for batch in $(seq 1 12); do
   vivado_acquire
   mkdir -p "$OUT"
   cd "$OUT"
-  cmd.exe /c "C:\AMDDesignTools\2025.2\Vivado\bin\vivado.bat" -mode batch -nojournal -log "$(w "$OUT")/vivado_$batch.log"     -source "$(w "$WIN/vivado/build_dfx_rv.tcl")" -tclargs "$NAME" rv_soc "$(w "$SRC")" "$(w "$SRC")/arty_a7_35t.xdc"     "$(w "$OUT")" "$PERIOD" "$RMS" > "$OUT/console_$batch.log" 2>&1
+  cmd.exe /c "C:\AMDDesignTools\2025.2\Vivado\bin\vivado.bat" -mode batch -nojournal -log "$(w "$OUT")/vivado_$batch.log"     -source "$(w "$WIN/vivado/build_dfx_rv.tcl")" -tclargs "$NAME" rv_soc "$(w "$SRC")" "$(w "$SRC")/arty_a7_35t.xdc"     "$(w "$OUT")" "$PERIOD" "${RMS//,/:}" > "$OUT/console_$batch.log" 2>&1
   echo "batch $batch: vivado exit $?"
   vivado_release
   grep -q DFX_RV_DONE "$OUT/console_$batch.log" && break

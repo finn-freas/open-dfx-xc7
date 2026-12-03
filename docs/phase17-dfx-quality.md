@@ -1,6 +1,6 @@
 # Phase 17: DFX build quality and workflow toward Vivado (Artix-7, offline)
 
-Work of 2026-11-08. Nothing ran on hardware. Every timing number names its timer. Paths are under `build/dfxgaps/`
+Work of 2026-11-08; §6.1-6.4 of 2026-11-10. Nothing ran on hardware. Every timing number names its timer. Paths are under `build/dfxgaps/`
 unless stated. Earlier state: docs/phase16-dfx-gaps.md.
 
 ## 1. Workflow: greybox in anchors mode, child runs with several partitions (matrix §8 gaps of phase 16)
@@ -196,4 +196,216 @@ path look uncritical to HeAP, so the logic spreads: the effect Finding 17 measur
 there with `--placer-static-crit-quantile`. HeAP has no such option. **So the "honest" nextpnr numbers of §4.3 rank
 builds by the ICAPE2 path only; Vivado's timer is the measure.**
 
-TODO(results: Vivado table for anc / ppt / pptsel / pptreg / anctu / anchb / ppthb)
+The raw table is `python3 flow/dfx_exact_table.py` (one row per exported build: Fmax over all paths, Fmax without
+ICAPE2 start/end points, worst path). Everything below is Vivado 2025.2's router and timer on our placement, 5 ns
+constraint, Fmax = 1000 / (5 - WNS) MHz, seeds 1-3, the `xor` configuration unless a row says otherwise. Where the
+value without ICAPE2 paths differs it is in brackets. `ppt_grey_s_p5` (a greybox static build) cannot be imported:
+the greybox leaves the RP outputs undriven and Vivado stops in place_design with DRC NDRV-1.
+
+### 6.1 Old stack: the builds of 2026-11-08 (HeAP, or the static placer with `tu10 + cq02`)
+
+None of these is today's release placer (§6.2). The queue finished in the night of 2026-11-08/09 (40 names).
+
+| build (nextpnr stack) | seed 1 | seed 2 | seed 3 | mean |
+|---|---|---|---|---|
+| flat rv_soc, HeAP, ICAPE2 timed in the build (`flat_hb`, pp3hb) | 90.04 | 96.08 | 90.78 | 92.30 |
+| anchor flow as built, HeAP, ICAPE2 untimed (`router`: what `ofx dfx` builds by default) | 100.72 (108.72) | 101.74 (103.04) | 102.80 (103.63) | 101.75 (105.13) |
+| same, `rot` | 100.72 (102.36) | 100.42 | 102.72 (103.55) | 101.29 |
+| rv_ppt as built, endpoints fixed (`partpin3`) | 102.57 | 87.85 | not exported | |
+| rv_ppt with the selection of §4.2 (`pptsel`) | 102.57 (a) | 96.71 | 102.89 | 100.72 |
+| same, `rot` | 102.73 | 96.53 | 102.55 | 100.60 |
+| rv_ppt, `rd` registered + selection (`pptreg`) | 93.60 | 100.28 | not exported | |
+| anchor flow, HeAP, ICAPE2 timed (`rthb_t`; region2v fails, §5) | 95.15 | 103.85 | 98.83 | 99.28 |
+| anchor flow, HeAP, ICAPE2 timed (`pp3hb28_t`) | 94.14 | 97.45 | 94.87 | 95.49 |
+| rv_ppt selection, HeAP, ICAPE2 timed (`pp3hb_t`) | 92.82 | 93.53 | 97.33 | 94.56 |
+| anchor flow, static placer `tu10 + cq02` (`pp3pl_tu`) | 100.53 | 96.53 | 97.48 | 98.18 |
+
+(a) `pptsel1_xor_n` was not run; the selection kept the partpin3 build at seed 1 (its `rot` result is rv_ppt's to
+the path: 102.73, same start and end point, same logic and net delay), so rv_ppt's `xor` value stands in.
+
+- **nextpnr's timer and Vivado's rank these builds in opposite order.** The builds placed with the ICAPE2 timed are
+  the best for nextpnr (§4.3: 135-138 MHz) and the worst for Vivado (92.8-97.5 MHz, against 96.7-102.9 for the same
+  flows as built). The reason is the one of the first result above (HeAP's criticality relative to the ICAPE2 path).
+- **Partition pins against the anchor flow, like for like:** as built, +1.8 % / -4.9 % / +0.1 % at seeds 1 / 2 / 3
+  (mean 100.72 against 101.75); without the anchor flow's ICAPE2 paths -5.7 % / -6.1 % / -0.7 %; with the ICAPE2
+  timed (`pp3hb_t` against `pp3hb28_t`) -1.4 % / -4.0 % / +2.6 %. Partition pins are not above the anchor flow at
+  every seed in any pairing, and the mean is 1 % lower.
+- **Cost of the partition against a flat build** (same HeAP stack with the ICAPE2 timed): anchor flow +4.6 % / +1.4 %
+  / +4.5 %, rv_ppt +3.1 % / -2.7 % / +7.2 %. No cost shows; the flat build's own seed spread (90.0-96.1) is larger
+  than any of these differences. (The flat RM is a registered `add`, §5.)
+
+### 6.2 New stack: the release placer (nextpnr 0001-0039, static placer, `placer_tuning`)
+
+Since 2026-11-09 the release default for a flat build is the static placer with the `placer_tuning` arguments
+(cb_all2) on the tuned chipdb, and patch 0039 lets the static placer run with partition pins. `ofx dfx` has not
+followed: its variants are still the dev binaries of phases 13-17 (`ofx/project.py`: auto -> `partpin2`, anchors ->
+`router`, timed -> `pp3hb28_t`), all HeAP. So §6.1 is what `ofx dfx` builds today, and this section is what it
+would build on the release placer.
+
+Builds (`build/dfxgaps/n39/`, runner `n39_run.py`, variant `rel39`): the test install's nextpnr
+(`~/ofx-test/prefix-cb2`, patches 0001-0039) and tuned chipdb, `--router2-region-keep-out --placer static -o
+hardblock-timing -o dsp-cascade-place` + `ofx/defaults.py` `placer_tuning_args`, `--timing-allow-fail`; rv_ppt
+with `static_try_unfixed`. Seeds 1-3 each of: flat rv_soc, the anchor flow (rv_pr, RMs xor/andn/add/rot), rv_ppt.
+
+**The anchor flow does not build on the release stack.** At all three seeds the first replay build (`xor_n`) stops:
+`ERROR: Failed to route arc 276.0 of net '$PACKER_VCC_NET', from X0Y0/VCC to X30Y22/SLICE_X0Y0.A6, inside routing
+region 'pblock_rm'`. Cause: `-o lut-a6-perm` (release patch 0038) lets a logical input 1-5 of a LUT alone on its
+6LUT take the physical A6 pin. The static pass does that for a static net into an input-anchor LUT
+(`X30Y22/SLICE_X0Y0.A1/CLBLM_M_A6` in `static.prerouted`); the replay locks the route; the module build then needs
+A6 of that LUT held high. Checked: without `-o lut-a6-perm` in every pass the flow completes (`anc_noa6/seed1`,
+pr_check 6/6); removing it or `-o lut6-first` from the replay build alone does not help (`dbg/`).
+
+**Fix `docs/drafts/nextpnr-a6perm-pblock.{patch,md}`** (12 lines; release patch 0041 since 2026-11-10 evening, §6.2b): the rule
+release patch 0004 has for LUT route-throughs now also covers the A6-for-another-input pip: in a routing-contained
+pblock only a net wholly inside the pblock may take it; nets with a partition pin are exempt. Binary
+`build/nextpnr-build/a6pb` ("release + a6pb" below). Checks:
+
+- flat rv_soc seed 1: `.frames` identical to the release binary's (`flat_a6pb/s1`);
+- rv_ppt seed 1: `grey_s` and the four module builds `.frames` identical to the release binary's (`ppt_a6pb`; only
+  the discarded routing of the placement-only `union_p` build differs);
+- anchor flow seeds 1-3 (`anc_a6pb`): all builds complete, pr_check 6/6 STATIC IDENTICAL OUTSIDE REGION at every
+  seed; native_check (partials gate + CRC + simulated load, byteman = target, region2v sim + proof):
+  20 PASS, 0 FAIL at each of seeds 1, 2 and 3 (`native_check_anc_a6pb_s<N>.log`).
+
+rv_ppt on the release binary: every build completes at seeds 1-3; module pairs 6/6 and greybox
+`--hclk-full-column` 4/4 STATIC IDENTICAL, partpin_check 4/4 at every seed; greybox strict 4/4 identical at seeds 2
+and 3, HCLK leaf word only at seed 1 (as §4.3); the unfixed greybox is selected at every seed. native_check seed 1
+(GREY, partition pins, proofs not run): 30 PASS, 0 FAIL. The numbers equal the placer agents' run
+`build/dfxfix/dfx/dfxfix_cb` (the pre-release binary), so the release binary reproduces it.
+
+| build (release stack) | timer | seed 1 | seed 2 | seed 3 | mean |
+|---|---|---|---|---|---|
+| flat rv_soc | Vivado, exact import | 102.82 | 115.53 | 111.37 | 109.91 |
+| anchor flow, release + a6pb, `xor` | Vivado, exact import | 119.55 | 112.60 | 120.09 (123.56) | 117.41 (118.57) |
+| rv_ppt (partition pins), release, `xor` | Vivado, exact import | 114.40 | 110.57 | 113.13 | 112.70 |
+| anchor flow, release + a6pb, `rot` | Vivado, exact import | 111.48 | 111.23 | 109.88 | 110.86 |
+| rv_ppt (partition pins), release, `rot` | Vivado, exact import | 114.65 | 110.58 | 113.13 | 112.79 |
+| flat rv_soc | nextpnr, tuned chipdb, ICAPE2 timed | 97.96 | 99.31 | 96.34 | 97.87 |
+| anchor flow, release + a6pb, xor/andn/add (rot) | nextpnr, same | 96.78 (89.69) | 93.62 (89.07) | 100.85 (83.40) | 97.08 |
+| rv_ppt, release, xor/andn/add (rot) | nextpnr, same | 100.42 (92.02) | 100.40 (98.12) | 92.91 (92.91) | 97.91 |
+
+- **The release placer carries over to DFX builds.** Against the old stack as built (§6.1), same timer: anchor flow
+  101.75 -> 117.41 MHz mean (+15.4 %), rv_ppt 100.72 -> 112.70 (+11.9 %), flat 92.30 -> 109.91 (+19.1 %).
+- **Partition pins against the anchor flow, per seed.** `xor`: -4.3 % / -1.8 % / -5.8 % (mean 112.70 against
+  117.41, -4.0 %): below the anchor flow at every seed. `rot`: +2.8 % / -0.6 % / +3.0 % (mean 112.79 against 110.86,
+  +1.7 %). The slower of the two configurations, which is what one clock for every RM has to meet: rv_ppt 114.40 /
+  110.57 / 113.13, anchor flow 111.48 / 111.23 / 109.88 (+2.6 % / -0.6 % / +3.0 %). Neither flow is above the other at
+  every seed.
+- **What limits each flow.** rv_ppt: the same static CPU path in every configuration (FF -> FF set/reset, 9 logic
+  levels, 5.0-5.5 ns of routing), so `xor` and `rot` time alike (at seed 3 to the picosecond): the module does not
+  show. Anchor flow: `xor` is limited by a static path too (7 or 9 levels), `rot` by the path into the RM's `rd`
+  register (static FF -> anchors -> barrel shifter -> `u_rm.q_rd`, 7 levels, 7.1-7.5 ns of routing). The shells differ
+  as in §4.1: the anchor RM registers `rd`, which splits the path for a small RM and adds the anchor LUT hop for a
+  deep one.
+- **Cost of the partition against the flat build, per seed:** rv_ppt +11.3 % / -4.3 % / +1.6 % (mean +2.5 %), anchor
+  flow +16.3 % / -2.5 % / +7.8 % (mean +6.8 %). No cost shows on this design; the flat build's seed spread
+  (102.8-115.5) is larger than the differences. (The flat RM is a registered `add`, §5.)
+- **nextpnr's timer does not rank them:** on the tuned chipdb the three flows are within 1 % of each other in the mean
+  (97.87 / 97.08 / 97.91) and the per-seed order differs from Vivado's at every seed.
+- Not run on Vivado: `andn`/`add` (exported for rv_ppt: `n39ppt<N>_add_n_p5`) and the release binary's first-pass
+  anchor builds (`n39anc<N>_xor_a_p5`; `build/dfxgaps/n39/queue_later.txt`).
+
+### 6.2b Release patches 0040 / 0041 and `[dfx] stack = "release"` (2026-11-10 evening)
+
+The draft fix is in the release series as patch 0041, together with 0040 (CARRY4 DI -> O/CO timing arcs in every
+chipdb); release regression on the test install `~/ofx-test/prefix` (docs/wip/release-0040.md). The builds of §6.2
+were repeated on that install (`build/rel0040/dfx/`, runner `build/rel0040/dfx_run.py`, variant `rel41`, the same
+arguments as §6.2, `--timing-allow-fail`, 100 MHz constraint):
+
+- anchor flow (rv_pr, xor/andn/add/rot), seeds 1-3: every build completes on the release binary itself, pr_check 6/6
+  STATIC IDENTICAL OUTSIDE REGION at every seed; native_check 20 PASS 0 FAIL at each of seeds 1, 2 and 3 (`build/rel0040/dfx/native_check_anc_s<N>.log`); rv_ppt seed 1: 30 PASS 0 FAIL.
+- rv_ppt, seeds 1-3: every build completes; module pairs 6/6 and greybox `--hclk-full-column` 4/4 STATIC IDENTICAL,
+  partpin_check PASS at every seed; strict greybox identical at seeds 2 and 3, HCLK leaf word only at seed 1 (as §6.2).
+- 0041 alone changes nothing on a flat build: release binary 0041 with the tuned chipdb of the 0039 install, rv_soc
+  seed 1, `.frames` sha256-identical to `build/dfxgaps/n39/flat/s1` (`build/rel0040/flat41_old_s1.out`).
+
+nextpnr's timer on the tuned chipdb, MHz at the 100 MHz constraint, seeds 1 / 2 / 3 (0039 install -> 0041 install;
+the difference is the carry DI arcs, which the timer and the router now see):
+
+| build | 0039 install (§6.2) | 0041 install |
+|---|---|---|
+| flat rv_soc | 97.96 / 99.31 / 96.34 | 99.13 / not run / not run |
+| anchor flow, xor/andn/add | 96.78 / 93.62 / 100.85 | 94.02 / 89.57 / 94.82 |
+| anchor flow, rot | 89.69 / 89.07 / 83.40 | 90.44 / 84.53 / 85.38 |
+| rv_ppt, slowest configuration | 92.02 / 98.12 / 92.91 | 90.53 / 94.42 / 96.81 |
+
+**`ofx dfx` stays on the old variants by default; the release stack is opt-in with `[dfx] stack = "release"`.**
+On nextpnr's timer the release stack misses rv_pr's 10 ns clock at all three seeds (table above: 94.02 / 89.57 /
+94.82 MHz, FAIL at 100 MHz), so as the default it would fail `ofx dfx build` on examples/rv_pr; the timing gate
+was not relaxed and the example clock not slowed. nextpnr's timer is the pessimistic one here: Vivado's timer on the
+0039-install placements of the same builds reads 119.55 / 112.60 / 120.09 MHz for `xor` and 111.48 / 111.23 / 109.88
+for `rot` (§6.2, exact import at 5 ns; not repeated on the 0041 install), against 100.72 / 101.74 / 102.80 for the
+old stack (§6.1), which passes the gate on the stock chipdb's uncalibrated timer with the ICAPE2 untimed. So the
+default keeps the placement that Vivado reads as the slower one, because the timer on the tuned chipdb reads this
+design 15-25 % below Vivado, not because the release placement is worse.
+
+`stack = "release"` (`ofx/defaults.py` `dfx_release`): the install's nextpnr with `--router2-region-keep-out
+--placer static`, the `[build]` nextpnr options (`-o hardblock-timing -o dsp-cascade-place`) and
+`placer_tuning_args` on the tuned chipdb; builds go to `build/dfx/release/`. It needs an install with patches 0039
+and 0041 (read from BUILD-INFO), the calibrated part (xc7a35t-1) and one partition; otherwise `ofx dfx build` stops
+with the reason. Checked in a repo copy linked to the test install (`build/rel0040/ofx_dfxrel.sh`, logs
+`build/rel0040/ofxrel/`): examples/rv_pr + `stack = "release"` at 10 ns stops in the first build (`xor_a`: 94.02 MHz,
+FAIL at 100 MHz, the number of the runner above); the same project at 12.5 ns: `dfx build` exit 0 (94.02 MHz, PASS
+at 80 MHz), `dfx verify --run` 10 PASS 0 FAIL, `timing --dfx` PASS. Not done: DFX seed retries in the style of
+`seeds = "auto"` (they would not have helped rv_pr: all three seeds miss), `partpins = "auto"` through `ofx` on the
+release stack (the flow itself: rv_ppt above), several partitions.
+
+### 6.3 Vivado's own DFX build of the same design (phase 16 §4, first run)
+
+`vivado/run_dfx_rv.sh dfx_rv_p5 5.0`: Vivado's DFX flow (synth_design, opt_design, place_design, route_design, no
+phys_opt; pblock `SLICE_X12Y100:SLICE_X15Y149`, the rv_ppt shell, HD.RECONFIGURABLE; static implemented with `xor`,
+locked, then andn/add/rot/greybox) at the same 5 ns constraint, one run. pr_verify: all four additional
+configurations compatible with the first. (The first attempt built `xor` and the greybox only: cmd.exe split the RM
+list at the commas. The script now passes it with `:`; the records of that attempt are `xoronly_*`.)
+
+Fmax in MHz, Vivado's timer on both sides; ours is Vivado's router and timer on our placement (release stack, seeds
+1 / 2 / 3), so the right-hand columns still contain Vivado's routing:
+
+| configuration | Vivado DFX, all paths | Vivado DFX, without ICAPE2 paths | open rv_ppt | open anchor flow (+ a6pb) |
+|---|---|---|---|---|
+| xor | 138.41 (FF -> `u_icap/RDWRB`) | 157.50 (through the RM) | 114.40 / 110.57 / 113.13 | 119.55 / 112.60 / 120.09 |
+| andn | 138.41 | 157.85 (through the RM) | not run | not run |
+| add | 138.41 | 139.08 (through the RM) | not run | not run |
+| rot | 117.05 (through the RM) | 117.05 | 114.65 / 110.58 / 113.13 | 111.48 / 111.23 / 109.88 |
+| greybox | 138.41 | 163.83 (static) | not importable | - |
+
+| | Vivado DFX | open rv_ppt, release stack, seed 1 |
+|---|---|---|
+| RM LUTs in the pblock: xor / add / rot | 42 / 42 (+ 8 CARRY4) / 136 | 32 / 32 (+ 8 CARRY4) / 150 (+ 2 CARRY4) |
+| partial bitstream, every configuration | 59,272 bytes | 59,272 bytes |
+| partition pins | 109 (pr_verify) | 108 |
+| build time | 936 s: synthesis 211, implementation 570 (xor with static 176, andn 113, add 86, rot 140, greybox 55), pr_verify 29, 5 bitstreams 126 | flow wall 839 s (9 nextpnr runs, with waits for other jobs; bitstreams and checks not included) |
+
+- **The slowest configuration** (what the design can be clocked at with any RM loaded): Vivado 117.05 MHz (`rot`);
+  open rv_ppt 114.40 / 110.57 / 113.13 over xor and rot (mean 112.70, 96 % of Vivado), anchor flow 111.48 / 111.23 /
+  109.88 (mean 110.86, 95 %).
+- **The static part is where we lose.** With a small RM Vivado's build is limited by the ICAPE2 path (138.41) or, without
+  it, by the path through the RM (157.50); ours by a static CPU path at 110-120 MHz: 81 % (rv_ppt) and 85 % (anchor
+  flow) of Vivado over all paths, 72 % and 75 % without the ICAPE2 paths. For the flat design the same ratio is 78 %
+  (cb_all2, 6 seeds, against 148.8 MHz without ICAPE2; docs/RESUME.md), so DFX builds are not further from Vivado
+  than flat builds are.
+- Same partial size to the byte. Vivado counts 10 more LUTs in the pblock for `xor` and `add` and 14 fewer for `rot`,
+  and one more partition pin (109 against 108; which one was not traced; our clock is not a partition pin, phase 15
+  §4).
+- One Vivado seed and one constraint (5 ns); a 10 ns run is not done.
+
+### 6.4 Decision on the partition-pin default
+
+**Partition pins stay opt-in; the anchor flow stays the default** (`ofx dfx` `partpins = "anchors"`).
+
+- The condition set in docs/dfx-vs-vivado.md (partition pins above the anchor flow at every seed on Vivado's timer)
+  is not met on either stack. Old stack, `xor`: +1.8 % / -4.9 % / +0.1 % (mean -1.0 %). Release stack: `xor` -4.3 % /
+  -1.8 % / -5.8 % (below at every seed), `rot` +2.8 % / -0.6 % / +3.0 %, the slower of the two configurations +2.6 % /
+  -0.6 % / +3.0 % (mean +1.7 %). Neither mode wins at every seed: the anchor flow is faster with a small RM, partition
+  pins with a deep one, and the differences (up to 6 %) are of the size of the seed spread of one flow (anchor `xor`
+  112.6-120.1).
+- The partition itself costs nothing measurable against a flat build in either mode (§6.1, §6.2), so the choice is
+  not about a DFX penalty.
+- What partition pins do give is unchanged: no anchor cells (108 LUT + 32 FF fewer per module), outputs not
+  registered in the region, the boundary as in Vivado's flow, HD.PARTPIN constraints. A project that wants those
+  sets `partpins = "auto"`.
+- The release placer in `ofx dfx`: `nextpnr-a6perm-pblock` is release patch 0041, and `[dfx] stack = "release"`
+  selects the release stack (§6.2b). It is not the default: on nextpnr's timer it misses rv_pr's 10 ns clock at
+  seeds 1-3. Without the option `ofx dfx` builds what §6.1 measured.
+- Limits of the measurement: one design (rv_soc, one 4x50-slice pblock), three seeds, RMs xor and rot; the two
+  shells differ in the `rd` register.

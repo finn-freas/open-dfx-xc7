@@ -66,7 +66,7 @@ Evidence: `retime/rv_pr.log`, `retime/rv_ppt_recheck.log`, `retime/*/*/retime.js
 
 ## 4. Vivado's DFX build of the same design (build quality, matrix row 15 / "DFX build quality")
 
-**Still not run (2026-11-08).** The queue (now one design per Vivado invocation, slot 3, `docs/wip/dfx-gaps/job_vq.sh`)
+**Update 2026-11-10: first run done at 5 ns (xor + greybox), results in docs/phase17-dfx-quality.md §6.3. State of 2026-11-08 below.** Not run then. The queue (now one design per Vivado invocation, slot 3, `docs/wip/dfx-gaps/job_vq.sh`)
 finished the DSP fuzz (§6) and the xc7a50t/xc7a100t die builds (§7), then stopped at the wind-down before
 dfx_rv_p10/p5 and the xtime runs. Until those run, the per-RM Fmax/area/partial-size/build-time comparison below has
 only the open side. Earlier note: the Vivado slot was held by the placer/router/benchmark agents for the whole session

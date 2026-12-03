@@ -1,0 +1,16 @@
+diff --git a/flow/build_openxc7.py b/flow/build_openxc7.py
+index beb6b35..07967c3 100644
+--- a/flow/build_openxc7.py
++++ b/flow/build_openxc7.py
+@@ -225,9 +225,9 @@ def main():
+     synth = a.synth.replace("{top}", top) if a.synth else f"synth_xilinx -flatten -abc9 -arch xc7 -top {top}"
+     if a.frontend == "slang":
+         sargs = " ".join(["-DSYNTHESIS", "--top", top] + a.slang_arg)
+-        ys = f"plugin -i slang; read_slang {sargs} {' '.join(rtl)}; {synth}; write_json {js}"
++        ys = f"plugin -i slang; read_slang {sargs} {' '.join(rtl)}; {synth}; delete t:$print; write_json {js}"
+     else:
+-        ys = f"read_verilog -sv {' '.join(rtl)}; {synth}; write_json {js}"
++        ys = f"read_verilog -sv {' '.join(rtl)}; {synth}; delete t:$print; write_json {js}"
+     db = Path(a.db_root).resolve() if a.db_root else DB
+     if a.json:
+         stage("copy-json", js, ["cp", a.json, str(js)], out / "copy.log", dry)

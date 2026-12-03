@@ -102,8 +102,9 @@ def wrap(tool, k):
     (d / "constraints").mkdir(parents=True, exist_ok=True)
     for f in files:
         (d / "src" / f.name).write_bytes(f.read_bytes())
-    for f in (CONFIG["eval"] / tool / k / "rtl").glob("*.dat"):
-        (d / "src" / f.name).write_bytes(f.read_bytes())
+    for f in (CONFIG["eval"] / tool / k / "rtl").iterdir():
+        if f.suffix in (".dat", ".mem", ".hex"):
+            (d / "src" / f.name).write_bytes(f.read_bytes())
     text, info = wrapper(k, ports(files, k))
     (d / "src" / f"hlsw_{k}.v").write_text(text)
     (d / "constraints" / "hlsw.xdc").write_text(xdc())
@@ -184,9 +185,8 @@ def cmd_bambu(a):
         out = CONFIG["eval"] / "bambu" / k
         (out / "rtl").mkdir(parents=True, exist_ok=True)
         rc = hls.run_bambu(spec, out / "work", hls.command(spec), out / "bambu.log")
-        gen = out / "work" / f"{k}.v"
-        if rc == 0 and gen.exists():
-            (out / "rtl" / f"{k}.v").write_text(gen.read_text())
+        if rc == 0 and (out / "work" / f"{k}.v").exists():
+            hls.collect(out / "work", k, out / "rtl" / f"{k}.v")
         src_rc = hls.run_bambu(spec, out / "sim", hls.command(spec, tb=spec["testbench"]), out / "sim.log")
         sim = (out / "sim.log").read_text(errors="replace")
         lat = {"rc": rc, "sim_rc": src_rc, "cycles": hls.cycles(sim)}
@@ -205,7 +205,11 @@ def cmd_vivado_prep(a):
             o = dst / f"{t}_{k}"
             o.mkdir(parents=True, exist_ok=True)
             for f in (src / "src").iterdir():
-                (o / f.name).write_bytes(f.read_bytes())
+                if f.suffix == ".v":
+                    text = re.sub(r'"/[^"]*/([\w.\-]+\.(?:mem|dat|hex))"', r'"\1"', f.read_text())
+                    (o / f.name).write_text(text)
+                else:
+                    (o / f.name).write_bytes(f.read_bytes())
             (o / "hlsw.xdc").write_bytes((src / "constraints" / "hlsw.xdc").read_bytes())
             (o / "top.txt").write_text(f"hlsw_{k} {k}\n")
             names.append(o.name)

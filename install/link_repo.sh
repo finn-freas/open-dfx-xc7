@@ -3,7 +3,7 @@ set -euo pipefail
 
 PREFIX="${OFX_PREFIX:-$HOME/.local/ofx}"
 REPO="${REPO:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
-NATIVE_VARIANTS="${NATIVE_VARIANTS:-stock router router_nokeepout pblock replay rtkeep partpin partpin2 partpin3 rkcrit}"
+NATIVE_VARIANTS="${NATIVE_VARIANTS:-stock router router_nokeepout pblock replay rtkeep partpin partpin2 partpin3 rkcrit pp3hb28}"
 DRY_RUN=1
 
 while [ $# -gt 0 ]; do

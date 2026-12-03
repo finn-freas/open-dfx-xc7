@@ -45,67 +45,75 @@
    "^BRAM_"
   ],
   [
-   "clb_site_out",
-   "^CLBL[LM]_(L|LL|M)_([A-D]|[A-D]MUX|[A-D]Q|COUT)"
+   "out_q",
+   "^CLBL[LM]_LOGIC_OUTS[0-7]$"
+  ],
+  [
+   "out_mux",
+   "^CLBL[LM]_LOGIC_OUTS(1[6-9]|2[0-3])$"
+  ],
+  [
+   "clb_ce",
+   "^CLBL[LM]_(L|LL|M)_CE$"
   ]
  ],
  "pip_add": {
-  "bounce": [
+  "single": [
    0,
-   5
-  ],
-  "bram_in": [
-   0,
-   -44
-  ],
-  "byp": [
-   0,
-   98
-  ],
-  "clb_site_out": [
-   0,
-   -56
-  ],
-  "ctrl": [
-   0,
-   280
+   15
   ],
   "double": [
    0,
-   30
-  ],
-  "hard_out": [
-   0,
-   -10
-  ],
-  "hex": [
-   0,
-   26
-  ],
-  "imux": [
-   0,
-   413
-  ],
-  "long": [
-   0,
-   30
+   25
   ],
   "quad": [
    0,
-   26
+   43
   ],
-  "single": [
+  "hex": [
    0,
-   22
+   40
+  ],
+  "long": [
+   0,
+   47
+  ],
+  "bounce": [
+   0,
+   0
+  ],
+  "imux": [
+   0,
+   74
+  ],
+  "byp": [
+   0,
+   -44
+  ],
+  "ctrl": [
+   0,
+   110
+  ],
+  "hard_out": [
+   0,
+   10
+  ],
+  "bram_in": [
+   0,
+   -31
+  ],
+  "out_q": [
+   0,
+   13
+  ],
+  "out_mux": [
+   0,
+   146
+  ],
+  "clb_ce": [
+   0,
+   121
   ]
  },
- "source": {
-  "train": [
-   "blinky_p5_cal_static_s1",
-   "rv_soc_p5_cal_static_s1",
-   "bram_p5_cal_static_s1"
-  ],
-  "timer": "perm",
-  "arcs": 9079
- }
+ "note": "fitted by flow/tmr_fit.py on rrt2:rv_soc_p5_ua_dxy_s1_full_exact, rrt2:bram_p5_cb2_cdi_s1_full_exact, exact:rv_big_p5_ua_dxy_s1_full_exact, exact:rv_mul_p5_ua_dxy_dq_s1_full_exact; release adds {'bounce': 5, 'bram_in': -44, 'byp': 98, 'clb_site_out': -56, 'ctrl': 280, 'double': 30, 'hard_out': -10, 'hex': 26, 'imux': 413, 'long': 30, 'quad': 26, 'single': 22}; guard 15 ps on imux / byp / ctrl (one per routed arc); the release class clb_site_out (-56 ps, clamped to 0 on every pip it matched but the LUT route-through pips) is dropped"
 }

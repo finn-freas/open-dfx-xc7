@@ -1,8 +1,18 @@
 diff --git a/common/place/placer_static.cc b/common/place/placer_static.cc
-index 72c8fea2..376ccaa8 100644
+index 72c8fea2..05a8bac9 100644
 --- a/common/place/placer_static.cc
 +++ b/common/place/placer_static.cc
-@@ -1474,8 +1474,14 @@ class StaticPlacer
+@@ -1462,6 +1462,9 @@ class StaticPlacer
+     std::vector<TimingArc> timing_arcs;
+     int arc_updates = 0;
+     bool arcs_active = false;
++
++    dict<std::pair<IdString, int>, float> arc_w;
++    dict<std::pair<IdString, int>, std::pair<CellInfo *, CellInfo *>> arc_ends;
+ 
+     void update_timing()
+     {
+@@ -1474,8 +1477,14 @@ class StaticPlacer
              RealPair drv_loc = cell_loc(ni->driver.cell, false);
              for (auto usr : ni->users.enumerate()) {
                  RealPair usr_loc = cell_loc(usr.value.cell, false);
@@ -19,11 +29,97 @@ index 72c8fea2..376ccaa8 100644
                  tmg.set_route_delay(CellPortKey(usr.value), DelayPair(est_delay));
              }
          }
+@@ -1487,7 +1496,72 @@ class StaticPlacer
+             if (!arcs_active && iter > 0 && max_logic_overlap < cfg.arc_start_overlap)
+                 arcs_active = true;
+             timing_arcs.clear();
+-            if (arcs_active) {
++            if (arcs_active && cfg.arc_adapt) {
++
++
++
++
++                arc_updates++;
++                struct Cand
++                {
++                    std::pair<IdString, int> key;
++                    CellInfo *drv, *usr;
++                    delay_t slack;
++                };
++                std::vector<Cand> cands;
++                std::vector<delay_t> neg;
++                for (auto &net : nets) {
++                    NetInfo *ni = net.ni;
++                    if (ni->driver.cell == nullptr || ni->driver.cell->udata == -1)
++                        continue;
++                    for (auto usr : ni->users.enumerate()) {
++                        if (usr.value.cell->udata == -1 || usr.value.cell == ni->driver.cell)
++                            continue;
++
++                        const float sf = tmg.get_setup_slack(CellPortKey(usr.value));
++                        if (!(sf < 0) || sf < -1e9f)
++                            continue;
++                        delay_t s = delay_t(sf);
++                        cands.push_back({std::make_pair(ni->name, int(usr.index.idx())), ni->driver.cell,
++                                         usr.value.cell, s});
++                        neg.push_back(s);
++                    }
++                }
++                dict<std::pair<IdString, int>, float> next_w;
++                for (auto &kv : arc_w)
++                    if (kv.second * cfg.arc_mom > 1e-3f)
++                        next_w[kv.first] = kv.second * cfg.arc_mom;
++                dict<std::pair<IdString, int>, std::pair<CellInfo *, CellInfo *>> ends;
++                if (!neg.empty()) {
++                    std::sort(neg.begin(), neg.end());
++                    const double s_clamp = double(neg.at(std::min(neg.size() - 1, size_t(neg.size() * cfg.arc_clamp))));
++                    const double s_thr = double(neg.at(std::min(neg.size() - 1, size_t(neg.size() * cfg.arc_pct))));
++                    const double T = double(ctx->getDelayFromNS(1.0e9 / ctx->setting<float>("target_freq")));
++                    auto wf = [&](double s) {
++                        s = std::max(s, s_clamp);
++                        return std::pow(1.0 - s / T, std::max(double(cfg.arc_alpha), cfg.arc_beta * s / s_thr));
++                    };
++                    const double wmax = wf(s_clamp);
++                    for (auto &c : cands)
++                        next_w[c.key] += float((1.0 - cfg.arc_mom) * wf(double(c.slack)) / wmax);
++                    log_info("   timing arcs (adaptive): %d negative, slack clamp %.3f ns, threshold %.3f ns (update %d)\n",
++                             int(cands.size()), ctx->getDelayNS(delay_t(s_clamp)), ctx->getDelayNS(delay_t(s_thr)),
++                             arc_updates);
++                }
++                for (auto &c : cands)
++                    ends[c.key] = std::make_pair(c.drv, c.usr);
++                for (auto &kv : arc_ends)
++                    if (!ends.count(kv.first))
++                        ends[kv.first] = kv.second;
++                arc_w.clear();
++                arc_ends.clear();
++                for (auto &kv : next_w) {
++                    auto e = ends.at(kv.first);
++                    arc_w[kv.first] = kv.second;
++                    arc_ends[kv.first] = e;
++                    timing_arcs.push_back({e.first, e.second, kv.second});
++                }
++            } else if (arcs_active) {
+                 arc_updates++;
+                 for (auto &net : nets) {
+                     NetInfo *ni = net.ni;
 diff --git a/common/place/placer_static.h b/common/place/placer_static.h
-index e8c17547..07551713 100644
+index e8c17547..e55bf99f 100644
 --- a/common/place/placer_static.h
 +++ b/common/place/placer_static.h
-@@ -102,6 +102,10 @@ struct PlacerStaticCfg
+@@ -91,6 +91,11 @@ struct PlacerStaticCfg
+     // Preconditioner from the cell's summed net (timing) weights instead of its pin count (Mai et al. TCAD 2024).
+     bool weighted_precond = false;
+     float arc_ratio = 0.0f, arc_exp = 8.0f, arc_min_crit = 0.5f, arc_start_overlap = 0.3f;
++
++
++
++    bool arc_adapt = false;
++    float arc_alpha = 0.9f, arc_beta = 3.0f, arc_pct = 0.3f, arc_mom = 0.5f, arc_clamp = 0.002f;
+     // groups of cells that should be placed together.
+     // groups < logic_groups are logic like LUTs and FFs, further groups for BRAM/DSP/misc
+     std::vector<StaticCellGroupCfg> cell_groups;
+@@ -102,6 +107,10 @@ struct PlacerStaticCfg
  
      // override the default delay estimation formula (we can't use predictDelay because we don't have concrete bels)
      std::function<delay_t(Context *, const PlacerStaticCfg &, Loc, IdString, Loc, IdString)> predict_delay;
@@ -514,10 +610,10 @@ index 0601770d..69874f61 100755
          tmg.setup_only = true;
          tmg.crit_quantile = quant;
 diff --git a/himbaechel/uarch/xilinx/xilinx.cc b/himbaechel/uarch/xilinx/xilinx.cc
-index 005f0226..78d715b7 100644
+index 005f0226..6ad7b2f0 100644
 --- a/himbaechel/uarch/xilinx/xilinx.cc
 +++ b/himbaechel/uarch/xilinx/xilinx.cc
-@@ -139,7 +139,14 @@ po::options_description XilinxImpl::getUArchOptions()
+@@ -139,7 +139,17 @@ po::options_description XilinxImpl::getUArchOptions()
                             "static placer: wirelength weight of a vertical tile step (default 1)");
      specific.add_options()("static-delay", po::value<std::string>(),
                             "static placer arc delay estimate C,Y1,Y2,X1,X2 in ps: C + Y1*min(dy,6) + Y2*max(dy-6,0) + "
@@ -526,6 +622,9 @@ index 005f0226..78d715b7 100644
 +    specific.add_options()("dtab", po::value<std::string>(),
 +                           "arc delay table fitted against Vivado's routed delays (see dtab.cc); used by "
 +                           "-o static-delay=dtab, -o sa-refine key dtab=1 and -o dtab-predict");
++    specific.add_options()("arc-adapt", po::value<std::string>(),
++                           "static placer: timing term per negative-slack arc with an adaptive exponent, "
++                           "RATIO[,START[,ALPHA,BETA,PCT,MOM,CLAMP]] (default 0.5,0.3,0.9,3,0.3,0.5,0.002)");
 +    specific.add_options()("dtab-fo", po::value<std::string>(),
 +                           "scale of the -o dtab table's fanout term (default 1, 0 = off)");
 +    specific.add_options()("dtab-predict", "predictDelay (pre-route timing) from the -o dtab table");
@@ -533,7 +632,7 @@ index 005f0226..78d715b7 100644
      specific.add_options()("predict-cal", po::value<std::string>(),
                             "placer delay prediction SITE,TILE,ALPHA,BETA (ps, ps, ps, factor): a LUT input from the "
                             "same slice costs SITE, another slice of the same tile TILE, and a connection between "
-@@ -1031,6 +1038,12 @@ void XilinxImpl::prePlace()
+@@ -1031,6 +1041,12 @@ void XilinxImpl::prePlace()
                   "matrix.\n",
                   site, tile, alpha, beta);
      }
@@ -546,7 +645,7 @@ index 005f0226..78d715b7 100644
      std::string dm = dm_args.options.count("delay-matrix") ? dm_args.options["delay-matrix"].as<std::string>() : "build";
      if (dm != "off") {
          if (dm != "build")
-@@ -1239,6 +1252,7 @@ void XilinxImpl::postPlace()
+@@ -1239,6 +1255,7 @@ void XilinxImpl::postPlace()
          lut6_first();
      fixup_placement();
      ctx->assignArchInfo();
@@ -554,7 +653,33 @@ index 005f0226..78d715b7 100644
  }
  
  // -o lut6-first: a LUT alone on a 5LUT bel moves to the 6LUT of its letter, and a flip-flop alone on an x5FF bel to
-@@ -1367,7 +1381,31 @@ void XilinxImpl::configurePlacerStatic(PlacerStaticCfg &cfg)
+@@ -1359,6 +1376,25 @@ void XilinxImpl::configurePlacerStatic(PlacerStaticCfg &cfg)
+     cfg.timing_mx = 25;
+     cfg.timing_my = 50;
+ 
++
++
++    if (ctx->args.options.count("arc-adapt")) {
++        std::string s = ctx->args.options.at("arc-adapt").as<std::string>();
++        float v[7] = {0.5f, 0.3f, cfg.arc_alpha, cfg.arc_beta, cfg.arc_pct, cfg.arc_mom, cfg.arc_clamp};
++        sscanf(s.c_str(), "%f,%f,%f,%f,%f,%f,%f", &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6]);
++        cfg.arc_adapt = true;
++        cfg.arc_ratio = v[0];
++        cfg.arc_start_overlap = v[1];
++        cfg.arc_alpha = v[2];
++        cfg.arc_beta = v[3];
++        cfg.arc_pct = v[4];
++        cfg.arc_mom = v[5];
++        cfg.arc_clamp = v[6];
++        log_info("Static placer: adaptive timing arcs, ratio %.2f from overlap %.2f, exponent max(%.2f, %.2f s/s_thr), "
++                 "threshold quantile %.2f, momentum %.2f, clamp quantile %.3f.\n",
++                 v[0], v[1], v[2], v[3], v[4], v[5], v[6]);
++    }
++
+     // -o static-delay=C,Y1,Y2,X1,X2 (ps): the static placer's arc delay estimate
+     // C + Y1*min(dy,6) + Y2*max(dy-6,0) + X1*min(dx,12) + X2*max(dx-12,0), fitted against
+     // Vivado's routed delays (flow/xroute_predict.py).  Off: 500,48,24,24,12 as below.
+@@ -1367,7 +1403,31 @@ void XilinxImpl::configurePlacerStatic(PlacerStaticCfg &cfg)
          std::string s = ctx->args.options.at("static-delay").as<std::string>();
          // "matrix": the chipdb's measured delay matrix, through -o predict-cal when given -- the same estimate
          // as predictDelay, so a recalibrated chipdb reaches the global placer too.
@@ -587,7 +712,7 @@ index 005f0226..78d715b7 100644
              log_info("Static placer delay estimate: the delay matrix%s.\n", pc_on ? " with -o predict-cal" : "");
              cfg.predict_delay = [this](Context *ctx, const PlacerStaticCfg &cfg, Loc src_loc, IdString src_pin,
                                         Loc dst_loc, IdString dst_pin) -> delay_t {
-@@ -2478,6 +2516,24 @@ delay_t XilinxImpl::estimateDelay(WireId src, WireId dst) const
+@@ -2478,6 +2538,24 @@ delay_t XilinxImpl::estimateDelay(WireId src, WireId dst) const
  }
  
  delay_t XilinxImpl::predictDelay(BelId src_bel, IdString src_pin, BelId dst_bel, IdString dst_pin) const

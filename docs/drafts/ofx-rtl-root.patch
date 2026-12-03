@@ -1,0 +1,29 @@
+--- a/ofx/cli.py	2026-11-11 16:34:25.321044900 -0500
++++ b/ofx/cli.py	2026-11-11 16:34:25.321914285 -0500
+@@ -218,7 +218,7 @@
+         # family from the project-local prjxray-db checkout (kintex7): its chipdb and db root are not the toolchain's
+         cmd += ["--chipdb", proj.device["chipdb"], "--db-root", proj.device["db_root"]]
+     cmd += defaults_args(dp)
+-    rtl = ["--rtl"] + [str(s) for s in st["sources"]]
++    rtl = rtl_root_args(st["sources"]) + ["--rtl"] + [str(s) for s in st["sources"]]
+     for n in dp["notes"]:
+         print(f"ofx: {n}")
+     if dp["release"]:
+@@ -330,6 +330,17 @@
+     return args
+ 
+ 
++def rtl_root_args(sources):
++    """yosys runs in the deepest directory holding every source and reads the sources by their path relative to it.
++    yosys names cells after the source path and ABC's LUT mapping follows those names, so with absolute paths the
++    netlist was another draw than the benches' (read in the source directory; Vivado timer up to 13 % apart on one
++    seed, docs/wip/bench-vs-product.md). With it the netlist is the one the benches measured (flow/ofx_netlist.py)
++    and does not depend on the project's absolute path."""
++    if not sources:
++        return []
++    return ["--rtl-root", os.path.commonpath([str(Path(s).resolve().parent) for s in sources])]
++
++
+ def board_ofl(proj, a):
+     if a.board:
+         return a.board
