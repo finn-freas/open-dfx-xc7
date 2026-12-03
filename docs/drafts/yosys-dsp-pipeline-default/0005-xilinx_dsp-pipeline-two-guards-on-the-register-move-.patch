@@ -1,0 +1,58 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Finn Freas <finn.freas@gmail.com>
+Date: Wed, 11 Nov 2026 12:00:00 +0000
+Subject: [PATCH 5/6] xilinx_dsp -pipeline: two guards on the register move
+ behind adder trees
+
+- A register is no longer moved behind an adder tree that has a
+  constant 1 bit among its leaves. The moved registers power up at 0,
+  so the tree then gave that constant at power-up, where the original
+  register gave 0 (INIT x is configured as 0): rd = a * b + 12345 read
+  12345 until the first enabled clock edge.
+- No moved register is packed into PREG of a DSP48E1 with
+  IS_CLK_INVERTED set: PREG would capture on the other clock edge. The
+  register stays in the fabric.
+Line-neutral: every edit replaces one line, so no NEW_ID name moves.
+---
+ techlibs/xilinx/xilinx_dsp.cc | 8 ++++----
+ 1 file changed, 4 insertions(+), 4 deletions(-)
+
+diff --git a/techlibs/xilinx/xilinx_dsp.cc b/techlibs/xilinx/xilinx_dsp.cc
+index 3af7a529c..8f0410788 100644
+--- a/techlibs/xilinx/xilinx_dsp.cc
++++ b/techlibs/xilinx/xilinx_dsp.cc
+@@ -950,11 +950,11 @@ static void xilinx_dsp_retime_output_ffs(Module *module)
+ 		pool<Cell*> adders;
+ 		pool<SigBit> seen;
+ 		SigSpec leaves;
+-		todo.assign(D.begin(), D.end());
++		todo.assign(D.begin(), D.end()); bool const_leaf = false;
+ 		while (!todo.empty()) {
+ 			SigBit bit = todo.back();
+ 			todo.pop_back();
+-			if (!bit.wire || seen.count(bit))
++			if (!bit.wire ? (bit != State::S0 && (const_leaf = true)) || true : seen.count(bit) > 0)
+ 				continue;
+ 			seen.insert(bit);
+ 			auto it = driver.find(bit);
+@@ -969,7 +969,7 @@ static void xilinx_dsp_retime_output_ffs(Module *module)
+ 			else
+ 				leaves.append(bit);
+ 		}
+-		if (adders.empty() || leaves.empty())
++		if (adders.empty() || leaves.empty() || const_leaf)
+ 			continue;
+ 		bool ok = true;
+ 		dict<Cell*, SigSpec> by_dsp;
+@@ -1020,7 +1020,7 @@ static void xilinx_dsp_retime_output_ffs(Module *module)
+ 		if (cell->type == ID(DSP48E1) && cell->getParam(ID(PREG)).as_int() == 0)
+ 			dsps.push_back(cell);
+ 	for (auto dsp : dsps) {
+-		bool ok = true;
++		bool ok = true; for (auto &prm : dsp->parameters) if (dsp->module->design->twines().unescaped_str(prm.first) == "IS_CLK_INVERTED" && prm.second.as_bool()) ok = false;
+ 		for (auto bit : sigmap(dsp->hasPort(ID(PCOUT)) ? dsp->getPort(ID(PCOUT)) : SigSpec()))
+ 			if (bit.wire && (users.count(bit) || port_bits.count(bit)))
+ 				ok = false;
+-- 
+2.53.0
+

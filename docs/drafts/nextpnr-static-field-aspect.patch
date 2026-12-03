@@ -1,0 +1,173 @@
+From c8cd3a446b2975949b0a3675c7722b021b788a0c Mon Sep 17 00:00:00 2001
+From: Finn Freas <finn.freas@gmail.com>
+Date: Wed, 11 Nov 2026 18:06:35 -0500
+Subject: [PATCH] static placer: density field in the placer grid metric (-o
+ static-field-aspect=R), stage shape dumps (-o static-shape-dump)
+
+The electrostatic density field was solved on the square m x m bin grid although a bin is width/m by height/m
+placer tiles (xc7a50t: 45 x 154 tiles, bins 0.18 x 0.60), so the field spread cells mostly in y. With the option
+the wavenumbers are scaled to the placer grid (a y tile = R x tiles), as DREAMPlace scales wv by the bin aspect.
+Default off: identical placement.
+
+---
+ common/place/placer_static.cc     | 50 +++++++++++++++++++++++++++++++
+ common/place/placer_static.h      |  6 ++++
+ himbaechel/uarch/xilinx/xilinx.cc | 28 +++++++++++++++++
+ 3 files changed, 84 insertions(+)
+
+diff --git a/common/place/placer_static.cc b/common/place/placer_static.cc
+index 72c8fea2..c0083727 100644
+--- a/common/place/placer_static.cc
++++ b/common/place/placer_static.cc
+@@ -914,6 +914,28 @@ class StaticPlacer
+             for (int y = 0; y < m; y++)
+                 g.density_fft.at(x, y) *= (4.0f / (m * m));
+         // scale inputs to IDCT for potentials and field
++        if (cfg.field_aspect > 0) {
++            const double gm = std::sqrt(bin_w * bin_h);
++            const float sx = float(gm / bin_w), sy = float(gm / (bin_h * cfg.field_aspect)), ry = cfg.field_aspect;
++            for (int x = 0; x < m; x++) {
++                float wx = pi * (x / float(m)) * sx;
++                float wx2 = wx * wx;
++                for (int y = 0; y < m; y++) {
++                    float wy = pi * (y / float(m)) * sy;
++                    float wy2 = wy * wy;
++                    float dens = g.density_fft.at(x, y);
++                    float phi = 0, ex = 0, ey = 0;
++                    if (x != 0 || y != 0) {
++                        phi = dens / (wx2 + wy2);
++                        ex = phi * wx;
++                        ey = phi * wy * ry;
++                    }
++                    g.electro_phi.at(x, y) = phi;
++                    g.electro_fx.at(x, y) = ex;
++                    g.electro_fy.at(x, y) = ey;
++                }
++            }
++        } else
+         for (int x = 0; x < m; x++) {
+             float wx = pi * (x / float(m));
+             float wx2 = wx * wx;
+@@ -1291,6 +1313,31 @@ class StaticPlacer
+     // Jacobi star-model relaxation: every movable cell moves halfway to the mean position of the cells it shares a
+     // (fanout <= 16) net with, fixed cells included, so the start reflects where the fixed IO and hard blocks are
+     // instead of a blob at the device centre.
++    void dump_shape(const char *stage)
++    {
++        if (cfg.shape_dump.empty())
++            return;
++        std::ofstream f(cfg.shape_dump + "." + stage + ".txt");
++        for (auto &cell : ctx->cells) {
++            CellInfo *ci = cell.second.get();
++            if (ci->bel != BelId()) {
++                Loc pl = get_place_loc(ctx->getBelLocation(ci->bel));
++                f << ci->name.str(ctx) << "\t" << pl.x << "\t" << pl.y << "\t" << ctx->nameOfBel(ci->bel) << "\n";
++            } else if (ci->udata != -1 && ci->udata < int(mcells.size())) {
++                RealPair p = mcells.at(ci->udata).pos;
++                f << ci->name.str(ctx) << "\t" << p.x << "\t" << p.y << "\t-\n";
++            }
++        }
++        if (std::string(stage) == "gp") {
++            std::ofstream g(cfg.shape_dump + ".map.txt");
++            for (int x = 0; x < width; x++)
++                g << "c\t" << x << "\t" << place_x_to_bel_x.at(x) << "\n";
++            for (int y = 0; y < height; y++)
++                g << "r\t" << y << "\t" << place_y_to_bel_y.at(y) << "\n";
++            g << "#grid\t" << width << "\t" << height << "\n";
++        }
++    }
++
+     void anchor_initial(int iters)
+     {
+         for (int it = 0; it < iters; it++) {
+@@ -2011,7 +2058,9 @@ class StaticPlacer
+                     }
+                     if (logic_overlap < cfg.logic_overlap_stop ||
+                         (logic_overlap < 2 * cfg.logic_overlap_stop && iter > (best_overlap_iter + 50))) {
++                        dump_shape("gp");
+                         legalise_step(false);
++                        dump_shape("legal");
+                         break;
+                     }
+                 }
+@@ -2024,6 +2073,7 @@ class StaticPlacer
+             placer1_cfg.hpwl_scale_y = cfg.hpwl_scale_y;
+             placer1_refine(ctx, placer1_cfg);
+         }
++        dump_shape("refine");
+     }
+ };
+ }; // namespace
+diff --git a/common/place/placer_static.h b/common/place/placer_static.h
+index e8c17547..eeb94ead 100644
+--- a/common/place/placer_static.h
++++ b/common/place/placer_static.h
+@@ -78,6 +78,12 @@ struct PlacerStaticCfg
+     // Weight of the y component of the wirelength gradient (the global placer's wirelength is isotropic
+     // otherwise; hpwl_scale_* only reach the HPWL log and placer1).
+     float grad_scale_y = 1.0f;
++
++
++
++    float field_aspect = 0.0f;
++
++    std::string shape_dump;
+     // Star-model relaxation toward the fixed cells (IO, ICAP, pre-placed blocks) before spreading; 0 = off.
+     int anchor_init = 0;
+     // Criticality for the global placer's net weights relative to the slack at this quantile of the port slacks,
+diff --git a/himbaechel/uarch/xilinx/xilinx.cc b/himbaechel/uarch/xilinx/xilinx.cc
+index 20356a09..2f66a264 100644
+--- a/himbaechel/uarch/xilinx/xilinx.cc
++++ b/himbaechel/uarch/xilinx/xilinx.cc
+@@ -142,6 +142,10 @@ po::options_description XilinxImpl::getUArchOptions()
+                            "and input-pin limits keep a slice from filling up)");
+     specific.add_options()("static-grad-y", po::value<float>(),
+                            "static placer: weight of the vertical wirelength gradient (default 1); >1 flattens the placement");
++    specific.add_options()("static-field-aspect", po::value<float>(),
++                           "static placer: solve the density field in the placer grid metric, a y tile = R x tiles (default off: square bin grid)");
++    specific.add_options()("static-shape-dump", po::value<std::string>(),
++                           "static placer: write cell positions per placement stage to PREFIX.<stage>.txt");
+     specific.add_options()("static-hpwl-y", po::value<int>(),
+                            "static placer: wirelength weight of a vertical tile step (default 1)");
+     specific.add_options()("static-delay", po::value<std::string>(),
+@@ -1236,6 +1240,23 @@ void XilinxImpl::postPlace()
+     // (docs/physopt-pass-proposal.md in the tools repository).
+     replace_around_brams();
+     sa_refine();
++    if (ctx->args.options.count("static-shape-dump")) {
++        std::ofstream f(ctx->args.options.at("static-shape-dump").as<std::string>() + ".sa.txt");
++        for (auto &cell : ctx->cells)
++            if (cell.second->bel != BelId())
++                f << cell.first.str(ctx) << "\t-\t-\t" << ctx->nameOfBel(cell.second->bel) << "\n";
++        std::ofstream g(ctx->args.options.at("static-shape-dump").as<std::string>() + ".tiles.txt");
++        pool<std::pair<int, int>> seen;
++        for (auto bel : ctx->getBels()) {
++            if (ctx->getBelType(bel) != id_SLICE_LUTX)
++                continue;
++            Loc l = ctx->getBelLocation(bel);
++            if (seen.count(std::make_pair(l.x, l.y)))
++                continue;
++            seen.insert(std::make_pair(l.x, l.y));
++            g << l.x << "\t" << l.y << "\t" << get_site_bel_name(bel).str(ctx) << "\n";
++        }
++    }
+     const bool timing_opt_asked = ctx->args.options.count("timing-opt");
+     if (timing_opt_asked) {
+         std::string v = ctx->args.options.at("timing-opt").as<std::string>();
+@@ -1365,6 +1386,13 @@ void XilinxImpl::configurePlacerStatic(PlacerStaticCfg &cfg)
+                                : 1;
+     if (ctx->args.options.count("static-grad-y"))
+         cfg.grad_scale_y = ctx->args.options.at("static-grad-y").as<float>();
++
++    if (ctx->args.options.count("static-field-aspect")) {
++        cfg.field_aspect = ctx->args.options.at("static-field-aspect").as<float>();
++        log_info("Static placer density field in the placer grid metric, y tile = %.3f x tile.\n", cfg.field_aspect);
++    }
++    if (ctx->args.options.count("static-shape-dump"))
++        cfg.shape_dump = ctx->args.options.at("static-shape-dump").as<std::string>();
+ 
+     cfg.glbBufTypes.insert(id_PSEUDO_GND);
+     cfg.glbBufTypes.insert(id_PSEUDO_VCC);
+-- 
+2.53.0
+

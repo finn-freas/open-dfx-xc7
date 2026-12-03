@@ -1,0 +1,10 @@
+[project]
+name = "gtp_1000x"
+top = "gtp_1000x"
+part = "xc7a35tcpg236-1"
+sources = ["src/gtp_1000x.v"]
+constraints = ["constraints/gtp_1000x.xdc"]
+seed = 1
+
+[clocks]
+clk = 10.0

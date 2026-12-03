@@ -1,0 +1,46 @@
+diff --git a/ofx/defaults.py b/ofx/defaults.py
+--- a/ofx/defaults.py
++++ b/ofx/defaults.py
+@@ -48,8 +48,14 @@
+         "placer": "auto",
+         # the tuned chipdb + placer_tuning_args, only on the calibrated part(s) and only with the static placer
+         "placer_tuning": True,
++
++
++
++
++        "synth_depth": False,
+     },
+     "all_off": {
++        "synth_depth": False,
+         "hardblock_timing": False,
+         "dsp_cascade": False,
+         "dsp_pipeline": False,
+@@ -63,6 +69,15 @@
+     },
+     "choices": {"cell_timing": ("auto", "stub"), "placer": ("auto", "static", "heap")},
+     "xadc_cell": "XADC",
++
++
++    "synth_depth_dir": Path(__file__).resolve().parent / "synth_depth",
++    "synth_depth_cmds": ["opt_expr -mux_undef -noclkinv", "read_verilog -icells -lib -specify +/xilinx/abc9_model.v",
++                         "read_verilog -lib -specify -overwrite {sd}/lut_flat200.v",
++                         "scratchpad -set abc9.script {sd}/abc_depth.abc", "abc9 -W 450", "clean",
++                         "xilinx_srl -fixed -minlen 3",
++                         "techmap -map +/xilinx/lut_map.v -map +/xilinx/cells_map.v -D LUT_WIDTH=6",
++                         "xilinx_dffopt", "opt_lut_ins -tech xilinx"],
+     # default-on options whose plugin an older install lacks: off with a note instead of an error
+     "default_plugins": {"dsp_init": "xilinx_dsp_init.so", "clkbuf_keep_buffer_inputs": "clkbufmap_gapfix.stock-names"},
+     # default-on nextpnr options an older install's nextpnr lacks: off with a note instead of an error
+@@ -116,6 +131,11 @@
+             loads.append(plugins / "xilinx_dsp_init.so")
+             parts.append(MAP_DSP_XC7.format(xilinx_dsp="xilinx_dsp_init -family xc7"))
+             start = "coarse"
++    if opts["synth_depth"]:
++        sd = CONFIG["synth_depth_dir"]
++        parts = ["scratchpad -set abc9.xaiger 1"] + parts + [f"{SYNTH} -run {start}:map_luts"]
++        parts += [c.replace("{sd}", str(sd)) for c in CONFIG["synth_depth_cmds"]]
++        start = "finalize"
+     if opts["clkbuf_keep_buffer_inputs"]:
+         loads.append(plugins / "clkbufmap_gapfix.so")
+         parts += [f"{SYNTH} -run {start}:finalize", "clkbufmap_gapfix -buf BUFG O:I; clean"]

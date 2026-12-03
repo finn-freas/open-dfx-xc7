@@ -18,7 +18,7 @@ vivado_release
 echo "$(date +%T) vivado rc=$rc wall $(( $(date +%s)-t0 ))s"
 for d in "$W"/*/; do
   n=$(basename "$d"); mkdir -p "$EV/vivado/$n"
-  cp "$d"/status.txt "$d"/result.txt "$d"/util*.rpt "$d"/timing.rpt "$EV/vivado/$n/" 2>/dev/null
+  cp "$d"/status.txt "$d"/result.txt "$d"/util*.rpt "$d"/timing.rpt "$d"/kcells.txt "$EV/vivado/$n/" 2>/dev/null
   echo "$n $(cat "$d/status.txt" 2>/dev/null)"
 done
 python3 "$ROOT/flow/hls_compare.py" vivado-collect

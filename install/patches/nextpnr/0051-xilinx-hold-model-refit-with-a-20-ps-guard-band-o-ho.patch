@@ -1,0 +1,659 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Finn Freas <finn.freas@gmail.com>
+Date: Sun, 22 Nov 2026 23:56:26 -0500
+Subject: [PATCH] xilinx: hold model refit with a 20 ps guard band (-o
+ hold-guard), -o hold-report explain lines, -o hold-eval
+
+Opt-in like 0050: nothing changes unless -o hold-model is given; with the hold options off placement, routing, FASM
+and the timing reports are those of 0049 / 0050.
+
+- Built-in table recalibrated on faithful imports of the bench's fixed and release builds (s1-s3) and the clock paths
+  of their hold dumps: clock skew between two registers of one slice 0, of one tile 23, of one clock column 35 / 55
+  (same / other half of the clock row); across clock regions, for the measured clock buffer only
+  (X60Y103/BUFGCTRL_X0Y0), the latest capture leaf of the capture region minus the earliest launch leaf of the launch
+  region plus 10 ps (direction-aware; a slice capture across the spine never above the 0050 values 285 / 280); any
+  other clock buffer keeps the 0050 relation table. Route lower bound refitted (short-arc objective) plus an uncapped
+  line for long arcs, DSP its own route class. Hold values: FF D routed in 143, BRAM DI 167 (READ_FIRST) / 308
+  (WRITE_FIRST, NO_CHANGE; measured on a Vivado-routed probe), FF CE 12, LUT-RAM WADR0 320, DSP A / B 71 / 87.
+- A RAMB36 address bit's two halves are bounded from the faster route when the partner half has no hold check of its
+  own; ADDRARDADDRU14 (no arc in the chipdb) is timed as its L partner after routing under the model.
+- Guard band: under the model a hold check fails when its model slack is below -o hold-guard=PS (default 20; 0 =
+  below zero slack) and -o hold-fix pads to it. The per-endpoint margins of the model were down to 5 ps on held-out
+  seeds and its data-arrival term alone is not a lower bound, so the guard stays until more than one die and clock
+  buffer are measured.
+- -o hold-model=FILE takes the new table keys (route2, leaf late / early / pair / bufg / margin / unseen / step /
+  far, slice skews); -o hold-report adds per-startpoint explain lines (X S / T / H) and a "# guard" line;
+  -o hold-eval=PARAMS,OUT[;...] writes the hold report of the final routes under other tables and then restores the
+  installed model (a diagnostic).
+
+No chipdb change. Source: build/holdres/nextpnr branch holdres c8aed31b..8d992b8d and build/rel51/nextpnr branch
+rel51-dev 425b1a15, squashed (docs/wip/release-0051.md).
+---
+ common/kernel/timing.cc                     |  13 +-
+ common/kernel/timing.h                      |   5 +
+ himbaechel/uarch/xilinx/hardblock_timing.cc |  43 ++-
+ himbaechel/uarch/xilinx/hold_model.cc       | 313 ++++++++++++++++++--
+ himbaechel/uarch/xilinx/xilinx.cc           |  40 +++
+ himbaechel/uarch/xilinx/xilinx.h            |   2 +
+ 6 files changed, 380 insertions(+), 36 deletions(-)
+
+diff --git a/common/kernel/timing.cc b/common/kernel/timing.cc
+index 7f5377b7..24bdfb68 100644
+--- a/common/kernel/timing.cc
++++ b/common/kernel/timing.cc
+@@ -1586,6 +1586,8 @@ void TimingAnalyser::write_hold_report(const std::string &filename, delay_t marg
+     };
+     out << "# E slack arr_min req_max hold_req(uncert) c2c ep_cell ep_port ep_type ep_bel capclk_min capclk_max "
+            "sp_cell sp_port sp_type sp_bel launchclk_min launchclk_max with_clock_skew\n";
++    if (hold_model_hook.adjust)
++        out << "# guard " << hold_model_hook.guard << " (an endpoint fails below this slack)\n";
+     for (domain_id_t capture_id = 0; capture_id < domain_id_t(domains.size()); ++capture_id) {
+         const auto &capture = domains.at(capture_id);
+         const auto &capture_clock = capture.key.clock;
+@@ -1638,7 +1640,10 @@ void TimingAnalyser::write_hold_report(const std::string &filename, delay_t marg
+                 }
+                 DelayPair cap = clk_route(ci, ep.first.port);
+                 DelayPair lau = sp ? clk_route(sp, sp_port) : DelayPair(0);
++                std::vector<std::string> explain;
++                hold_model_hook.explain = &explain;
+                 const delay_t adj = hold_model_hook.adjust ? hold_adjustment(ctx, report, ci, ep.first.port) : 0;
++                hold_model_hook.explain = nullptr;
+                 hold_slack -= adj;
+                 out << "E\t" << hold_slack << "\t" << arr.value.minDelay() << "\t" << req.value.maxDelay() << "\t"
+                     << hold_requirement << "\t" << clock_to_clock << "\t" << ci->name.str(ctx) << "\t"
+@@ -1647,6 +1652,8 @@ void TimingAnalyser::write_hold_report(const std::string &filename, delay_t marg
+                     << (sp ? sp_port.str(ctx) : "-") << "\t" << (sp ? sp->type.str(ctx) : "-") << "\t"
+                     << (sp ? bel_of(sp) : "-") << "\t" << lau.min_delay << "\t" << lau.max_delay << "\t"
+                     << (with_clock_skew ? 1 : 0) << "\t" << adj << "\n";
++                for (const auto &x : explain)
++                    out << "X\t" << x << "\n";
+                 for (const auto &seg : report.segments) {
+                     delay_t qmin = -1, qmax = -1;
+                     const bool is_route = seg.type == CriticalPath::Segment::Type::ROUTING &&
+@@ -1724,10 +1731,12 @@ std::vector<CriticalPath> TimingAnalyser::get_min_delay_violations()
+                     auto report = build_critical_path_report(dom_pair_id, ep.first, false);
+                     delay_t adj = hold_adjustment(ctx, report, ci, ep.first.port);
+                     hold_slack -= adj;
+-                    if (hold_slack <= 0) {
++
++
++                    if (hold_slack < hold_model_hook.guard) {
+                         CriticalPath::Segment seg;
+                         seg.type = CriticalPath::Segment::Type::CLK_SKEW;
+-                        seg.delay = -adj;
++                        seg.delay = -adj - hold_model_hook.guard;
+                         seg.from = seg.to = std::make_pair(ci->name, ep.first.port);
+                         seg.net = IdString();
+                         report.segments.push_back(seg);
+diff --git a/common/kernel/timing.h b/common/kernel/timing.h
+index 85c4b1d9..16b855ca 100644
+--- a/common/kernel/timing.h
++++ b/common/kernel/timing.h
+@@ -37,6 +37,11 @@ struct HoldModelHook
+     std::function<delay_t(const CellInfo *launch, const CellInfo *capture, IdString capture_port, delay_t arrival,
+                           int n_logic)>
+             adjust;
++
++    std::vector<std::string> *explain = nullptr;
++
++
++    delay_t guard = 0;
+ };
+ extern HoldModelHook hold_model_hook;
+ 
+diff --git a/himbaechel/uarch/xilinx/hardblock_timing.cc b/himbaechel/uarch/xilinx/hardblock_timing.cc
+index 18721519..0b0e891b 100644
+--- a/himbaechel/uarch/xilinx/hardblock_timing.cc
++++ b/himbaechel/uarch/xilinx/hardblock_timing.cc
+@@ -121,6 +121,34 @@ IdString XilinxImpl::ramb36_clock_half(const CellInfo *cell, IdString port, IdSt
+     return cell->ports.count(lower) ? lower : clock;
+ }
+ 
++
++
++bool XilinxImpl::ramb36_untimed_half(const CellInfo *cell, IdString port, IdString &partner) const
++{
++    if (!di2_timed || cell->type != id_RAMB36E1_RAMB36E1)
++        return false;
++    auto pi = cell->ports.find(port);
++    if (pi == cell->ports.end() || pi->second.type != PORT_IN || pi->second.net == nullptr)
++        return false;
++    std::string p = port.str(ctx);
++    if (p.rfind("ADDR", 0) != 0)
++        return false;
++    size_t end = p.size();
++    while (end > 0 && std::isdigit(static_cast<unsigned char>(p[end - 1])))
++        end--;
++    if (end == p.size() || end == 0 || (p[end - 1] != 'L' && p[end - 1] != 'U'))
++        return false;
++    p[end - 1] = p[end - 1] == 'L' ? 'U' : 'L';
++    IdString other = ctx->id(p);
++    if (!cell->ports.count(other))
++        return false;
++    int n = 0;
++    if (ctx->get_port_timing_class_default(cell, other, n) != TMG_REGISTER_INPUT)
++        return false;
++    partner = other;
++    return true;
++}
++
+ IdString XilinxImpl::hardblock_bus(IdString port) const
+ {
+     if (port.in(id_CEA1, id_CEA2, id_CEB1, id_CEB2))
+@@ -237,7 +265,11 @@ TimingPortClass XilinxImpl::getPortTimingClass(const CellInfo *cell, IdString po
+             clockInfoCount = 1;
+             return TMG_REGISTER_INPUT;
+         }
+-        return ctx->get_port_timing_class_default(cell, port, clockInfoCount);
++        const TimingPortClass cls = ctx->get_port_timing_class_default(cell, port, clockInfoCount);
++        IdString partner;
++        if (cls != TMG_REGISTER_INPUT && ramb36_untimed_half(cell, port, partner))
++            return ctx->get_port_timing_class_default(cell, partner, clockInfoCount);
++        return cls;
+     }
+     clockInfoCount = 0;
+     IdString bus = hardblock_bus(port);
+@@ -270,8 +302,13 @@ TimingClockingInfo XilinxImpl::getPortClockingInfo(const CellInfo *cell, IdStrin
+             di.hold = DelayPair(100);
+             return di;
+         }
+-        TimingClockingInfo info = ctx->get_port_clocking_info_default(cell, port, index);
+-        if (hardblock_timing_on && cell->type == id_RAMB36E1_RAMB36E1 && !cell->ports.count(info.clock_port))
++        IdString partner;
++        int n_default = 0;
++        const bool mirrored = ctx->get_port_timing_class_default(cell, port, n_default) != TMG_REGISTER_INPUT &&
++                              ramb36_untimed_half(cell, port, partner);
++        TimingClockingInfo info = ctx->get_port_clocking_info_default(cell, mirrored ? partner : port, index);
++        if (mirrored || (hardblock_timing_on && cell->type == id_RAMB36E1_RAMB36E1 &&
++                         !cell->ports.count(info.clock_port)))
+             info.clock_port = ramb36_clock_half(cell, port, info.clock_port);
+         if (clock_pin_is_inverted(cell, info.clock_port))
+             info.edge = info.edge == RISING_EDGE ? FALLING_EDGE : RISING_EDGE;
+diff --git a/himbaechel/uarch/xilinx/hold_model.cc b/himbaechel/uarch/xilinx/hold_model.cc
+index a0c4bcd8..01a9686d 100644
+--- a/himbaechel/uarch/xilinx/hold_model.cc
++++ b/himbaechel/uarch/xilinx/hold_model.cc
+@@ -33,7 +33,9 @@
+ 
+ 
+ 
++
+ 
++#include <cctype>
+ #include <fstream>
+ #include <map>
+ #include <sstream>
+@@ -52,34 +54,65 @@ namespace {
+ struct HoldModelParams
+ {
+     dict<std::string, std::pair<double, delay_t>> route;
++    dict<std::string, std::pair<double, delay_t>> route2;
+     delay_t cap = 1500;
+     dict<std::string, delay_t> hold;
+     dict<std::string, delay_t> skew;
+     delay_t logic = 0, margin = 0, ram_clk_o = 370;
+     std::vector<std::string> dies;
++
++
++    dict<std::string, delay_t> leaf_late, leaf_early;
++
++    dict<std::string, delay_t> leaf_pair;
++    std::string leaf_bufg;
++    delay_t leaf_margin = 10, leaf_unseen = 100, leaf_step = 40;
++    int leaf_far_lo = -1, leaf_far_hi = 1 << 30;
+ };
+ 
+ HoldModelParams default_params()
+ {
+     HoldModelParams p;
+ 
+-
+-
+-
+-    p.route = {{"bram_addr", {0.38, 51}}, {"bram_ctrl", {0.40, 60}}, {"bram_di", {0.33, 47}},
+-               {"carry", {0.35, 12}},     {"ff_ce", {0.39, 129}},    {"ff_d", {0.31, 47}},
+-               {"ff_sr", {0.40, 128}},    {"lut", {0.30, 53}},       {"lutram_di", {0.32, 71}},
+-               {"lutram_wa", {0.33, 30}}, {"lutram_we", {0.32, 53}}, {"dsp", {0.32, 77}},
+-               {"other", {0.32, 77}}};
++
++
++
++
++
++    p.route = {{"bram_addr", {0.35, 42}}, {"bram_ctrl", {0.28, -23}}, {"bram_di", {0.34, 56}}, {"carry", {0.32, -3}},
++               {"dsp", {0.37, 31}}, {"ff_ce", {0.35, 98}}, {"ff_d", {0.31, 47}}, {"ff_sr", {0.27, 14}},
++               {"lut", {0.28, 39}}, {"lutram_di", {0.33, 84}}, {"lutram_wa", {0.35, 57}}, {"lutram_we", {0.43, 150}},
++               {"other", {0.33, 19}}};
++    p.route2 = {{"bram_addr", {0.36, 72}}, {"bram_ctrl", {0.55, 277}}, {"bram_di", {0.37, 90}}, {"dsp", {0.60, 334}},
++                {"ff_ce", {0.47, 255}}, {"ff_d", {0.36, 95}}, {"ff_sr", {0.47, 233}}, {"lut", {0.40, 179}},
++                {"lutram_wa", {0.36, 69}}, {"lutram_we", {0.48, 203}}, {"other", {0.34, 204}}};
+     p.cap = 1500;
+-    p.hold = {{"ff_d", 140},       {"ff_sr", 15},       {"lutram_wa1", 315}, {"lutram_wa2", 315},
+-              {"lutram_wa3", 260}, {"lutram_wa4", 245}, {"lutram_wa5", 205}, {"lutram_wa6", 315},
+-              {"lutram_wa7", 315}, {"lutram_wa8", 315}, {"lutram_di", 152},  {"bram_addr", 188},
+-              {"bram_di", 160}};
+-    p.skew = {{"ff.same", 80},     {"ff.col", 285},     {"ff.row", 385},     {"lutram.same", 80},
+-              {"lutram.col", 280}, {"lutram.row", 410}, {"bram.same", 100},  {"bram.col", 325},
+-              {"bram.row", 410},   {"dsp.same", 150},   {"dsp.col", 325},    {"dsp.row", 410},
+-              {"other.same", 150}, {"other.col", 325},  {"other.row", 410}};
++    p.hold = {{"bram_addr", 188}, {"bram_di", 167}, {"bram_di_wf", 308}, {"dsp_a", 71}, {"dsp_b", 87}, {"ff_ce", 12},
++              {"ff_d", 140}, {"ff_d_route", 143}, {"ff_sr", 15}, {"lutram_di", 152}, {"lutram_wa1", 320},
++              {"lutram_wa2", 315}, {"lutram_wa3", 260}, {"lutram_wa4", 245}, {"lutram_wa5", 205},
++              {"lutram_wa6", 315}, {"lutram_wa7", 315}, {"lutram_wa8", 315}};
++    p.skew = {{"bram.col", 325}, {"bram.row", 410}, {"bram.same", 100}, {"dsp.col", 325}, {"dsp.row", 410},
++              {"dsp.same", 150}, {"ff.col", 285}, {"ff.row", 385}, {"ff.same", 80}, {"lutram.col", 280},
++              {"lutram.row", 410}, {"lutram.same", 80}, {"other.col", 325}, {"other.row", 410}, {"other.same", 150},
++              {"slice.colhalf", 35}, {"slice.colother", 55}, {"slice.site", 0}, {"slice.tile", 23}};
++    p.leaf_late = {{"X0Y0.bram", 882}, {"X0Y0.dsp", 926}, {"X0Y0.other", 860}, {"X0Y0:near.ff", 839},
++                   {"X0Y0:near.lutram", 839}, {"X0Y1.bram", 875}, {"X0Y1.dsp", 922}, {"X0Y1:far.ff", 863},
++                   {"X0Y1:far.lutram", 863}, {"X0Y1:near.ff", 833}, {"X0Y1:near.lutram", 833}, {"X0Y2.bram", 963},
++                   {"X0Y2:far.ff", 947}, {"X0Y2:far.lutram", 947}, {"X0Y2:near.ff", 920}, {"X0Y2:near.lutram", 920},
++                   {"X1Y0.bram", 882}, {"X1Y0.dsp", 926}, {"X1Y0.other", 860}, {"X1Y0:far.ff", 868},
++                   {"X1Y0:far.lutram", 868}, {"X1Y0:near.ff", 840}, {"X1Y0:near.lutram", 840}, {"X1Y1.bram", 875},
++                   {"X1Y1.dsp", 922}, {"X1Y1:far.ff", 851}, {"X1Y1:far.lutram", 851}, {"X1Y1:near.ff", 833},
++                   {"X1Y1:near.lutram", 833}, {"X1Y2.bram", 963}, {"X1Y2:near.ff", 911}, {"X1Y2:near.lutram", 911}};
++    p.leaf_early = {{"X0Y0", 552}, {"X0Y0:near", 552}, {"X0Y1", 545}, {"X0Y1:far", 577}, {"X0Y1:near", 545},
++                    {"X0Y2", 631}, {"X0Y2:far", 662}, {"X0Y2:near", 631}, {"X1Y0", 552}, {"X1Y0:far", 583},
++                    {"X1Y0:near", 552}, {"X1Y1", 546}, {"X1Y1:far", 577}, {"X1Y1:near", 546}, {"X1Y2", 631},
++                    {"X1Y2:near", 631}};
++    p.leaf_bufg = "X60Y103/BUFGCTRL_X0Y0.BUFGCTRL";
++    p.leaf_margin = 10;
++    p.leaf_unseen = 100;
++    p.leaf_step = 40;
++    p.leaf_far_lo = 20;
++    p.leaf_far_hi = 94;
+     p.logic = 30;
+ 
+ 
+@@ -149,11 +182,28 @@ const NetInfo *clock_net(const Context *ctx, const CellInfo *cell)
+ 
+ void XilinxImpl::init_hold_model()
+ {
+-    if (!ctx->args.options.count("hold-model"))
++    if (!ctx->args.options.count("hold-model")) {
++        if (ctx->args.options.count("hold-guard"))
++            log_warning("hold-guard: no effect without -o hold-model\n");
+         return;
++    }
+     hold_model_on = true;
++    install_hold_model(ctx->args.options.at("hold-model").as<std::string>());
++
++
++
++    int guard = 20;
++    if (ctx->args.options.count("hold-guard"))
++        guard = ctx->args.options.at("hold-guard").as<int>();
++    if (guard < 0)
++        log_error("hold-guard: %d ps, expected 0 or more\n", guard);
++    hold_model_hook.guard = guard;
++    log_info("hold-model: guard band %d ps (a hold check fails below this model slack; -o hold-guard)\n", guard);
++}
++
++void XilinxImpl::install_hold_model(const std::string &file)
++{
+     HoldModelParams prm = default_params();
+-    const std::string file = ctx->args.options.at("hold-model").as<std::string>();
+     if (!file.empty()) {
+         std::ifstream in(file);
+         if (!in)
+@@ -169,6 +219,10 @@ void XilinxImpl::init_hold_model()
+                 std::string c;
+                 ls >> c;
+                 prm.route[a] = {std::stod(b), delay_t(std::stoi(c))};
++            } else if (key == "route2" && (ls >> a >> b)) {
++                std::string c;
++                ls >> c;
++                prm.route2[a] = {std::stod(b), delay_t(std::stoi(c))};
+             } else if (key == "cap" && (ls >> a))
+                 prm.cap = std::stoi(a);
+             else if (key == "hold" && (ls >> a >> b))
+@@ -185,7 +239,31 @@ void XilinxImpl::init_hold_model()
+                 prm.margin = std::stoi(a);
+             else if (key == "die" && (ls >> a))
+                 prm.dies.push_back(a);
+-            else
++            else if (key == "leaf" && (ls >> a >> b)) {
++                std::string c, d;
++                if (a == "late" && (ls >> c >> d))
++                    prm.leaf_late[b + "." + c] = std::stoi(d);
++                else if (a == "early" && (ls >> c))
++                    prm.leaf_early[b] = std::stoi(c);
++                else if (a == "pair" && (ls >> c >> d)) {
++                    std::string e;
++                    ls >> e;
++                    prm.leaf_pair[b + ">" + c + "." + d] = std::stoi(e);
++                } else if (a == "bufg")
++                    prm.leaf_bufg = b;
++                else if (a == "margin")
++                    prm.leaf_margin = std::stoi(b);
++                else if (a == "unseen")
++                    prm.leaf_unseen = std::stoi(b);
++                else if (a == "step")
++                    prm.leaf_step = std::stoi(b);
++                else if (a == "far" && (ls >> c)) {
++                    prm.leaf_far_lo = std::stoi(b);
++                    prm.leaf_far_hi = std::stoi(c);
++                }
++                else
++                    log_error("hold-model: bad line '%s' in '%s'\n", line.c_str(), file.c_str());
++            } else
+                 log_error("hold-model: bad line '%s' in '%s'\n", line.c_str(), file.c_str());
+         }
+     }
+@@ -225,9 +303,36 @@ void XilinxImpl::init_hold_model()
+         (void)net;
+         if (sink.cell == nullptr)
+             return max_delay;
+-        auto it = shared->route.find(route_class(sink_class(c, sink.cell, sink.port)));
++        const std::string rc = route_class(sink_class(c, sink.cell, sink.port));
++        if (rc == "bram_addr" && shared->route2.count(rc)) {
++
++
++            std::string pn = sink.port.str(c);
++            const auto pos = pn.find_last_of("LU");
++            if (pos != std::string::npos && pos > 0 && pn.rfind("ADDR", 0) == 0 && pos + 1 < pn.size() &&
++                std::isdigit(static_cast<unsigned char>(pn[pos + 1]))) {
++                pn[pos] = pn[pos] == 'L' ? 'U' : 'L';
++                const NetInfo *pnet = sink.cell->getPort(c->id(pn));
++
++
++                int npc = 0;
++                const bool partner_checked =
++                        pnet != nullptr && c->getPortTimingClass(sink.cell, c->id(pn), npc) == TMG_REGISTER_INPUT;
++                if (pnet != nullptr && !partner_checked) {
++                    PortRef pr;
++                    pr.cell = sink.cell;
++                    pr.port = c->id(pn);
++                    max_delay = std::min(max_delay, c->getNetinfoRouteDelay(pnet, pr));
++                }
++            }
++        }
++        auto it = shared->route.find(rc);
+         const auto &rb = it != shared->route.end() ? it->second : shared->route.at("other");
+-        const delay_t bound = delay_t(rb.first * std::min(max_delay, shared->cap)) - rb.second;
++        delay_t bound = delay_t(rb.first * std::min(max_delay, shared->cap)) - rb.second;
++
++        auto it2 = shared->route2.find(rc);
++        if (it2 != shared->route2.end())
++            bound = std::max(bound, delay_t(it2->second.first * max_delay) - it2->second.second);
+         return std::max<delay_t>(0, std::min(bound, max_delay));
+     };
+     auto warned = std::make_shared<pool<std::string>>();
+@@ -308,7 +413,7 @@ void XilinxImpl::init_hold_model()
+         }
+         return memo.emplace(key, std::move(cone)).first->second;
+     };
+-    hold_model_hook.adjust = [c, shared, region, die_measured, unmodelled, walk](
++    hold_model_hook.adjust = [c, shared, region, die_measured, unmodelled, walk, rows](
+                                      const CellInfo *launch, const CellInfo *capture, IdString port,
+                                      delay_t arrival, int n_logic) -> delay_t {
+         if (capture->bel == BelId())
+@@ -345,6 +450,112 @@ void XilinxImpl::init_hold_model()
+         int cc, cr;
+         region(capture, cc, cr);
+         const std::string kind = site_kind(capture, c);
++
++        const bool leaf_ok = !shared->leaf_bufg.empty() && drv->bel != BelId() &&
++                             c->getBelName(drv->bel).str(c) == shared->leaf_bufg;
++        auto rname = [&rows](int col, int row) {
++            return "X" + std::to_string(col) + "Y" + std::to_string(int(rows.size()) - 1 - row);
++        };
++        auto is_slice = [](const CellInfo *ci) { return ci->type == id_SLICE_FFX || ci->type == id_SLICE_LUTX; };
++
++
++        auto skew_of = [&](const CellInfo *l, std::string &rel) -> delay_t {
++            int lc, lr;
++            region(l, lc, lr);
++            if (lc == cc && lr == cr) {
++                if (is_slice(l) && is_slice(capture) && (kind == "ff" || kind == "lutram")) {
++                    int lx, ly, cx, cy;
++                    tile_xy(c->chip_info, l->bel.tile, lx, ly);
++                    tile_xy(c->chip_info, capture->bel.tile, cx, cy);
++                    const bool same_tile = l->bel.tile == capture->bel.tile;
++                    const bool same_site =
++                            same_tile && BelSiteKey::unpack(chip_bel_info(c->chip_info, l->bel).site).site ==
++                                                 BelSiteKey::unpack(chip_bel_info(c->chip_info, capture->bel).site).site;
++                    const bool same_half = (ly < rows[cr]) == (cy < rows[cr]);
++                    rel = same_site ? "site" : same_tile ? "tile" : lx != cx ? "same" : same_half ? "colhalf" : "colother";
++                    if (rel != "same") {
++                        auto it = shared->skew.find("slice." + rel);
++                        if (it != shared->skew.end())
++                            return it->second;
++                    }
++                }
++                rel = "same";
++                return shared->skew.at(kind + ".same");
++            }
++            if (leaf_ok) {
++
++
++                auto band = [&](const CellInfo *ci) {
++                    int x, y;
++                    tile_xy(c->chip_info, ci->bel.tile, x, y);
++                    return (x <= shared->leaf_far_lo || x >= shared->leaf_far_hi) ? std::string(":far")
++                                                                                  : std::string(":near");
++                };
++
++                const std::string cb = is_slice(capture) ? band(capture) : std::string(),
++                                  lb = is_slice(l) ? band(l) : std::string();
++                const std::string cap_r = rname(cc, cr), lau_r = rname(lc, lr);
++                auto lt = shared->leaf_late.find(cap_r + cb + "." + kind);
++                if (lt == shared->leaf_late.end())
++                    lt = shared->leaf_late.find(cap_r + "." + kind);
++                delay_t late = 0;
++                if (lt != shared->leaf_late.end())
++                    late = lt->second;
++                else if (cb == ":far" && shared->leaf_late.count(cap_r + ":near." + kind))
++                    late = shared->leaf_late.at(cap_r + ":near." + kind) + shared->leaf_step;
++                else {
++
++
++                    for (const auto &e : shared->leaf_late)
++                        if (e.first.substr(e.first.find('.') + 1) == kind)
++                            late = std::max(late, e.second);
++                    if (late == 0)
++                        for (const auto &e : shared->leaf_late)
++                            late = std::max(late, e.second);
++                    late += shared->leaf_unseen;
++                }
++
++                auto et = shared->leaf_early.find(lau_r + lb);
++                if (et == shared->leaf_early.end())
++                    et = shared->leaf_early.find(lau_r + ":near");
++                if (et == shared->leaf_early.end())
++                    et = shared->leaf_early.find(lau_r);
++                delay_t early = std::numeric_limits<delay_t>::max();
++                if (et != shared->leaf_early.end())
++                    early = et->second;
++                else
++                    for (const auto &e : shared->leaf_early)
++                        early = std::min(early, e.second);
++                if (early != std::numeric_limits<delay_t>::max() && late > 0) {
++                    rel = "leaf:" + lau_r + lb + ">" + cap_r + cb;
++                    delay_t sk = late - early + shared->leaf_margin;
++
++
++                    auto pt = shared->leaf_pair.find(lau_r + lb + ">" + cap_r + cb + "." + kind);
++                    if (pt != shared->leaf_pair.end() && pt->second + shared->leaf_margin < sk) {
++                        sk = pt->second + shared->leaf_margin;
++                        rel = "pair:" + lau_r + lb + ">" + cap_r + cb;
++                    }
++
++
++
++                    if (lr == cr && (kind == "ff" || kind == "lutram")) {
++                        auto rt = shared->skew.find(kind + ".col");
++                        if (rt != shared->skew.end() && rt->second < sk) {
++                            sk = rt->second;
++                            rel = "col:" + lau_r + lb + ">" + cap_r + cb;
++                        }
++                    }
++                    return sk;
++                }
++            }
++            rel = lr == cr ? "col" : "row";
++            return shared->skew.at(kind + "." + rel);
++        };
++        auto *ex = hold_model_hook.explain;
++        auto bel_name = [c](const CellInfo *ci) {
++            return ci->bel == BelId() ? std::string("-") : c->getBelName(ci->bel).str(c);
++        };
+         delay_t worst = std::numeric_limits<delay_t>::max();
+         for (const auto &s : starts) {
+             if (s.cell->bel == BelId())
+@@ -353,28 +564,68 @@ void XilinxImpl::init_hold_model()
+             if (lclk != cclk)
+                 return unmodelled(std::string("clocks ") + (lclk ? lclk->name.str(c) : "?") + " -> " +
+                                   cclk->name.str(c) + " (two clock nets)");
+-            int lc, lr;
+-            region(s.cell, lc, lr);
+-            const std::string rel = (lc == cc && lr == cr) ? "same" : (lr == cr ? "col" : "row");
+-            worst = std::min(worst, s.arrival - shared->skew.at(kind + "." + rel));
++            std::string rel;
++            const delay_t sk = skew_of(s.cell, rel);
++            worst = std::min(worst, s.arrival - sk);
++            if (ex)
++                ex->push_back("S\t" + s.cell->name.str(c) + "\t" + bel_name(s.cell) + "\t" + rel + "\t" +
++                              std::to_string(s.arrival) + "\t" + std::to_string(sk) + "\t" +
++                              std::to_string(s.arrival - sk));
+         }
+         {
+ 
+-            int lc, lr;
+-            region(launch, lc, lr);
+             if (clock_net(c, launch) != cclk)
+                 return unmodelled(std::string("clocks -> ") + cclk->name.str(c) + " (two clock nets)");
+-            const std::string rel = (lc == cc && lr == cr) ? "same" : (lr == cr ? "col" : "row");
+-            worst = std::min(worst, arrival - n_logic * shared->logic - shared->skew.at(kind + "." + rel));
++            std::string rel;
++            const delay_t sk = skew_of(launch, rel);
++            const delay_t a = arrival - n_logic * shared->logic;
++            worst = std::min(worst, a - sk);
++            if (ex)
++                ex->push_back("T\t" + launch->name.str(c) + "\t" + bel_name(launch) + "\t" + rel + "\t" +
++                              std::to_string(a) + "\t" + std::to_string(sk) + "\t" + std::to_string(a - sk));
+         }
+         const std::string cls = sink_class(c, capture, port);
++        std::string hcls = cls;
++        if (cls == "ff_d" && shared->hold.count("ff_d_route")) {
++
++
++            const CellInfo *dd = dnet != nullptr ? dnet->driver.cell : nullptr;
++            const bool in_site =
++                    dd != nullptr && dd->bel != BelId() && dd->bel.tile == capture->bel.tile &&
++                    BelSiteKey::unpack(chip_bel_info(c->chip_info, dd->bel).site).site ==
++                            BelSiteKey::unpack(chip_bel_info(c->chip_info, capture->bel).site).site;
++            if (!in_site)
++                hcls = "ff_d_route";
++        }
++        if (cls == "bram_di" && shared->hold.count("bram_di_wf")) {
++
++
++            const std::string pn = port.str(c);
++            const bool side_a = pn.rfind("DIA", 0) == 0 || pn.rfind("DIPA", 0) == 0;
++            auto wm = capture->params.find(c->id(side_a ? "WRITE_MODE_A" : "WRITE_MODE_B"));
++            const std::string mode = wm != capture->params.end() && wm->second.is_string ? wm->second.as_string()
++                                                                                         : std::string("WRITE_FIRST");
++            if (mode != "READ_FIRST")
++                hcls = "bram_di_wf";
++        }
++        if (cls == "dsp") {
++            const std::string pn = port.str(c);
++            if (pn.size() > 1 && std::isdigit(static_cast<unsigned char>(pn[1])) && (pn[0] == 'A' || pn[0] == 'B') &&
++                shared->hold.count(std::string("dsp_") + char(std::tolower(pn[0]))))
++                hcls = std::string("dsp_") + char(std::tolower(pn[0]));
++        }
+         delay_t hold_now = 0;
+         int n = 0;
+         c->getPortTimingClass(capture, port, n);
+         if (n > 0)
+             hold_now = c->getPortClockingInfo(capture, port, 0).hold.maxDelay();
+-        auto h = shared->hold.find(cls);
++        auto h = shared->hold.find(hcls);
+         const delay_t hold_fix_up = h != shared->hold.end() && n > 0 ? h->second - hold_now : 0;
++        if (ex)
++            ex->push_back("H\t" + cls + "\t" + hcls + "\t" + std::to_string(hold_now) + "\t" +
++                          std::to_string(hold_now + hold_fix_up) + "\t" + std::to_string(r0) + "\t" +
++                          std::to_string(worst) + "\t" + std::to_string(shared->margin) + "\t" +
++                          (leaf_ok ? "leaf" : "noleaf"));
+ 
+         return arrival - worst + hold_fix_up + shared->margin;
+     };
+diff --git a/himbaechel/uarch/xilinx/xilinx.cc b/himbaechel/uarch/xilinx/xilinx.cc
+index 72c774da..4b59e0c7 100644
+--- a/himbaechel/uarch/xilinx/xilinx.cc
++++ b/himbaechel/uarch/xilinx/xilinx.cc
+@@ -84,6 +84,13 @@ po::options_description XilinxImpl::getUArchOptions()
+                            "between clock regions of one BUFG, Vivado's hold times; measured on the xc7a50t die, "
+                            "anything else is reported as an unmodelled hold check); FILE overrides the table, see "
+                            "hold_model.cc; with -o hold-fix the fix pass uses it");
++    specific.add_options()("hold-guard", po::value<int>(),
++                           "PS: under -o hold-model, a hold check fails when its model slack is below PS (default "
++                           "20; 0 = below zero slack) and -o hold-fix pads to it");
++    specific.add_options()("hold-eval", po::value<std::string>(),
++                           "PARAMS,OUT: after routing and any hold fix, write the hold report of the final routes "
++                           "under the hold model of PARAMS (a -o hold-model FILE; empty: the built-in table) to OUT; "
++                           "a diagnostic");
+     specific.add_options()("hold-report", po::value<std::string>(),
+                            "FILE[,MARGIN_PS]: after routing, write every register endpoint whose hold slack is at "
+                            "most MARGIN_PS (default: all) with its shortest path and clock route delays; a diagnostic");
+@@ -2148,6 +2155,39 @@ void XilinxImpl::postRoute()
+         tmg.setup();
+         tmg.write_hold_report(spec, margin);
+     }
++
++
++    if (args.options.count("hold-eval")) {
++
++        const auto saved_route_min = hold_model_hook.route_min;
++        const auto saved_adjust = hold_model_hook.adjust;
++        const bool saved_di2_timed = di2_timed;
++        std::string all = args.options["hold-eval"].as<std::string>();
++
++        size_t pos = 0;
++        while (pos <= all.size()) {
++            size_t end = all.find(';', pos);
++            if (end == std::string::npos)
++                end = all.size();
++            const std::string spec = all.substr(pos, end - pos);
++            pos = end + 1;
++            if (spec.empty())
++                continue;
++            auto comma = spec.find(',');
++            if (comma == std::string::npos)
++                log_error("hold-eval: expected PARAMS,OUT\n");
++            install_hold_model(spec.substr(0, comma));
++            di2_timed = true;
++            TimingAnalyser tmg(ctx);
++            tmg.setup_only = false;
++            tmg.with_clock_skew = true;
++            tmg.setup();
++            tmg.write_hold_report(spec.substr(comma + 1), std::numeric_limits<delay_t>::max());
++        }
++        hold_model_hook.route_min = saved_route_min;
++        hold_model_hook.adjust = saved_adjust;
++        di2_timed = saved_di2_timed;
++    }
+ 
+     if (args.options.count("arc-dump")) {
+         std::ofstream out(args.options["arc-dump"].as<std::string>());
+diff --git a/himbaechel/uarch/xilinx/xilinx.h b/himbaechel/uarch/xilinx/xilinx.h
+index 4aea7708..f4fc7051 100644
+--- a/himbaechel/uarch/xilinx/xilinx.h
++++ b/himbaechel/uarch/xilinx/xilinx.h
+@@ -402,6 +402,7 @@ struct XilinxImpl : HimbaechelAPI
+     pool<IdString> ct_bufg_bel_types;
+     void init_clock_tree();
+     void init_hold_model();
++    void install_hold_model(const std::string &file);
+ 
+ 
+     bool hold_model_on = false, di2_timed = false;
+@@ -425,6 +426,7 @@ struct XilinxImpl : HimbaechelAPI
+     dict<IdString, HardblockTiming> hardblock_timing;
+     bool hardblock_timing_on = false;
+     IdString ramb36_clock_half(const CellInfo *cell, IdString port, IdString clock) const;
++    bool ramb36_untimed_half(const CellInfo *cell, IdString port, IdString &partner) const;
+     void init_hardblock_timing();
+     IdString hardblock_bus(IdString port) const;
+     const HardblockTiming *hardblock_timing_of(const CellInfo *cell) const;

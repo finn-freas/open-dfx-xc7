@@ -1,0 +1,411 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Finn Freas <finn.freas@gmail.com>
+Date: Wed, 11 Nov 2026 02:54:37 -0500
+Subject: [PATCH] xilinx: sa-refine critical-cell re-placement (crp=ROUNDS)
+
+A pass after the annealing of -o sa-refine, off unless the key crp=ROUNDS
+is given. Each round takes the cells whose worst setup slack is within
+crpwin ns (0.3) of the slack at the criticality quantile, worst first, at
+most crpn (200), and for each one enumerates every legal target within
+crpr tiles (2) of its position, of the criticality-weighted centroid of
+its connections, of the centroid of its near-critical neighbours, and
+within one tile of its three worst neighbours: the cell alone (to a free
+bel or swapped with a cell of its type), its LUT + flip-flop cluster, or
+its whole slice swapped with the target slice.
+
+A candidate is scored by a bound on the setup slack of every moved cell
+from the sa-refine arc model (a path through input arc i and output arc o
+of a combinational cell had a slack of at least max(s_i, s_o)), and
+dropped if the bounding-box wirelength grows by more than crpwl (30) or
+the bound gains less than crpgain ps (20). The best crptry (3) are
+applied one at a time and kept only if a full timing analysis on the arc
+model shows the worst and the 0.5 % slack no worse and the cell's own
+slack better. Rounds stop when nothing moves or after crptime s (300).
+
+Moves go through the same rebind / isBelLocationValid checks as the
+annealing: fixed cells (above STRENGTH_STRONG, pblock members, pseudo
+cells) are not moved, nothing enters an EXCLUDE_PLACEMENT pblock or a
+closed tile, and sa-refine (with this pass) does not run with -o
+preplaced / -o prerouted.
+
+On the Vivado timer (exact placement import, 3 seeds x 5 designs) crp=8
+on the release placer stack gives +1.8 % Fmax mean (t 2.3), no design
+below the stack without it; it takes 2-8 s.
+---
+ himbaechel/uarch/xilinx/sa_refine.cc | 334 +++++++++++++++++++++++++++
+ himbaechel/uarch/xilinx/xilinx.cc    |   3 +-
+ 2 files changed, 336 insertions(+), 1 deletion(-)
+
+diff --git a/himbaechel/uarch/xilinx/sa_refine.cc b/himbaechel/uarch/xilinx/sa_refine.cc
+index 0601770d..f2a06c5b 100755
+--- a/himbaechel/uarch/xilinx/sa_refine.cc
++++ b/himbaechel/uarch/xilinx/sa_refine.cc
+@@ -902,6 +902,322 @@ struct SARefine
+         move_slice(ci);
+     }
+ 
++
++
++
++
++
++
++
++
++
++    int crp_rounds = 0, crp_cells = 200, crp_r = 2, crp_wl = 30, crp_try = 3, crp_gain = 20;
++    double crp_win = 0.3, crp_time = 300;
++    long crp_eval = 0, crp_sta = 0;
++
++    static bool slack_ok(delay_t sl) { return sl > -1000000000 && sl < 1000000000; }
++
++    delay_t cell_slack(const CellInfo *c)
++    {
++        delay_t m = std::numeric_limits<delay_t>::max() / 4;
++        for (auto &port : c->ports) {
++            NetInfo *ni = port.second.net;
++            if (ni == nullptr || !net_tm[ni->udata])
++                continue;
++            if (port.second.type == PORT_IN) {
++                delay_t sl = tmg.get_setup_slack(CellPortKey(c->name, port.first));
++                if (slack_ok(sl))
++                    m = std::min(m, sl);
++            } else if (port.second.type == PORT_OUT) {
++                for (auto &usr : ni->users) {
++                    if (!usr.cell || usr.cell->bel == BelId())
++                        continue;
++                    delay_t sl = tmg.get_setup_slack(CellPortKey(usr));
++                    if (slack_ok(sl))
++                        m = std::min(m, sl);
++                }
++            }
++        }
++        return m;
++    }
++
++    dict<std::pair<int, int>, delay_t> crp_new;
++    std::vector<std::pair<delay_t, delay_t>> crp_in, crp_out;
++
++
++
++    void crp_estimate(delay_t &before, delay_t &after)
++    {
++        const delay_t inf = std::numeric_limits<delay_t>::max() / 4;
++        crp_new.clear();
++        for (auto &a : arc_changes)
++            crp_new[std::make_pair(a.net, a.idx)] = a.d;
++        before = after = inf;
++        for (auto &o : mv_old) {
++            CellInfo *c = o.first;
++            crp_in.clear();
++            crp_out.clear();
++            for (auto &port : c->ports) {
++                NetInfo *ni = port.second.net;
++                if (ni == nullptr || !net_tm[ni->udata])
++                    continue;
++                int n = ni->udata;
++                auto add = [&](const PortRef &usr, int i, std::vector<std::pair<delay_t, delay_t>> &v) {
++                    if (!usr.cell || usr.cell->bel == BelId())
++                        return;
++                    delay_t sl = tmg.get_setup_slack(CellPortKey(usr));
++                    if (!slack_ok(sl))
++                        return;
++                    auto f = crp_new.find(std::make_pair(n, i));
++                    v.emplace_back(sl, f == crp_new.end() ? delay_t(0) : delay_t(f->second - arc_d[n][i]));
++                };
++                if (port.second.type == PORT_IN)
++                    add(ni->users.at(port.second.user_idx), port.second.user_idx.idx(), crp_in);
++                else if (port.second.type == PORT_OUT)
++                    for (auto ue : ni->users.enumerate())
++                        add(ue.value, ue.index.idx(), crp_out);
++            }
++            const bool comb = (c->type == id_SLICE_LUTX && !c->attrs.count(id_X_LUT_AS_DRAM) &&
++                               !c->attrs.count(id_X_LUT_AS_SRL)) ||
++                              c->type.in(id_CARRY4, id_SELMUX2_1);
++            for (auto &e : crp_in)
++                before = std::min(before, e.first);
++            for (auto &e : crp_out)
++                before = std::min(before, e.first);
++            if (comb && !crp_in.empty() && !crp_out.empty()) {
++                for (auto &i : crp_in)
++                    for (auto &oo : crp_out)
++                        after = std::min<delay_t>(after, std::max(i.first, oo.first) - i.second - oo.second);
++            } else {
++                for (auto &e : crp_in)
++                    after = std::min<delay_t>(after, e.first - e.second);
++                for (auto &e : crp_out)
++                    after = std::min<delay_t>(after, e.first - e.second);
++            }
++        }
++    }
++
++    struct CrpCand
++    {
++        delay_t gain;
++        double dwl;
++        std::vector<std::pair<CellInfo *, BelId>> target;
++    };
++
++    void crp_consider(const std::vector<std::pair<CellInfo *, BelId>> &target, std::vector<CrpCand> &cands)
++    {
++        if (!rebind(target))
++            return;
++        double dwl, dt;
++        delta(dwl, dt);
++        delay_t b, a;
++        crp_estimate(b, a);
++        undo();
++        crp_eval++;
++        if (a - b >= crp_gain && dwl <= crp_wl)
++            cands.push_back({delay_t(a - b), dwl, target});
++    }
++
++    bool crp_cell(CellInfo *ci, delay_t limit)
++    {
++        if (ci->bel == BelId())
++            return false;
++        const delay_t s0 = cell_slack(ci);
++        if (s0 > limit)
++            return false;
++        std::vector<CellInfo *> mem{ci};
++        CellInfo *root = nullptr;
++        int unit = 0;
++        if (single_movable(ci)) {
++            unit = 1;
++        } else if (ci->cluster != ClusterId()) {
++            root = ctx->getClusterRootCell(ci->cluster);
++            if (cluster_movable(root)) {
++                unit = 2;
++                mem.assign(1, root);
++                for (auto *ch : root->constr_children)
++                    mem.push_back(ch);
++            }
++        }
++        Loc cur = ctx->getBelLocation(ci->bel);
++        pool<std::pair<int, int>> seen_t;
++        std::vector<std::pair<int, int>> tl;
++        auto around = [&](int cx, int cy, int r) {
++            for (int x = cx - r; x <= cx + r; x++)
++                for (int y = cy - r; y <= cy + r; y++) {
++                    if (x < 0 || y < 0 || x > max_x || y > max_y || (!tile_slice[x][y][0] && !tile_slice[x][y][1]))
++                        continue;
++                    if (seen_t.insert(std::make_pair(x, y)).second)
++                        tl.emplace_back(x, y);
++                }
++        };
++        around(cur.x, cur.y, crp_r);
++        int cx, cy;
++        if (centroid(mem, cx, cy))
++            around(cx, cy, crp_r);
++        std::vector<std::pair<delay_t, CellInfo *>> nb;
++        for (auto &port : ci->ports) {
++            NetInfo *ni = port.second.net;
++            if (ni == nullptr || !net_tm[ni->udata])
++                continue;
++            if (port.second.type == PORT_IN) {
++                delay_t sl = tmg.get_setup_slack(CellPortKey(ci->name, port.first));
++                if (slack_ok(sl) && ni->driver.cell->bel != BelId())
++                    nb.emplace_back(sl, ni->driver.cell);
++            } else if (port.second.type == PORT_OUT) {
++                for (auto &usr : ni->users) {
++                    if (!usr.cell || usr.cell->bel == BelId())
++                        continue;
++                    delay_t sl = tmg.get_setup_slack(CellPortKey(usr));
++                    if (slack_ok(sl))
++                        nb.emplace_back(sl, usr.cell);
++                }
++            }
++        }
++        std::stable_sort(nb.begin(), nb.end(),
++                         [](const std::pair<delay_t, CellInfo *> &a, const std::pair<delay_t, CellInfo *> &b) {
++                             return a.first < b.first;
++                         });
++        double sx = 0, sy = 0;
++        int sn = 0;
++        const delay_t win = ctx->getDelayFromNS(crp_win);
++        for (size_t i = 0; i < nb.size(); i++) {
++            Loc l = ctx->getBelLocation(nb[i].second->bel);
++            if (i < 3)
++                around(l.x, l.y, 1);
++            if (nb[i].first <= s0 + win) {
++                sx += l.x;
++                sy += l.y;
++                sn++;
++            }
++        }
++        if (sn > 0)
++            around(int(std::lround(sx / sn)), int(std::lround(sy / sn)), crp_r);
++
++        std::vector<CrpCand> cands;
++        std::vector<std::pair<CellInfo *, BelId>> target;
++        const int sl0 = (cur.z >> 6) & 1;
++        std::vector<std::pair<CellInfo *, int>> src_cells;
++        const bool slice_ok = slice_cells(cur.x, cur.y, sl0, src_cells) && !src_cells.empty();
++        for (auto &t : tl) {
++            const int tx = t.first, ty = t.second;
++            if (unit == 1) {
++                auto &cand = ci->type == id_SLICE_LUTX ? tile_luts[tx][ty] : tile_ffs[tx][ty];
++                for (BelId b : cand) {
++                    if (b == ci->bel)
++                        continue;
++                    CellInfo *other = ctx->getBoundBelCell(b);
++                    target.assign(1, std::make_pair(ci, b));
++                    if (other != nullptr) {
++                        if (!single_movable(other) || other->type != ci->type)
++                            continue;
++                        target.emplace_back(other, ci->bel);
++                    }
++                    crp_consider(target, cands);
++                }
++            } else if (unit == 2) {
++                for (BelId b : tile_luts[tx][ty]) {
++                    if (b == root->bel)
++                        continue;
++                    target.clear();
++                    if (!ctx->getClusterPlacement(root->cluster, b, target) || target.size() != mem.size())
++                        continue;
++                    bool is_free = true;
++                    for (auto &p : target) {
++                        CellInfo *o = p.second == BelId() ? nullptr : ctx->getBoundBelCell(p.second);
++                        if (p.second == BelId() || (o != nullptr && std::find(mem.begin(), mem.end(), o) == mem.end()))
++                            is_free = false;
++                    }
++                    if (is_free)
++                        crp_consider(target, cands);
++                }
++            }
++            if (slice_ok)
++                for (int s1 = 0; s1 < 2; s1++) {
++                    if (!tile_slice[tx][ty][s1] || (tx == cur.x && ty == cur.y && s1 == sl0))
++                        continue;
++                    if (!slice_cells(tx, ty, s1, sb_cells))
++                        continue;
++                    target.clear();
++                    for (auto &e : src_cells)
++                        target.emplace_back(e.first, ctx->getBelByLocation(Loc(tx, ty, (s1 << 6) | e.second)));
++                    for (auto &e : sb_cells)
++                        target.emplace_back(e.first, ctx->getBelByLocation(Loc(cur.x, cur.y, (sl0 << 6) | e.second)));
++                    crp_consider(target, cands);
++                }
++        }
++        std::stable_sort(cands.begin(), cands.end(), [](const CrpCand &a, const CrpCand &b) {
++            return a.gain != b.gain ? a.gain > b.gain : a.dwl < b.dwl;
++        });
++        const delay_t ws_b = worst_slack;
++        const double q_b = slack_q(0.005);
++        for (int k = 0; k < std::min<int>(crp_try, int(cands.size())); k++) {
++            if (!rebind(cands[k].target))
++                continue;
++            auto orig = mv_old;
++            analyse();
++            crp_sta++;
++            if (worst_slack >= ws_b && slack_q(0.005) >= q_b - 1e-9 && cell_slack(ci) > s0)
++                return true;
++            if (!rebind(orig))
++                log_error("critical-cell re-placement: cannot restore a rejected move\n");
++            analyse();
++            crp_sta++;
++        }
++        return false;
++    }
++
++    void crit_replace()
++    {
++        auto t_start = std::chrono::steady_clock::now();
++        analyse();
++        const delay_t ws0 = worst_slack;
++        const double q0 = slack_q(0.005);
++        int total = 0;
++        for (int round = 1; round <= crp_rounds; round++) {
++            delay_t ref = worst_slack;
++            if (!slacks.empty()) {
++                size_t k = std::min(slacks.size() - 1, size_t(double(quant) * slacks.size()));
++                std::nth_element(slacks.begin(), slacks.begin() + k, slacks.end());
++                ref = slacks[k];
++            }
++            const delay_t limit = ref + ctx->getDelayFromNS(crp_win);
++            std::vector<std::pair<delay_t, CellInfo *>> order;
++            for (auto *c : movable_cells) {
++                if (c->bel == BelId())
++                    continue;
++                delay_t sl = cell_slack(c);
++                if (sl <= limit)
++                    order.emplace_back(sl, c);
++            }
++            std::stable_sort(order.begin(), order.end(),
++                             [](const std::pair<delay_t, CellInfo *> &a, const std::pair<delay_t, CellInfo *> &b) {
++                                 return a.first < b.first;
++                             });
++            const int n_crit = int(order.size());
++            if (int(order.size()) > crp_cells)
++                order.resize(crp_cells);
++            int acc = 0;
++            double secs = 0;
++            for (auto &e : order) {
++                secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
++                if (secs > crp_time)
++                    break;
++                acc += crp_cell(e.second, limit);
++            }
++            total += acc;
++            log_info("  critical-cell re-placement round %d: %d cells within %.2f ns of the quantile slack %.3f ns "
++                     "(%d tried), %d moved; model slack worst/0.5%% %.3f/%.3f ns, %.1f s\n",
++                     round, n_crit, crp_win, ctx->getDelayNS(ref), int(order.size()), acc,
++                     ctx->getDelayNS(worst_slack), slack_q(0.005), secs);
++            if (acc == 0 || secs > crp_time)
++                break;
++        }
++        log_info("critical-cell re-placement done: %d moves kept, %ld candidates scored, %ld timing analyses; model "
++                 "slack worst %.3f -> %.3f ns, 0.5%% %.3f -> %.3f ns\n",
++                 total, crp_eval, crp_sta, ctx->getDelayNS(ws0), ctx->getDelayNS(worst_slack), q0, slack_q(0.005));
++    }
++
+     double total_hpwl()
+     {
+         double h = 0;
+@@ -975,6 +1291,22 @@ struct SARefine
+                 kinds = int(x);
+             else if (k == "greedy")
+                 greedy_end = int(x);
++            else if (k == "crp")
++                crp_rounds = int(x);
++            else if (k == "crpn")
++                crp_cells = int(x);
++            else if (k == "crpwin")
++                crp_win = x;
++            else if (k == "crpr")
++                crp_r = std::max(0, int(x));
++            else if (k == "crpwl")
++                crp_wl = int(x);
++            else if (k == "crptry")
++                crp_try = std::max(1, int(x));
++            else if (k == "crpgain")
++                crp_gain = int(x);
++            else if (k == "crptime")
++                crp_time = x;
+             else
+                 log_error("-o sa-refine: unknown key '%s'\n", k.c_str());
+         }
+@@ -1072,6 +1404,8 @@ struct SARefine
+             if (temp < temp0 * 1e-3 || quiet >= 5 || secs > time_limit)
+                 temp = 0;
+         }
++        if (crp_rounds > 0)
++            crit_replace();
+         double hpwl1 = total_hpwl();
+         if (!dump_file.empty()) {
+ 
+diff --git a/himbaechel/uarch/xilinx/xilinx.cc b/himbaechel/uarch/xilinx/xilinx.cc
+index 8baacbcf..a578cb41 100644
+--- a/himbaechel/uarch/xilinx/xilinx.cc
++++ b/himbaechel/uarch/xilinx/xilinx.cc
+@@ -92,7 +92,8 @@ po::options_description XilinxImpl::getUArchOptions()
+     specific.add_options()("sa-refine", po::value<std::string>()->implicit_value(""),
+                            "timing-driven simulated-annealing refinement after legalisation (VPR style), "
+                            "key=value:... (lambda, exp, t0, rlim, inner, quant, alpha, beta, pcrit, pcent, pslice, "
+-                           "temps, time, critmin, greedy)");
++                           "temps, time, critmin, greedy; crp=ROUNDS: critical-cell re-placement after the "
++                           "annealing, with crpn, crpwin, crpr, crpwl, crptry, crpgain, crptime)");
+     specific.add_options()("preplaced", po::value<std::string>(),
+                            "before placing, pin the cells named in this file to the bels they had in a reference "
+                            "build (scripts/routing_dump.py from that build's --write JSON), packer-made cells included");

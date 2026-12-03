@@ -59,6 +59,9 @@ def setup():
         v = base_variant(name)
         if v.get("synth_mode") in ("defaults", "qor"):
             opts = dict(defaults.CONFIG["defaults"])
+            opts["synth_depth"] = False
+            opts["crit_bel_repair"] = False
+            opts["crit_reroute"] = False
             if v["synth_mode"] == "qor":
                 opts.update(CONFIG["qor_options"])
             v["synth"], _ = defaults.synth_script(opts, CONFIG["_xdc"], Path(v["plugins"]))

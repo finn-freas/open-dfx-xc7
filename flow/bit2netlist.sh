@@ -32,6 +32,7 @@ usage() {
   echo "usage: flow/bit2netlist.sh --setup"
   echo "       flow/bit2netlist.sh <name> <bitstream> <rv_soc|rv_flash|pr_uart> [rm|-] [pass|fail]"
   echo "       flow/bit2netlist.sh --batch"
+  echo "       B2N_TOP=<top> B2N_XDC=<xdc> flow/bit2netlist.sh <name> <bitstream> - -   (any design, decode only)"
   exit 2
 }
 
@@ -114,8 +115,25 @@ else:
         assert len(sources) <= 1
         return next(iter(sources), None)
     Module.find_source_from_sink = find_source_from_sink
+    sys.path.insert(0, "flow")
+    import b2n_bram
+    import fasm2bels.models.bram_models as bram_models
+    stats = b2n_bram.patch(bram_models)
+    import b2n_lutram
+    import fasm2bels.models.clb_models as clb_models
+    lstats = b2n_lutram.patch(clb_models, through=b2n_bram.Through)
     sys.argv = ["fasm2bels"] + args
     main()
+    print("b2n: block RAM halves merged through buffer LUTs: %d tiles, %d pins" % (stats["tiles"], stats["pins"]))
+    print("b2n: block RAM tiles kept as two RAMB18 (netlist placement): %d" % stats["kept18"])
+    xdc = args[args.index("--xdc_file") + 1]
+    extra = b2n_lutram.xdc_lines(lstats)
+    if extra:
+        with open(xdc, "a") as f:
+            f.write("\n" + "\n".join(extra) + "\n")
+    print("b2n: LUT-RAM slices %d, checks %d, violations %d, netlist differences %d, inverted write clock %d, "
+          "write enable on CE %d" % (lstats["slices"], lstats["checks"], lstats["violations"], lstats["netlist"],
+                                     lstats["clkinv"], len(lstats["we_ce"])))
 EOF
 }
 
@@ -177,13 +195,15 @@ prep_sim() {
 
 one() {
   local name=$1 bit=$2 design=$3 rm=${4:--} expect=${5:-pass} base=${6:-} ref=${7:-}
-  local d=$OUT/$name top=${DTOP[$design]} xdc=${DXDC[$design]}
+  local d=$OUT/$name top=${B2N_TOP:-${DTOP[$design]}} xdc=${B2N_XDC:-${DXDC[$design]}}
   [ -f "$bit" ] || { echo "FAIL $name: no bitstream $bit"; return 1; }
   [ -n "$top" ] || { echo "FAIL $name: unknown design $design"; return 1; }
   mkdir -p "$d"
   echo "info $name: $bit ($design, expect $rm, sha256 $(sha256sum "$bit" | cut -c1-16))"
-  if [ ! -f "$d/design.fasm" ] || [ "$bit" -nt "$d/design.fasm" ] || { [ -n "$base" ] && ! grep -q "^fill " "$d/bit2fasm.log"; }; then
-    rm -f "$d/design.fasm" "$d/design.v"
+  local bsha
+  bsha=$(sha256sum "$bit" | cut -c1-64)
+  if [ ! -f "$d/design.fasm" ] || [ "$(cat "$d/design.fasm.sha" 2>/dev/null)" != "$bsha" ] || { [ -n "$base" ] && ! grep -q "^fill " "$d/bit2fasm.log"; }; then
+    rm -f "$d/design.fasm" "$d/design.v" "$d/design.fasm.sha"
     if [ -n "$base" ]; then
       fill_fasm "$bit" "$base" "${ref:-$base}" "$d/design.fasm.tmp" "$ROOT/$OXC7/bin/bitread" "$d" > "$d/bit2fasm.log" 2>&1 \
         || { cat "$d/bit2fasm.log" | grep FAIL; echo "FAIL $name: fill/bit2fasm ($d/bit2fasm.log)"; return 1; }
@@ -192,10 +212,14 @@ one() {
         || { echo "FAIL $name: bit2fasm ($d/bit2fasm.log)"; return 1; }
     fi
     mv "$d/design.fasm.tmp" "$d/design.fasm"
+    echo "$bsha" > "$d/design.fasm.sha"
   fi
   grep '^fill ' "$d/bit2fasm.log"
   echo "ok   $name fasm: $(grep -c . "$d/design.fasm") lines"
-  if [ ! -f "$d/design.v" ] || [ "$d/design.fasm" -nt "$d/design.v" ]; then
+  local stamp
+  stamp=$({ cat flow/bit2netlist.sh flow/b2n_bram.py flow/b2n_lutram.py; echo "$B2N_RAMB18_SITES"; } | sha256sum | cut -c1-16)
+  if [ ! -f "$d/design.v" ] || [ "$d/design.fasm" -nt "$d/design.v" ] || [ "$(cat "$d/design.v.stamp" 2>/dev/null)" != "$stamp" ]; then
+    rm -f "$d/design.v.stamp"
     local a=(--connection_database "$ROOT/$CONN_DB" --db_root "$ROOT/$DB_ROOT" --part "$PART"
              --fasm_file "$ROOT/$d/design.fasm" --verilog_file "$ROOT/$d/design.v.tmp" --xdc_file "$ROOT/$d/design.xdc"
              --allow_orphan_sinks --top "$top" --input_xdc "$ROOT/$xdc")
@@ -203,6 +227,7 @@ one() {
     B2N_ICAP_SITES="$ICAP_SITES" f2b run "${a[@]}" > "$d/fasm2bels.log" 2>&1 \
       || { echo "FAIL $name: fasm2bels ($d/fasm2bels.log)"; return 1; }
     mv "$d/design.v.tmp" "$d/design.v"
+    echo "$stamp" > "$d/design.v.stamp"
     echo "info $name fasm2bels: $((SECONDS - t0)) s"
   fi
   local orph bad
@@ -214,6 +239,11 @@ one() {
     return 1
   fi
   echo "ok   $name orphan sinks: $orph, all BRAM REGCLK (ORPHAN_OK)"
+  grep -h '^b2n: block RAM halves merged' "$d/fasm2bels.log" | sed "s/^b2n: /info $name /"
+  grep -h '^b2n: block RAM tiles kept as two RAMB18' "$d/fasm2bels.log" | sed "s/^b2n: /info $name /"
+  grep -h '^b2n: LUT-RAM slices' "$d/fasm2bels.log" | sed "s/^b2n: /info $name /"
+  grep -h '^b2n: LUT-RAM check FAILED' "$d/fasm2bels.log" | head -20 | sed "s/^b2n: /FAIL $name /"
+  grep -h '^b2n: LUT-RAM netlist differs' "$d/fasm2bels.log" | head -20 | sed "s/^b2n: /note $name /"
   echo "ok   $name verilog: $(grep -oE '^  [A-Z][A-Z0-9_]+ ' "$d/design.v" | sort | uniq -c | awk '{printf "%s%s=%s", s, $2, $1; s=" "}')"
   if [ "$rm" = "-" ] || [ -z "${DSIM[$design]}" ]; then
     echo "note $name: decode only, no simulation"

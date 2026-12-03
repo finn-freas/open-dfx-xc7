@@ -7,7 +7,7 @@ from pathlib import Path
 from . import FLOW, ROOT
 from . import debug as debugmod
 from . import ip as ipmod
-from . import ip_bram, ip_clk, ip_fifo
+from . import ip_bram, ip_clk, ip_fifo, ip_gt
 from . import project as P
 from .stage import vhdl_sources
 
@@ -52,6 +52,35 @@ def cmd_ip_clk(a):
     d = Path(a.dir)
     _write(d / f"{a.name}.v", ip_clk.verilog(a.name, res, in_port=a.in_port, in_buf=a.in_buf), dry)
     _write(d / f"{a.name}.xdc", ip_clk.xdc(res, a.in_port), dry)
+
+
+def cmd_ip_gt(a):
+    dry = _dry(a)
+    spec = dict(ip_gt.presets()[a.preset]) if a.preset else {}
+    for key, val in (("line_rate", a.rate), ("refclk", a.refclk), ("encoding", a.encoding), ("clk_cor", a.clk_cor),
+                     ("cc_min_lat", a.cc_min_lat), ("cc_max_lat", a.cc_max_lat), ("ppm", a.ppm)):
+        if val is not None:
+            spec[key] = val
+    if a.no_tx_buffer:
+        spec["tx_buffer"] = False
+    if a.no_rx_buffer:
+        spec["rx_buffer"] = False
+    if a.no_comma:
+        spec["comma"] = None
+    if a.ssc:
+        spec["ssc"] = True
+    if a.pll is not None:
+        spec["pll_index"] = a.pll
+    if "line_rate" not in spec or "refclk" not in spec:
+        sys.exit("ofx ip gt: give --rate and --refclk, or a --preset")
+    try:
+        res = ip_gt.solve(**spec)
+    except ip_gt.GtError as e:
+        sys.exit(f"ofx ip gt: {e}")
+    print(ip_gt.table(res))
+    d = Path(a.dir)
+    _write(d / f"{a.name}.v", ip_gt.verilog(a.name, res), dry)
+    _write(d / f"{a.name}.xdc", ip_gt.xdc(res), dry)
 
 
 def cmd_ip_fifo(a):
@@ -132,7 +161,8 @@ def cmd_debug_capture(a):
 
 
 def add_parsers(sub):
-    ip = sub.add_parser("ip", help="IP generators: clocking wizard, FIFO generator, block memory generator")
+    ip = sub.add_parser("ip", help="IP generators: clocking wizard, FIFO generator, block memory generator, GTP "
+                                    "transceiver")
     ips = ip.add_subparsers(dest="icmd", required=True)
     c = ips.add_parser("clk", help="MMCME2/PLLE2 parameters for wanted outputs, Verilog + XDC (write with --run)")
     c.add_argument("--in", dest="input", type=float, required=True, help="input clock MHz")
@@ -147,6 +177,26 @@ def add_parsers(sub):
     c.add_argument("--json", action="store_true")
     c.add_argument("--run", action="store_true")
     c.set_defaults(fn=cmd_ip_clk)
+    t = ips.add_parser("gt", help="GTPE2 attributes from line rate / reference clock / datapath mode, wrapper with "
+                                  "reset and phase-alignment sequencers, XDC (write with --run)")
+    t.add_argument("--preset", choices=sorted(ip_gt.presets()), help="start from a preset; other options override it")
+    t.add_argument("--rate", type=float, help="line rate, Gb/s")
+    t.add_argument("--refclk", type=float, help="MGT reference clock, MHz")
+    t.add_argument("--encoding", choices=["8b10b", "raw20", "raw16"],
+                   help="8b10b in the GT, or raw 10-bit code groups / raw bytes to the fabric")
+    t.add_argument("--no-tx-buffer", action="store_true", help="bypass the TX buffer (phase alignment sequencer)")
+    t.add_argument("--no-rx-buffer", action="store_true", help="bypass the RX elastic buffer (recovered-clock domain)")
+    t.add_argument("--no-comma", action="store_true", help="no K28.5 comma alignment in the GT")
+    t.add_argument("--clk-cor", help="clock correction ordered set, e.g. K28.5,D16.2")
+    t.add_argument("--cc-min-lat", type=int)
+    t.add_argument("--cc-max-lat", type=int)
+    t.add_argument("--ppm", type=int, help="reference clock tolerance class for the CDR table: 200 (default), 700, 1250")
+    t.add_argument("--ssc", action="store_true", help="spread-spectrum reference (CDR table 4-14)")
+    t.add_argument("--pll", type=int, choices=[0, 1])
+    t.add_argument("--name", default="gt_wrapper_0")
+    t.add_argument("--dir", default=".")
+    t.add_argument("--run", action="store_true")
+    t.set_defaults(fn=cmd_ip_gt)
     f = ips.add_parser("fifo", help="fabric (BRAM/LUTRAM) or built-in FIFO18E1/36E1 FIFO (write with --run)")
     f.add_argument("--impl", default="Common_Clock_Block_RAM", choices=ip_fifo.CONFIG["impls"])
     f.add_argument("--width", type=int, required=True)

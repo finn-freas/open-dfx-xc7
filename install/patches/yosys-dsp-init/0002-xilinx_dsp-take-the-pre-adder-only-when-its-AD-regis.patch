@@ -1,0 +1,74 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Finn Freas <finn.freas@gmail.com>
+Date: Sun, 15 Nov 2026 12:00:00 +0000
+Subject: [PATCH] xilinx_dsp: take the pre-adder only when its AD register dies
+ with it
+
+= docs/drafts/yosys-xilinx-dsp-preadd-reg.patch. When the register in
+front of the pre-adder also drives other logic (or another DSP port),
+packing removed the $add it still needed and left B (and the fabric
+register's D) undriven. The ADREG match now records whether the
+register drives nothing but this DSP's A input; the pre-adder matches
+require it, otherwise the register is absorbed without a pre-adder.
+---
+ techlibs/xilinx/xilinx_dsp.pmg | 19 ++++++++++++++++++-
+ 1 file changed, 18 insertions(+), 1 deletion(-)
+
+diff --git a/techlibs/xilinx/xilinx_dsp.pmg b/techlibs/xilinx/xilinx_dsp.pmg
+index 6ec891290..9de1150a6 100644
+--- a/techlibs/xilinx/xilinx_dsp.pmg
++++ b/techlibs/xilinx/xilinx_dsp.pmg
+@@ -58,6 +58,7 @@ state <SigBit> clock
+ state <SigSpec> sigA sigB sigC sigD sigM sigP
+ state <IdString> postAddAB postAddMuxAB
+ state <Cell*> ffAD ffA1 ffA2
++state <bool> ffADprivate
+ state <Cell*> ffB1 ffB2
+ state <Cell*> ffD ffM ffP
+ 
+@@ -112,7 +113,7 @@ endcode
+ 
+ // (2) Match the driver of the 'A' input to a possible $sdffe cell (ADREG)
+ //     If matched, treat 'A' input as input of ADREG
+-code argQ ffAD sigA clock
++code argQ ffAD ffADprivate sigA clock
+ 	if (param(dsp, \ADREG).as_int() == 0) {
+ 		argQ = sigA;
+ 		subpattern(in_dffe);
+@@ -120,6 +121,16 @@ code argQ ffAD sigA clock
+ 			ffAD = dff;
+ 			clock = dffclock;
+ 			sigA = dffD;
++
++
++			SigSpec Q = port(ffAD, \Q);
++			pool<SigBit> qbits = Q.to_sigbit_pool();
++			ffADprivate = nusers(Q) == 2;
++			for (auto &conn : dsp->connections())
++				if (conn.first != \A)
++					for (auto bit : port(dsp, conn.first))
++						if (qbits.count(bit))
++							ffADprivate = false;
+ 		}
+ 	}
+ endcode
+@@ -143,6 +154,9 @@ match preAdd
+ 	// D port has to be 25 bits or less
+ 	select GetSize(port(preAdd, BA)) <= 25
+ 	index <SigSpec> port(preAdd, \Y) === sigA
++
++
++	filter !ffAD || ffADprivate
+ 
+ 	optional
+ endmatch
+@@ -171,6 +185,9 @@ match preSub
+ 	// A port has to be 30 bits or less
+ 	select GetSize(port(preSub, \B)) <= 30
+ 	index <SigSpec> port(preSub, \Y) === sigA
++
++
++	filter !ffAD || ffADprivate
+ 
+ 	optional
+ endmatch

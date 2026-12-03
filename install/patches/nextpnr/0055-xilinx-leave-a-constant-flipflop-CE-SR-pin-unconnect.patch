@@ -1,0 +1,124 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Finn Freas <finn.freas@gmail.com>
+Date: Tue, 24 Nov 2026 04:42:59 -0500
+Subject: [PATCH] xilinx: leave a constant flipflop CE / SR pin unconnected
+ when no route can reach it
+
+Squash of these commits (build/rel56 rehearsal, source branch batch55r / dfxfix54):
+- 68eace40 xilinx: leave a constant flipflop CE / SR pin unconnected when no route can reach it
+---
+ himbaechel/uarch/xilinx/xilinx.cc | 87 +++++++++++++++++++++++++++++++
+ himbaechel/uarch/xilinx/xilinx.h  |  2 +
+ 2 files changed, 89 insertions(+)
+
+diff --git a/himbaechel/uarch/xilinx/xilinx.cc b/himbaechel/uarch/xilinx/xilinx.cc
+index 6208f867..2d04de5b 100644
+--- a/himbaechel/uarch/xilinx/xilinx.cc
++++ b/himbaechel/uarch/xilinx/xilinx.cc
+@@ -1642,6 +1642,93 @@ void XilinxImpl::preRoute()
+     apply_prerouted();
+     apply_partition_pins();
+     route_to_partition_pins();
++    open_blocked_constant_ctrl();
++}
++
++
++
++
++
++
++
++
++
++
++
++void XilinxImpl::open_blocked_constant_ctrl()
++{
++    NetInfo *vcc = ctx->nets.count(ctx->id("$PACKER_VCC_NET")) ? ctx->nets.at(ctx->id("$PACKER_VCC_NET")).get()
++                                                                 : nullptr;
++    NetInfo *gnd = ctx->nets.count(ctx->id("$PACKER_GND_NET")) ? ctx->nets.at(ctx->id("$PACKER_GND_NET")).get()
++                                                                 : nullptr;
++    int opened = 0;
++    for (auto &cell : ctx->cells) {
++        CellInfo *ci = cell.second.get();
++        if (ci->type != id_SLICE_FFX || ci->bel == BelId())
++            continue;
++        for (auto [port, net] : {std::make_pair(id_CE, vcc), std::make_pair(id_SR, gnd)}) {
++            if (net == nullptr || ci->getPort(port) != net)
++                continue;
++            WireId sink;
++            for (auto w : ctx->getNetinfoSinkWires(net, PortRef{ci, port})) {
++                sink = w;
++                break;
++            }
++            if (sink == WireId() || constant_reaches(net, sink))
++                continue;
++            log_info("    %s.%s at %s: no path for constant %s that is not locked by another net; pin left "
++                     "unconnected (the bitstream's %s is off either way)\n",
++                     ctx->nameOf(ci), port.c_str(ctx), ctx->nameOfBel(ci->bel), ctx->nameOf(net),
++                     port == id_CE ? "CEUSEDMUX" : "SRUSEDMUX");
++            ci->disconnectPort(port);
++            ++opened;
++        }
++    }
++    if (opened > 0)
++        log_info("Left %d constant flipflop control pin(s) unconnected that no route can reach.\n", opened);
++}
++
++
++
++
++
++
++
++
++bool XilinxImpl::constant_reaches(const NetInfo *net, WireId sink) const
++{
++    const WireId source = ctx->getNetinfoSourceWire(net);
++    const bool gnd = net->name == ctx->id("$PACKER_GND_NET");
++    const IdString const_wire = ctx->id(gnd ? "GND_WIRE" : "VCC_WIRE");
++    if (ctx->getBoundWireNet(sink) == net)
++        return true;
++    std::queue<WireId> todo;
++    pool<WireId> seen;
++    seen.insert(sink);
++    todo.push(sink);
++    int budget = 4096;
++    while (!todo.empty()) {
++        if (--budget <= 0)
++            return true;
++        WireId w = todo.front();
++        todo.pop();
++        for (PipId pip : ctx->getPipsUphill(w)) {
++            const NetInfo *pip_net = ctx->getBoundPipNet(pip);
++            if (pip_net != nullptr && pip_net != net)
++                continue;
++            WireId src = ctx->getPipSrcWire(pip);
++            const NetInfo *src_net = ctx->getBoundWireNet(src);
++            if (src == source || src_net == net)
++                return true;
++            if (src_net == nullptr && ctx->getWireName(src)[1] == const_wire)
++                return true;
++            if (src_net != nullptr)
++                continue;
++            if (seen.insert(src).second)
++                todo.push(src);
++        }
++    }
++    return false;
+ }
+ 
+ 
+diff --git a/himbaechel/uarch/xilinx/xilinx.h b/himbaechel/uarch/xilinx/xilinx.h
+index f4fc7051..35898ded 100644
+--- a/himbaechel/uarch/xilinx/xilinx.h
++++ b/himbaechel/uarch/xilinx/xilinx.h
+@@ -287,6 +287,8 @@ struct XilinxImpl : HimbaechelAPI
+     void read_partition_pins();
+     void apply_partition_pins();
+     void route_to_partition_pins();
++    void open_blocked_constant_ctrl();
++    bool constant_reaches(const NetInfo *net, WireId sink) const;
+     bool route_outside_pblocks(NetInfo *ni, WireId target, const pool<Loc> &closed, const pool<WireId> &reserved,
+                                std::vector<PipId> &path, int &visits);
+     void apply_preplaced(bool verbose = true);

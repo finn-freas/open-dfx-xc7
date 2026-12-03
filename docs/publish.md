@@ -13,6 +13,9 @@ python3 tools/publish_strip.py --no-branch  # every proof, the branch is not tou
 python3 tools/publish_strip.py --rev <sha>  # export another commit
 ```
 
+Set `OFX_E2E_PREFIX=<installed prefix>` to run the builds of proof (f) against an installed release (the work
+trees are linked with `install/link_repo.sh`) when the checkout's own `toolchain/` links are older than master.
+
 The script exits 1, and leaves the branch where it is, when a proof fails. The output is in
 `build/publish/`:
 

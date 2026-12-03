@@ -8,6 +8,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import path_cells
+import exact_mode
 
 W = Path("/mnt/c/Users/finnf/open-dfx-xc7-vivado/build")
 CONFIG = {
@@ -32,6 +33,7 @@ CONFIG = {
 
 def wns(d):
     p = d / "slack.txt"
+    exact_mode.seen(d)
     if not p.exists():
         return None
     for ln in p.read_text().splitlines():

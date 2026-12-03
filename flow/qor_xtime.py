@@ -6,6 +6,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import edif_lib_fix
 import qor_bench
 from build_openxc7 import tool
 
@@ -29,10 +30,11 @@ def name_of(design, period, vname, mode):
 def write_netlist(syn_json, edf, dry):
     if edf.exists():
         return
-    cmd = [tool("yosys"), "-q", "-p", f"read_json {syn_json}; delete t:$scopeinfo; write_edif -pvector bra {edf}"]
+    cmd = [tool("yosys"), "-q", "-p", f"read_json {syn_json}; delete t:$scopeinfo t:$print; write_edif -pvector bra {edf}"]
     print(f"[{'dry' if dry else 'run'}] edif {edf.relative_to(ROOT)}")
     if not dry:
         subprocess.run(cmd, check=True)
+        edif_lib_fix.fix(edf)
 
 
 CARRY_SPLIT = re.compile(r"\$split\$muxcy\d+\$PACKED_CARRY4\$$")

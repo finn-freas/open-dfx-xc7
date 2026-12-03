@@ -16,11 +16,13 @@ Project X-Ray.
 
 `PROGRESS.md` has where things are at right now.
 
-To try it you have to build the tools first. It takes a while, but you don't need root and it all goes in
-`~/.local/ofx`:
+To try it you have to build the tools first. It takes a while, but you don't need root (just `git`, `curl`, `tar`
+and `gzip`). The tools go in `~/.local/ofx` and the downloads and build files in `~/.cache/ofx`:
 
 ```bash
 bash install/install.sh --run
+source ~/.local/ofx/env.sh
+bash install/link_repo.sh --run      # points this checkout at the tools you just built
 ```
 
 After that it works pretty much like a Vivado project. You write one project file (`ofx.toml`) with your top
@@ -36,12 +38,13 @@ bin/ofx dfx verify --run                  # DRC, pr_check, records, byteman, reg
 bin/ofx dfx load <partial> [--via jtag]   # ICAP UART loader or openFPGALoader --partial (dry run unless --run)
 ```
 
-Most of these only tell you what they would do until you add `--run`. If you don't pick a device you get the Arty
-A7-35T. The bigger Arty (A7-100T, xc7a100t) builds too, but that one is also only checked on my computer so far.
-Everything `ofx` can do is in `docs/ofx.md`.
+Most of these don't build or program anything until you add `--run`. The bigger Arty (A7-100T, xc7a100t) builds
+too, but you have to install with `--devices "xc7a50t xc7a100t"` for it, and that one is also only checked on my
+computer so far. Everything `ofx` can do is in `docs/ofx.md`.
 
-The install builds a bunch of stuff: nextpnr (openXC7, with my patches on top), the Project X-Ray tools and
-database, the chipdbs, byteman, openFPGALoader with `--partial`, and yosys, all from pinned versions. If it breaks,
+The install gets a bunch of stuff: nextpnr (openXC7, with my patches on top), the Project X-Ray tools and
+database, the chipdbs, byteman, openFPGALoader with `--partial`, and a pinned yosys (oss-cad-suite) with my
+plugins, all from pinned versions. If it breaks,
 look at `docs/install.md`. The tools themselves aren't in the repo (`toolchain/`, `build/` and `upstream/` are
 git-ignored), and `docs/buildenv.md` has the exact versions.
 

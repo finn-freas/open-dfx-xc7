@@ -27,6 +27,11 @@ wirelength of ~26000, so it is wirelength-only in practice).
 - Start temperature: chosen so that the uphill moves of a 2000-move sample are accepted with mean probability `t0`
   (low: refine, do not melt). Cooling: VPR's acceptance-rate schedule; stop at 1e-3 of T0 or 5 flat temperatures,
   then `greedy` (2) zero-temperature passes.
+- Since release patch 0044 (2026-11-11): key `crp=ROUNDS` runs a critical-cell re-placement after the annealing
+  (cells near the critical slack tried at every legal position near them, their connections and their worst
+  neighbours; a move kept only if the full timing analysis on the arc model is no worse). `ofx` appends `crp=8` to
+  the placer_tuning argument (`[build] crit_replace`, default on). Evidence and checks: docs/wip/carry-macro.md
+  part 2 (c), docs/wip/crp-adopt.md.
 
 ## Status
 - 2026-11-08 13:35-14:00: worktree build/src/nextpnr-sa (base commit 5a1218ef = place_v17 source snapshot, built as

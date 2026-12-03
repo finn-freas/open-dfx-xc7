@@ -1,0 +1,136 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Finn Freas <finn.freas@gmail.com>
+Date: Wed, 11 Nov 2026 13:01:41 -0500
+Subject: [PATCH] xilinx: diagnostics for register retiming replays
+ (slack-dump, slack-dump-place, retime-replay, preplaced-open)
+
+---
+ himbaechel/uarch/xilinx/pack.cc   |  3 ++
+ himbaechel/uarch/xilinx/xilinx.cc | 48 ++++++++++++++++++++++++++++++-
+ 2 files changed, 50 insertions(+), 1 deletion(-)
+
+diff --git a/himbaechel/uarch/xilinx/pack.cc b/himbaechel/uarch/xilinx/pack.cc
+index 815472f8..b5cf78f7 100644
+--- a/himbaechel/uarch/xilinx/pack.cc
++++ b/himbaechel/uarch/xilinx/pack.cc
+@@ -589,6 +589,9 @@ void XilinxPacker::pack_lutffs()
+         // XDC put in different pblocks stay apart.
+         if (uarch->cells_in_different_pblocks(d->driver.cell, ci))
+             continue;
++
++        if (ctx->args.options.count("retime-replay") && !ci->attrs.count(ctx->id("BEL")))
++            continue;
+         if (d->driver.cell->type == id_SLICE_LUTX && d->driver.port == id_O6) {
+             CellInfo *lut = d->driver.cell;
+             if (lut->cluster != ClusterId() || !lut->constr_children.empty()) {
+diff --git a/himbaechel/uarch/xilinx/xilinx.cc b/himbaechel/uarch/xilinx/xilinx.cc
+index a492be86..f358e2b8 100644
+--- a/himbaechel/uarch/xilinx/xilinx.cc
++++ b/himbaechel/uarch/xilinx/xilinx.cc
+@@ -25,6 +25,7 @@
+ #include "log.h"
+ #include "nextpnr.h"
+ #include "util.h"
++#include "timing.h"
+ 
+ #include "placer_heap.h"
+ #include "timing_opt.h"
+@@ -78,6 +79,11 @@ po::options_description XilinxImpl::getUArchOptions()
+                            "after routing, write every routed net arc with its pips and their delays (ps): "
+                            "'A net driver_cell driver_port sink_cell sink_port total' then one 'P pip intrinsic total' "
+                            "per pip from sink to source; a diagnostic for calibrating the routing delays");
++    specific.add_options()("slack-dump", po::value<std::string>(),
++                           "after routing, write the setup slack (ps) of every timed cell port: 'cell port dir slack net'; "
++                           "a diagnostic for register retiming");
++    specific.add_options()("slack-dump-place", po::value<std::string>(),
++                           "after placement, the same as -o slack-dump on the placement estimate");
+     specific.add_options()("placement", po::value<std::string>(),
+                            "placement dump (JSON: cell -> tile/site/bel/type) for external LVS");
+     specific.add_options()("delay-matrix", po::value<std::string>(),
+@@ -101,6 +107,10 @@ po::options_description XilinxImpl::getUArchOptions()
+     specific.add_options()("preplaced", po::value<std::string>(),
+                            "before placing, pin the cells named in this file to the bels they had in a reference "
+                            "build (scripts/routing_dump.py from that build's --write JSON), packer-made cells included");
++    specific.add_options()("preplaced-open", "with -o preplaced: leave the free bels of the pinned cells' tiles open to "
++                           "new cells (a diagnostic for netlist changes replayed on a reference placement)");
++    specific.add_options()("retime-replay", "with -o preplaced: a flip-flop the reference does not have is not paired "
++                           "with its D LUT (a diagnostic for netlist changes replayed on a reference placement)");
+     specific.add_options()("prerouted", po::value<std::string>(),
+                            "before routing, give the nets named in this file the routes they had in a reference "
+                            "build (scripts/routing_dump.py from that build's --write JSON), locked; the router "
+@@ -868,7 +878,7 @@ void XilinxImpl::apply_preplaced(bool verbose)
+         // reference routes may already lock, and the router cannot rip those up.
+         BelId bel = ctx->getBelByNameStr(line.substr(tab + 1));
+         const bool bel_name_resolved = (bel != BelId());
+-        if (bel_name_resolved)
++        if (bel_name_resolved && !args.options.count("preplaced-open"))
+             frozen_tiles.insert(bel.tile);
+     }
+     if (verbose)
+@@ -1222,6 +1232,10 @@ bool XilinxImpl::buffer_cell_delay(const CellInfo *cell, IdString fromPort, IdSt
+     return true;
+ }
+ 
++namespace {
++void dump_port_slacks(Context *ctx, const std::string &path);
++}
++
+ void XilinxImpl::postPlace()
+ {
+     check_clock_placement();
+@@ -1249,6 +1263,8 @@ void XilinxImpl::postPlace()
+         lut6_first();
+     fixup_placement();
+     ctx->assignArchInfo();
++    if (ctx->args.options.count("slack-dump-place"))
++        dump_port_slacks(ctx, ctx->args.options.at("slack-dump-place").as<std::string>());
+ }
+ 
+ // -o lut6-first: a LUT alone on a 5LUT bel moves to the 6LUT of its letter, and a flip-flop alone on an x5FF bel to
+@@ -2056,6 +2072,34 @@ void XilinxImpl::apply_prerouted()
+              bound_nets, pruned, missing, collided);
+ }
+ 
++namespace {
++
++void dump_port_slacks(Context *ctx, const std::string &path)
++{
++    TimingAnalyser tmg(ctx);
++    tmg.setup_only = true;
++    tmg.setup();
++    std::ofstream out(path);
++    for (auto &cell : ctx->cells) {
++        CellInfo *ci = cell.second.get();
++        for (auto &port : ci->ports) {
++            if (port.second.net == nullptr)
++                continue;
++            float sl = 0;
++            try {
++                sl = tmg.get_setup_slack(CellPortKey(ci->name, port.first));
++            } catch (const std::out_of_range &) {
++                continue;
++            }
++            if (sl > -1e9 && sl < 1e9)
++                out << ci->name.str(ctx) << "\t" << port.first.str(ctx) << "\t"
++                    << (port.second.type == PORT_IN ? "I" : "O") << "\t" << int(sl) << "\t"
++                    << port.second.net->name.str(ctx) << "\n";
++        }
++    }
++}
++}
++
+ void XilinxImpl::postRoute()
+ {
+     // Insert feedthrough buffers on hold-violating arcs and reroute, before
+@@ -2063,6 +2107,8 @@ void XilinxImpl::postRoute()
+     fixup_hold();
+     const ArchArgs &args = ctx->args;
+     // before fixup_routing: the timer's view (LUT inputs still routed through the permutation pips)
++    if (args.options.count("slack-dump"))
++        dump_port_slacks(ctx, args.options["slack-dump"].as<std::string>());
+     if (args.options.count("arc-dump")) {
+         std::ofstream out(args.options["arc-dump"].as<std::string>());
+         for (auto &net : ctx->nets) {
+-- 
+2.53.0
+

@@ -116,7 +116,12 @@ Vivado side (`vivado/build_gtp.tcl`; same Verilog and XDC as the open build; com
 (gtp_b3, gtp_lbm, gtp_nv), the wizard sources and the pcie_7x IP sources waited about 2.5 hours behind
 higher-priority Vivado work (placer/router benchmarks) and did not get a slot. They were stopped before taking the
 lock. `flow/gt_vivado_queue.sh [wizard gtp_b3 pcie_ip fuzz gtp_nv gtp_lbm]` runs all of them, one design per
-Vivado call, through `flow/vivado_polite.sh`. **Not yet known:** whether the GTP tile bits match Vivado's.
+Vivado call, through `flow/vivado_polite.sh`.
+
+**2026-11-10:** gtp_lbm and the two 1.25 Gb/s examples (gtp_1000x, gtp_1000x_ll) were built in Vivado and compared:
+the GT tiles are equal (150 / 150 / 149 attributes, 0 differ) once the flow sets the inversion of unconnected GT
+clock pins as Vivado does; see docs/low-latency-roadmap.md section 3. Still not run: gtp_b3, gtp_nv, the wizard
+design, the fuzz and pcie_7x.
 
 ## 6. Fuzzing what the database lacks
 

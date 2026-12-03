@@ -9,8 +9,8 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 echo "[$([ $DRY = 1 ] && echo dry || echo run)] build_rte.tcl on: $*"
 [ $DRY = 1 ] && exit 0
 source "$ROOT/vivado/vivado_slot.sh"
+source "$ROOT/flow/tcl_stage.sh"
 mkdir -p "$OUT"
-cp "$ROOT/vivado/build_rte.tcl" "$OUT/build_rte_dpf.tcl"
 export RTE_ROUTE_DUMP=0
 export WSLENV="${WSLENV:+$WSLENV:}RTE_ROUTE_DUMP"
 for n in "$@"; do
@@ -30,8 +30,9 @@ for n in "$@"; do
   done
   trap '_viv_rmdir "$VIV_HELD"' EXIT
   echo "$(date +%T) $n on $VIV_HELD"
+  T=$(tcl_run_dir "$OUT" "$n") && tcl_stage "$T" "$ROOT/vivado/build_rte.tcl" "$ROOT/vivado/mux_group.tcl" || { echo "tcl_stage failed for $n"; vivado_release; continue; }
   (cd /mnt/c/Users/finnf && cmd.exe /c "$(wslpath -w "$VIVADO_BAT")" -mode batch -nojournal \
-    -log "$(wslpath -m "$OUT/vivado_$n.log")" -source "$(wslpath -m "$OUT/build_rte_dpf.tcl")" \
+    -log "$(wslpath -m "$OUT/vivado_$n.log")" -source "$(wslpath -m "$T/build_rte.tcl")" \
     -tclargs "$(wslpath -m "$SRC")" "$(wslpath -m "$OUT")" "$n" > "$OUT/stdout_$n.txt" 2>&1 < /dev/null)
   vivado_release
   touch "$FLAG"

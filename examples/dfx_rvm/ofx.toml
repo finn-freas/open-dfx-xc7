@@ -1,0 +1,21 @@
+[project]
+name = "dfx_rvm"
+top = "rv_soc"
+board = "arty-a7-35t"
+sources = ["../../designs/rv_soc/rv_soc.v", "../../designs/rv_soc/uart.v", "../../designs/rv_soc/picorv32.v",
+           "../../designs/rv_soc/pr/rm_stub.v"]
+constraints = ["../../designs/rv_soc/arty_a7_35t.xdc"]
+seed = 1
+
+[dfx]
+partpins = "anchors"
+rar = false
+compress = false
+decoupler = false
+
+[[dfx.partition]]
+name = "rp0"
+inst = "u_rm"
+region = "SLICE_X8Y100:SLICE_X11Y149,RAMB36_X0Y20:RAMB36_X0Y29,DSP48_X0Y40:DSP48_X0Y59"
+ports = "../../designs/rv_soc/pr/ports_clk.json"
+rms = { tbl = "../../designs/rv_soc/pr/rm_core_tbl.v", xorc = "../../designs/rv_soc/pr/rm_core_xorc.v" }

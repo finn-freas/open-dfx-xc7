@@ -1,0 +1,75 @@
+diff --git a/src/diag.cc b/src/diag.cc
+index 0dc8e99..05e0aaa 100644
+--- a/src/diag.cc
++++ b/src/diag.cc
+@@ -119,6 +119,7 @@ DiagCode UnsupportedBitConversion(DiagSubsystem::Netlist, 1065);
+ DiagCode MultiPortConversion(DiagSubsystem::Netlist, 1066);
+ DiagCode InputPortCannotBeSpecialNet(DiagSubsystem::Netlist, 1067);
+ DiagCode ReadingNetStateFromInitialBlockUnsupported(DiagSubsystem::Netlist, 1068);
++DiagCode ReadingNetStateInDeclInitializer(DiagSubsystem::Netlist, 1090);
+ DiagCode NonblockingAssignInInitialUnsupported(DiagSubsystem::Netlist, 1070);
+ DiagCode ErrorNonconstantInitialEval(DiagSubsystem::Netlist, 1071);
+ DiagCode DeprecatedOption(DiagSubsystem::Netlist, 1072);
+@@ -320,6 +321,9 @@ void setup_messages(slang::DiagnosticEngine &engine)
+ 	engine.setMessage(ReadingNetStateFromInitialBlockUnsupported, "reading net state during design initialization unsupported");
+ 	engine.setSeverity(ReadingNetStateFromInitialBlockUnsupported, DiagnosticSeverity::Error);
+ 
++	engine.setMessage(ReadingNetStateInDeclInitializer, "variable initializer reads net state; the net has no value at time zero, the variable gets no initial value");
++	engine.setSeverity(ReadingNetStateInDeclInitializer, DiagnosticSeverity::Warning);
++
+ 	engine.setMessage(NonblockingAssignInInitialUnsupported, "non-blocking assignments unsupported in design initialization");
+ 	engine.setSeverity(NonblockingAssignInInitialUnsupported, DiagnosticSeverity::Error);
+ 
+diff --git a/src/diag.h b/src/diag.h
+index 81c8835..8d8626f 100644
+--- a/src/diag.h
++++ b/src/diag.h
+@@ -73,6 +73,7 @@ extern slang::DiagCode UnsupportedBitConversion;
+ extern slang::DiagCode MultiPortConversion;
+ extern slang::DiagCode InputPortCannotBeSpecialNet;
+ extern slang::DiagCode ReadingNetStateFromInitialBlockUnsupported;
++extern slang::DiagCode ReadingNetStateInDeclInitializer;
+ extern slang::DiagCode NonblockingAssignInInitialUnsupported;
+ extern slang::DiagCode ErrorNonconstantInitialEval;
+ extern slang::DiagCode DeprecatedOption;
+diff --git a/src/initialization.cc b/src/initialization.cc
+index ea92607..08a6cc2 100644
+--- a/src/initialization.cc
++++ b/src/initialization.cc
+@@ -93,6 +93,7 @@ void evaluate_decl_initializers(NetlistContext &netlist)
+ 
+ 		// Use ProceduralContext to get $meminit emission if the target is a memory
+ 		ProceduralContext context(netlist, ProcessTiming::initial);
++		context.declaration_initializer = true;
+ 		ir::Value value;
+ 
+ 		const ast::Expression *initializer = nullptr;
+diff --git a/src/slang_frontend.cc b/src/slang_frontend.cc
+index 5aa3221..75abced 100644
+--- a/src/slang_frontend.cc
++++ b/src/slang_frontend.cc
+@@ -1379,7 +1379,9 @@ ir::Value EvalContext::operator()(ast::Expression const &expr)
+ 			assert_invariant((bool) variable1);
+ 			if (procedural && (!in_sva_expression || variable1.kind != Variable::Static)) {
+ 				if (procedural->timing.kind == ProcessTiming::Initial && ast::NetSymbol::isKind(symbol.kind)) {
+-					netlist.add_diag(diag::ReadingNetStateFromInitialBlockUnsupported, expr.sourceRange);
++					netlist.add_diag(procedural->declaration_initializer
++							? diag::ReadingNetStateInDeclInitializer
++							: diag::ReadingNetStateFromInitialBlockUnsupported, expr.sourceRange);
+ 					ret = ir::Value(ir::Sx, expr.type->getBitstreamWidth());
+ 					break;
+ 				}
+diff --git a/src/slang_frontend.h b/src/slang_frontend.h
+index 59dfe22..8571b4c 100644
+--- a/src/slang_frontend.h
++++ b/src/slang_frontend.h
+@@ -306,6 +306,9 @@ public:
+ 	// and reinterpret the timing within synchronous/asynchronous branches
+ 	bool timing_matches_process = true;
+ 
++
++	bool declaration_initializer = false;
++
+ 	EvalContext eval;
+ 	int effects_priority = 0;
+ 

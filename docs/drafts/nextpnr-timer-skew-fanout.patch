@@ -1,0 +1,320 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: tsf <tsf@localhost>
+Date: Wed, 11 Nov 2026 11:37:07 -0500
+Subject: [PATCH] xilinx: timer clock arrival table, per-net fanout term,
+ in-slice FF D term (all opt-in)
+
+---
+ common/kernel/timing.cc               |   9 ++
+ himbaechel/uarch/xilinx/clock_tree.cc | 184 +++++++++++++++++++++++++-
+ himbaechel/uarch/xilinx/sa_refine.cc  |   6 +-
+ himbaechel/uarch/xilinx/xilinx.cc     |  11 +-
+ himbaechel/uarch/xilinx/xilinx.h      |  13 ++
+ 5 files changed, 220 insertions(+), 3 deletions(-)
+
+diff --git a/common/kernel/timing.cc b/common/kernel/timing.cc
+index e910bb5c..a5d17f16 100644
+--- a/common/kernel/timing.cc
++++ b/common/kernel/timing.cc
+@@ -154,6 +154,15 @@ static delay_t clock_uncertainty(const Context *ctx, IdString launch, IdString c
+         double tij2 = ijl * ijl + ijc * ijc;
+         uncertainty += ctx->getDelayFromNS(std::sqrt(tsj2 + tij2) / 2.0);
+     }
++
++    if (setup && cc != nullptr) {
++        auto known = ctx->idstring_str_to_idx->find("timing/setupClockDerate");
++        if (known != ctx->idstring_str_to_idx->end()) {
++            auto derate = ctx->settings.find(IdString(known->second));
++            if (derate != ctx->settings.end())
++                uncertainty += ctx->getDelayFromNS(std::strtod(derate->second.as_string().c_str(), nullptr));
++        }
++    }
+     return uncertainty;
+ }
+ 
+diff --git a/himbaechel/uarch/xilinx/clock_tree.cc b/himbaechel/uarch/xilinx/clock_tree.cc
+index 9b298a89..34a8ac22 100644
+--- a/himbaechel/uarch/xilinx/clock_tree.cc
++++ b/himbaechel/uarch/xilinx/clock_tree.cc
+@@ -89,6 +89,21 @@ void XilinxImpl::init_clock_tree()
+         if (die_is_measured)
+             rates = &r;
+     }
++
++
++
++
++    static const ClockTreeRates table_rates = {"xc7a50t", 0, 0, 0, 896};
++    if (mode == "table") {
++        if (chipdb_die != table_rates.die) {
++            log_warning("clock-tree=table: clock arrivals are measured for %s only, %s keeps the routed delay\n",
++                        table_rates.die, chipdb_die.c_str());
++            return;
++        }
++        rates = &table_rates;
++        ct_table = true;
++        ctx->settings[ctx->id("timing/setupClockDerate")] = std::string("0.044");
++    }
+     const bool unmeasured_and_not_forced = rates == nullptr && mode != "force";
+     if (unmeasured_and_not_forced) {
+         log_info("clock-tree: no clock delays measured for %s, global clocks keep their routed delay\n",
+@@ -184,9 +199,32 @@ delay_t XilinxImpl::clock_tree_delay(BelId sink) const
+         return 0;
+     int x, y;
+     tile_xy(ctx->chip_info, sink.tile, x, y);
++    if (ct_table)
++        return ct_table_delay(x, y, sink);
+     return clock_tree_delay_at(x, y, is_bram_tile(sink));
+ }
+ 
++delay_t XilinxImpl::ct_table_delay(int x, int y, BelId sink) const
++{
++
++
++    static const float region_ps[2][3] = {{24.9f, 0.0f, 183.0f}, {37.6f, 15.8f, 200.7f}};
++    const int n = int(ct_region_rows.size());
++    int row = 0;
++    for (int i = 0; i < n; i++)
++        if (std::abs(ct_region_rows[i] - y) < std::abs(ct_region_rows[row] - y))
++            row = i;
++    const int vivado_row = std::min(2, std::max(0, n - 1 - row));
++    const int side = x < ct_spine_x ? 0 : 1;
++    float d = region_ps[side][vivado_row] + 0.87f * std::abs(x - ct_spine_x) + 0.9f * std::abs(y - ct_region_rows[row]);
++    const std::string tile_type = bel_tile_type(sink).str(ctx);
++    if (tile_type.rfind("BRAM", 0) == 0)
++        d += 36.7f;
++    else if (tile_type.rfind("DSP", 0) == 0)
++        d += 83.6f;
++    return delay_t(d + 0.5f);
++}
++
+ // After fixup_routing a LUT input sits on its physical pin (A1..A6), whose site wire the route never reached: the
+ // router came in over a permutation pip onto the wire of the logical position.  Context::getNetinfoRouteDelay
+ // then finds no route and returns the placement estimate, so the SDF and every report written after routing
+@@ -244,8 +282,152 @@ bool XilinxImpl::lut_input_route_delay(const NetInfo *net_info, const PortRef &s
+ 
+ bool XilinxImpl::getArcDelayOverride(const NetInfo *net_info, const PortRef &sink, DelayQuad &delay) const
+ {
+-    if (lut_inputs_fixed && lut_input_route_delay(net_info, sink, delay))
++    const bool terms = fo_enabled || dsite_enabled;
++    if (lut_inputs_fixed && lut_input_route_delay(net_info, sink, delay)) {
++        if (terms)
++            delay = delay + DelayQuad(net_term(net_info, sink));
++        return true;
++    }
++    if (clock_arc_delay(net_info, sink, delay))
+         return true;
++    if (!terms)
++        return false;
++    const delay_t term = net_term(net_info, sink);
++    if (term == 0 || !routed_arc_delay(net_info, sink, delay))
++        return false;
++    delay = delay + DelayQuad(term);
++    return true;
++}
++
++
++bool XilinxImpl::routed_arc_delay(const NetInfo *net_info, const PortRef &sink, DelayQuad &delay) const
++{
++    WireId src_wire = ctx->getNetinfoSourceWire(net_info);
++    if (src_wire == WireId())
++        return false;
++    bool found = false;
++    DelayQuad result(std::numeric_limits<delay_t>::max(), std::numeric_limits<delay_t>::lowest());
++    for (auto dst_wire : ctx->getNetinfoSinkWires(net_info, sink)) {
++        WireId cursor = dst_wire;
++        DelayQuad d{0};
++        while (cursor != WireId() && cursor != src_wire) {
++            auto it = net_info->wires.find(cursor);
++            if (it == net_info->wires.end() || it->second.pip == PipId())
++                return false;
++            d = d + ctx->getPipDelay(it->second.pip) + ctx->getWireDelay(cursor);
++            cursor = ctx->getPipSrcWire(it->second.pip);
++        }
++        if (cursor != src_wire)
++            return false;
++        d = d + ctx->getWireDelay(src_wire);
++        result.rise.min_delay = std::min(result.rise.min_delay, d.rise.min_delay);
++        result.rise.max_delay = std::max(result.rise.max_delay, d.rise.max_delay);
++        result.fall.min_delay = std::min(result.fall.min_delay, d.fall.min_delay);
++        result.fall.max_delay = std::max(result.fall.max_delay, d.fall.max_delay);
++        found = true;
++    }
++    if (!found)
++        return false;
++    delay = result;
++    return true;
++}
++
++namespace {
++int fanout_bin(int fo)
++{
++    static const int upper[8] = {1, 2, 4, 8, 16, 32, 64, 1 << 30};
++    for (int i = 0; i < 8; i++)
++        if (fo <= upper[i])
++            return i;
++    return 7;
++}
++}
++
++
++
++
++
++
++
++void XilinxImpl::init_net_terms()
++{
++
++
++
++
++    static const delay_t table[4][8] = {
++            {-68, -54, -43, -22, 4, 43, 62, 77},
++            {-68, 2, 0, 0, 0, -3, -3, -3},
++            {-68, -59, -14, -10, -10, -10, -10, -10},
++            {-68, -97, -97, -97, -25, -25, -25, -25},
++    };
++    std::string fo = ctx->args.options.count("fanout-delay") ? ctx->args.options.at("fanout-delay").as<std::string>()
++                                                             : "off";
++    if (fo == "on") {
++        fo_enabled = true;
++        for (const char *p : {"CIN", "PCIN", "ACIN", "BCIN", "CARRYCASCIN", "MULTSIGNIN", "CASCADEINA", "CASCADEINB",
++                              "PCOUT", "ACOUT", "BCOUT", "CARRYCASCOUT", "MULTSIGNOUT", "CASCADEOUTA", "CASCADEOUTB"})
++            fo_dedicated_ports.insert(ctx->id(p));
++        for (int k = 0; k < 4; k++)
++            for (int b = 0; b < 8; b++)
++                fo_table[k][b] = table[k][b];
++        log_info("fanout-delay: per-net load term on\n");
++    } else if (fo != "off") {
++        log_error("-o fanout-delay expects on or off, got '%s'\n", fo.c_str());
++    }
++    if (ctx->args.options.count("ff-d-site-delay")) {
++        std::string s = ctx->args.options.at("ff-d-site-delay").as<std::string>();
++        int a, b, c;
++        if (sscanf(s.c_str(), "%d,%d,%d", &a, &b, &c) != 3)
++            log_error("-o ff-d-site-delay expects O6,O5,CARRY (ps), got '%s'\n", s.c_str());
++        dsite_ps[0] = a;
++        dsite_ps[1] = b;
++        dsite_ps[2] = c;
++        dsite_enabled = true;
++        for (const char *p : {"O0", "O1", "O2", "O3", "CO0", "CO1", "CO2", "CO3"})
++            dsite_carry_ports.insert(ctx->id(p));
++        log_info("ff-d-site-delay: in-slice D arcs from O6 %d, O5 %d, carry %d ps\n", a, b, c);
++    }
++}
++
++delay_t XilinxImpl::net_term(const NetInfo *net_info, const PortRef &sink) const
++{
++    const CellInfo *driver = net_info->driver.cell;
++    if (driver == nullptr || sink.cell == nullptr || driver->bel == BelId() || sink.cell->bel == BelId())
++        return 0;
++    if (driver->type == id_PSEUDO_GND || driver->type == id_PSEUDO_VCC || is_global_clock_bel(driver->bel))
++        return 0;
++    const bool same_tile = driver->bel.tile == sink.cell->bel.tile;
++    if (same_tile) {
++        if (!dsite_enabled || sink.port != id_D)
++            return 0;
++        const IdString dp = net_info->driver.port;
++        if (dp == id_O6)
++            return dsite_ps[0];
++        if (dp == id_O5)
++            return dsite_ps[1];
++        if (driver->type == id_CARRY4 && dsite_carry_ports.count(dp))
++            return dsite_ps[2];
++        return 0;
++    }
++    if (!fo_enabled)
++        return 0;
++
++    if (fo_dedicated_ports.count(sink.port) || fo_dedicated_ports.count(net_info->driver.port))
++        return 0;
++    int kind = 0;
++    const std::string tile_type = bel_tile_type(driver->bel).str(ctx);
++    if (tile_type.rfind("BRAM", 0) == 0)
++        kind = 2;
++    else if (tile_type.rfind("DSP", 0) == 0)
++        kind = 3;
++    else if (driver->type == id_CARRY4)
++        kind = 1;
++    return fo_table[kind][fanout_bin(int(net_info->users.entries()))];
++}
++
++bool XilinxImpl::clock_arc_delay(const NetInfo *net_info, const PortRef &sink, DelayQuad &delay) const
++{
+     if (!ct_enabled)
+         return false;
+     const CellInfo *driver = net_info->driver.cell;
+diff --git a/himbaechel/uarch/xilinx/sa_refine.cc b/himbaechel/uarch/xilinx/sa_refine.cc
+index f2a06c5b..bb92767c 100755
+--- a/himbaechel/uarch/xilinx/sa_refine.cc
++++ b/himbaechel/uarch/xilinx/sa_refine.cc
+@@ -189,7 +189,11 @@ struct SARefine
+ 
+     delay_t arc_delay(const NetInfo *ni, const PortRef &usr) const
+     {
+-        return arc_delay(ni->driver.cell->bel, ni->driver.port, usr.cell->bel, usr.port);
++        delay_t d = arc_delay(ni->driver.cell->bel, ni->driver.port, usr.cell->bel, usr.port);
++        if (impl->fo_enabled && ni->driver.cell->bel != BelId() && usr.cell->bel != BelId() &&
++            ni->driver.cell->bel.tile != usr.cell->bel.tile)
++            d += impl->net_term(ni, usr);
++        return d;
+     }
+ 
+     int bbox(const NetInfo *ni) const
+diff --git a/himbaechel/uarch/xilinx/xilinx.cc b/himbaechel/uarch/xilinx/xilinx.cc
+index a492be86..2529b520 100644
+--- a/himbaechel/uarch/xilinx/xilinx.cc
++++ b/himbaechel/uarch/xilinx/xilinx.cc
+@@ -122,7 +122,15 @@ po::options_description XilinxImpl::getUArchOptions()
+                            "set_system_jitter in the XDC overrides it)");
+     specific.add_options()("clock-tree", po::value<std::string>(),
+                            "global clock insertion delay model: on (default; dies with measured clock delays only), "
+-                           "off, or force (an uncalibrated die takes the xc7vx485t's); see clock_tree.cc");
++                           "off, force (an uncalibrated die takes the xc7vx485t's), or table (xc7a50t die only: "
++                           "Vivado's clock arrival by clock region, site kind and distance from the HROW column and "
++                           "the HCLK row, plus 44 ps of setup derating); see clock_tree.cc");
++    specific.add_options()("fanout-delay", po::value<std::string>(),
++                           "on: add a per-net load term by driver kind and fanout to every routed arc and to "
++                           "sa-refine's estimate (default off); see clock_tree.cc");
++    specific.add_options()("ff-d-site-delay", po::value<std::string>(),
++                           "O6,O5,CARRY: ps added to an in-slice arc from a LUT O6 / O5 or a CARRY4 output into a "
++                           "flip-flop D pin (may be negative; default none)");
+     specific.add_options()("bram-place", po::value<std::string>(),
+                            "place block RAMs by read-mux group and the rest again around them: on (default; dies with "
+                            "measured clock delays only), off, or force (any die); see bram_place.cc");
+@@ -1052,6 +1060,7 @@ void XilinxImpl::prePlace()
+     }
+     apply_loc_constraints();
+     init_clock_tree();
++    init_net_terms();
+     assign_cell_tags();
+     index_control_sets();
+     init_hardblock_timing();
+diff --git a/himbaechel/uarch/xilinx/xilinx.h b/himbaechel/uarch/xilinx/xilinx.h
+index 3c6fa963..6999279a 100644
+--- a/himbaechel/uarch/xilinx/xilinx.h
++++ b/himbaechel/uarch/xilinx/xilinx.h
+@@ -394,6 +394,19 @@ struct XilinxImpl : HimbaechelAPI
+     bool getArcDelayOverride(const NetInfo *net_info, const PortRef &sink, DelayQuad &delay) const override;
+     bool lut_input_route_delay(const NetInfo *net_info, const PortRef &sink, DelayQuad &delay) const;
+     bool lut_inputs_fixed = false; // fixup_routing has moved the LUT inputs onto their physical pins
++
++    bool ct_table = false;
++    delay_t ct_table_delay(int x, int y, BelId sink) const;
++
++    bool fo_enabled = false;
++    delay_t fo_table[4][8] = {};
++    bool dsite_enabled = false;
++    delay_t dsite_ps[3] = {0, 0, 0};
++    pool<IdString> dsite_carry_ports, fo_dedicated_ports;
++    void init_net_terms();
++    delay_t net_term(const NetInfo *net_info, const PortRef &sink) const;
++    bool routed_arc_delay(const NetInfo *net_info, const PortRef &sink, DelayQuad &delay) const;
++    bool clock_arc_delay(const NetInfo *net_info, const PortRef &sink, DelayQuad &delay) const;
+ 
+     // SDF timing of the DSP48E1 and ICAPE2 hard blocks under "-o hardblock-timing"; see hardblock_timing.cc
+     struct HardblockTiming
+-- 
+2.53.0
+

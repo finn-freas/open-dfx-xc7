@@ -1,0 +1,44 @@
+diff --git a/docs/ofx.md b/docs/ofx.md
+index 4fd91b3..e79da84 100644
+--- a/docs/ofx.md
++++ b/docs/ofx.md
+@@ -171,7 +171,7 @@ Vivado's timer (`flow/release_bench.py`, variants `rel_new` and `rel_qor*`) has
+ |---|---|---|---|
+ | `hardblock_timing` | `true` (0.1) | nextpnr `-o hardblock-timing`: DSP48E1, ICAPE2 and RAMB36E1 pins are timed (otherwise those paths are untimed) | off = no-op (noop_check); on: blinky `.frames` identical; on the qor designs every blind placement replayed under the honest timer is equal or slower than the hardblock-timing placement (rv_soc +12.9 %, rv_mul +1.7 %, rv_big +3.6 %, bram +10.0 %, fir -1.5 %, 3 seeds, nextpnr timer; `install/hardblock_regress.py`, docs/release-0.1.md) |
+ | `dsp_cascade` | `true` | nextpnr `-o dsp-cascade-place`: DSP48E1 PCOUT->PCIN chains placed along the chipdb cascade wires | on = `.frames` identical to off on designs without a long chain (Finding 9: 5 designs; release binary: blinky, rv_soc in `install/defaults_noop.py`); FIR places only with it |
+-| `dsp_pipeline` | `false` | yosys: `xilinx_dsp_qor -pipeline` (plugin) instead of synth_xilinx's `xilinx_dsp` | changes the netlist of every multiplier design; equivalence by random simulation only, and the FIR is slower in Vivado's P&R with it (215.75 -> 205.68 MHz, Finding 8) |
++| `dsp_pipeline` | `true` | yosys: `xilinx_dsp_qor -pipeline` (plugin, install/patches/yosys 0001 + 0004-0006) instead of synth_xilinx's `xilinx_dsp`: input registers split over several cells (a sign bit with its own reset) are merged and packed as A/B registers, A/B cascades pass through two registers (ACASCREG/BCASCREG = 2), and a reset-free register behind a fabric adder tree of DSP outputs (the partial products of a wide multiplier) is moved onto the DSP outputs and packed into PREG. Registers only move; no pipeline stage is added, latency is unchanged. Off for an install whose plugin lacks the marker `xilinx_dsp_qor.default-safe` (note) | Vivado timer, exact import, product path (synth_depth "auto" keeps the depth mapping on rv_mul / rv_big with it): see docs/wip/dsp-pipeline-default.md. Function: strict power-up equivalence with the DSP48E1 modelled (flow/dsp_pipeline_check.py: 26 corner cases), a multiplying firmware in lockstep on rv_mul / rv_big (flow/dsp_mul_lockstep.py; the bench firmware has no MUL), DSP register bits netlist = FASM = bitstream (flow/dsp_fasm_check.py); yosys JSON identical on every design without DSP48E1 |
+ | `synth_depth` | `"auto"` | yosys: synth_xilinx's LUT mapping step (`map_luts`) runs abc9 with arrival times (`abc9.xaiger 1`), a flat 200 ps LUT model, 450 ps per net and ABC `&syn2` before the mapper (files in `ofx/synth_depth/`); flip-flops, carry chains, memories and DSPs are mapped as before. `"auto"`: after the yosys stage the depth netlist is kept only if it has block RAM and, when it has DSP48E1, `dsp_pipeline` is on; otherwise yosys runs again with the stock mapping (one extra yosys run; `ofx_defaults.json` records it as `synth_redo`). `true` / `false` force it; `false` belongs to the all-off set | Vivado timer, exact import of the cb_all2 placement, 3 seeds paired against the current recipe: rv_soc +16.3 % (t 5.2), bram +0.7 %, rv_mul +9.0 % (`dsp_pipeline` on both sides), rv_big +7.7 % over `dsp_pipeline` alone (+21.2 % over the plain default) but -4.7 % without it, hft_tick (no block RAM) -2.0 % (t -3.9): `auto` keeps the mapping exactly where it gained. Function: firmware lockstep simulation (rv_soc, rv_mul, rv_big), sequential proof (bram), gate-level simulation and EQY on hft_tick and the QoR suite (docs/wip/synth-depth-adopt.md). LUT cells: rv_soc +3.1 %, rv_mul +0.4 %, rv_big -0.1 %, bram -1.0 %; on designs without block RAM (where `auto` keeps the stock mapping) up to +28.5 % (aes) |
+ | `async_reg` | `true` | yosys: `xilinx_asyncreg -xdc <the project XDC>` (plugin) after flatten: ASYNC_REG flip-flops are kept as flip-flops | JSON identical to plain synth_xilinx on designs without ASYNC_REG (blinky, rv_soc in `install/defaults_noop.py`); x_async_* match Vivado (3 FDRE, no SRL) |
+ | `clkbuf_keep_buffer_inputs` | `false` | yosys: `clkbufmap_gapfix` instead of `clkbufmap` (BUFIO/BUFR inputs stay on the unbuffered clock) | not a no-op: rv_soc's netlist differs only in the inserted BUFG's `$auto$` name, which changes nextpnr's hash order and the bitstream; fixes bufio_iddr and oserdes; bufr then stops on a hold violation (`install/defaults_noop.py --candidates`, docs/release-0.1.md) |
+diff --git a/ofx/defaults.py b/ofx/defaults.py
+index f9285c2..dd4af61 100644
+--- a/ofx/defaults.py
++++ b/ofx/defaults.py
+@@ -44,7 +44,12 @@ CONFIG = {
+     "defaults": {
+         "hardblock_timing": True,
+         "dsp_cascade": True,
+-        "dsp_pipeline": False,
++
++
++
++
++
++        "dsp_pipeline": True,
+         # xilinx_dsp with the dsp-init fix: yosys JSON identical on 22 QoR-suite designs + blinky/rv_soc,
+         # diffeq2 synthesizes (docs/wip/fixes.md)
+         "dsp_init": True,
+@@ -100,7 +105,11 @@ CONFIG = {
+                          "techmap -map +/xilinx/lut_map.v -map +/xilinx/cells_map.v -D LUT_WIDTH=6",
+                          "xilinx_dffopt", "opt_lut_ins -tech xilinx"],
+     # default-on options whose plugin an older install lacks: off with a note instead of an error
+-    "default_plugins": {"dsp_init": "xilinx_dsp_init.so", "clkbuf_keep_buffer_inputs": "clkbufmap_gapfix.stock-names"},
++
++
++
++    "default_plugins": {"dsp_init": "xilinx_dsp_init.so", "clkbuf_keep_buffer_inputs": "clkbufmap_gapfix.stock-names",
++                        "dsp_pipeline": "xilinx_dsp_qor.default-safe"},
+     # default-on nextpnr options an older install's nextpnr lacks: off with a note instead of an error
+     "default_nextpnr_options": {"carry_di_bypass": b"carry-di-bypass",
+                                 "placer_tuning": (b"placer-static-anchor-init", b"sa-refine", b"lut-a6-perm",

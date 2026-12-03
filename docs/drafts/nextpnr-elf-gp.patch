@@ -1,0 +1,866 @@
+diff --git a/common/place/placer_static.cc b/common/place/placer_static.cc
+index 29d37946..8a6291b3 100644
+--- a/common/place/placer_static.cc
++++ b/common/place/placer_static.cc
+@@ -100,6 +100,8 @@ struct ConcreteCell
+     // based on dx/dy location
+     int32_t macro_idx = -1;
+     int16_t chunk_dx = 0, chunk_dy = 0;
++
++    std::vector<CellInfo *> members;
+ };
+ 
+ struct ClusterGroupKey
+@@ -133,6 +135,7 @@ struct PlacerPort
+     static constexpr double invalid = std::numeric_limits<double>::lowest();
+ 
+     PortRef ref;
++    float twb = 0;
+     DoublePair max_exp{invalid, invalid};
+     DoublePair min_exp{invalid, invalid};
+     bool has_max_exp(Axis axis) const { return max_exp.at(axis) != invalid; }
+@@ -554,8 +557,9 @@ class StaticPlacer
+                 // Non-clustered cells can be processed already
+                 int idx = add_cell(rect, cell_group, rand_loc(ci->region), ci);
+                 ci->udata = idx;
++                ccells.at(idx).members.push_back(ci);
+                 auto &mc = mcells.at(idx);
+-                mc.pin_count += int(ci->ports.size());
++                mc.pin_count += int(ci->ports.size()) * (cfg.pin_weight ? cfg.pin_weight(ctx, ci) : 1);
+                 if (ci->bel != BelId()) {
+                     // Currently; treat all ready-placed cells as fixed (eventually we might do incremental ripups
+                     // here...)
+@@ -615,9 +619,10 @@ class StaticPlacer
+                     }
+                     for (auto ci : kv.second) {
+                         ci->udata = idx;
+-                        mc.pin_count += int(ci->ports.size());
++                        mc.pin_count += int(ci->ports.size()) * (cfg.pin_weight ? cfg.pin_weight(ctx, ci) : 1);
+                     }
+                     auto &cc = ccells.at(idx);
++                    cc.members = kv.second;
+                     cc.macro_idx = i;
+                     cc.chunk_dx = kv.first.dx;
+                     cc.chunk_dy = kv.first.dy;
+@@ -939,6 +944,8 @@ class StaticPlacer
+             auto &nd = nets.at(ni->udata);
+             if (nd.skip)
+                 continue;
++            if (cfg.long_net_span > 0 && (nd.b1.x - nd.b0.x) + (nd.b1.y - nd.b0.y) > cfg.long_net_span)
++                continue;
+             auto &pd = nd.ports.at(port.second.type == PORT_OUT ? (nd.ports.size() - 1) : port.second.user_idx.idx());
+             // From Replace
+             // TODO: check these derivatives on paper
+@@ -958,6 +965,21 @@ class StaticPlacer
+                 NPNR_ASSERT(std::isfinite(d_max));
+             }
+             float crit = 0.0;
++            if (cfg.timing_driven && (cfg.twb_window > 0 || cfg.twq_window > 0)) {
++                float w = 0;
++                if (port.second.type == PORT_IN) {
++                    w = pd.twb;
++                } else if (port.second.type == PORT_OUT) {
++                    if (int(ni->users.entries()) < cfg.driver_crit_fanout)
++                        for (auto usr : ni->users.enumerate())
++                            w = std::max(w, nd.ports.at(usr.index.idx()).twb);
++                }
++                float weight = 1.0f + w;
++                gradient += weight * (d_min - d_max);
++                if (weight_sum)
++                    *weight_sum += weight;
++                continue;
++            }
+             if (cfg.timing_driven) {
+                 if (port.second.type == PORT_IN) {
+                     crit = tmg.get_criticality(CellPortKey(cell->name, port.first));
+@@ -979,7 +1001,7 @@ class StaticPlacer
+     }
+ 
+     std::vector<float> dens_penalty;
+-    std::vector<float> cell_weight_sum, mc_weight_sum;
++    std::vector<float> cell_weight_sum, mc_weight_sum, mc_net_precond;
+     float nesterov_a = 1.0f;
+ 
+     void update_gradients(bool ref = true, bool set_prev = true, bool init_penalty = false)
+@@ -1021,6 +1043,18 @@ class StaticPlacer
+             cell_weight_sum.resize(gathered_wirelen_grad.size());
+             mc_weight_sum.resize(mcells.size());
+         }
++        if (cfg.precond_elf && mc_net_precond.empty()) {
++            mc_net_precond.resize(mcells.size(), 0.0f);
++            for (auto &entry : gathered_wirelen_grad) {
++                CellInfo *ci = entry.first;
++                for (auto &port : ci->ports) {
++                    NetInfo *ni = port.second.net;
++                    if (!ni || nets.at(ni->udata).skip)
++                        continue;
++                    mc_net_precond.at(ci->udata) += 1.0f / float(std::max<int>(1, ni->users.entries()));
++                }
++            }
++        }
+         // Compute wirelength gradients for cells in parallel, this is a slow part
+         pool.run(gathered_wirelen_grad.size(), [&](int i) {
+             auto &entry = gathered_wirelen_grad.at(i);
+@@ -1079,6 +1113,8 @@ class StaticPlacer
+             }
+             const float eta = 1e-3;
+             float init_dens_penalty = eta * (wirelen_sum / force_sum);
++            if (cfg.alm_beta > 0)
++                init_dens_penalty = cfg.alm_eta * (wirelen_sum / force_sum);
+             NPNR_ASSERT(std::isfinite(init_dens_penalty));
+             log_info("initial density penalty: %f\n", init_dens_penalty);
+             dens_penalty.resize(groups.size(), init_dens_penalty);
+@@ -1101,12 +1137,20 @@ class StaticPlacer
+                 int mi = int(&cell - &mcells.front());
+                 pins = std::max(pins, mc_weight_sum.at(mi));
+             }
++            if (cfg.precond_elf && !mc_net_precond.empty())
++                pins = mc_net_precond.at(int(&cell - &mcells.front()));
+             float precond = std::max(1.0f, pins + dens_penalty[cell.group] * cell.rect.area());
++            float dl = dens_penalty[cell.group];
++            if (cfg.alm_beta > 0) {
++
++                auto &g = groups.at(cell.group);
++                if (g.init_potential > 0)
++                    dl *= 1.0f + cfg.alm_theta * cfg.alm_beta * float(g.curr_potential / g.init_potential);
++            }
+             if (ref) {
+-                cell.ref_total_grad =
+-                        ((cell.ref_wl_grad * -1) - cell.ref_dens_grad * dens_penalty[cell.group]) / precond;
++                cell.ref_total_grad = ((cell.ref_wl_grad * -1) - cell.ref_dens_grad * dl) / precond;
+             } else {
+-                cell.total_grad = ((cell.wl_grad * -1) - cell.dens_grad * dens_penalty[cell.group]) / precond;
++                cell.total_grad = ((cell.wl_grad * -1) - cell.dens_grad * dl) / precond;
+             }
+         }
+     }
+@@ -1204,6 +1248,374 @@ class StaticPlacer
+         }
+     }
+ 
++
++    double alm_step = -1;
++    void update_penalties_alm()
++    {
++        std::vector<double> sub(groups.size(), 0.0);
++        double sub_norm = 0, pot_norm = 0, lam_norm = 0;
++        for (int g = 0; g < int(groups.size()); g++) {
++            auto &group = groups.at(g);
++            if (!group.enabled || group.init_potential <= 0)
++                continue;
++            double ph = std::max(0.0, group.curr_potential / group.init_potential);
++            sub.at(g) = ph + 0.5 * cfg.alm_theta * cfg.alm_beta * ph * ph;
++            sub_norm += sub.at(g) * sub.at(g);
++            pot_norm += ph * ph;
++            lam_norm += double(dens_penalty.at(g)) * dens_penalty.at(g);
++        }
++        sub_norm = std::sqrt(sub_norm);
++        pot_norm = std::sqrt(pot_norm);
++        if (sub_norm <= 0)
++            return;
++        if (alm_step < 0) {
++            alm_step = (cfg.alm_alpha_h - 1.0) * std::sqrt(lam_norm);
++        } else {
++            double lt = std::log(cfg.alm_beta * pot_norm + 1.0);
++            alm_step *= (lt / (1.0 + lt)) * (cfg.alm_alpha_h - cfg.alm_alpha_l) + cfg.alm_alpha_l;
++        }
++        for (int g = 0; g < int(groups.size()); g++) {
++            if (!groups.at(g).enabled || groups.at(g).init_potential <= 0)
++                continue;
++            dens_penalty.at(g) += float(alm_step * sub.at(g) / sub_norm);
++        }
++    }
++
++
++    int area_adj_count = 0;
++    bool area_adj_done = false;
++    dict<IdString, float> adj_cell_area;
++    std::vector<double> adj_added;
++    std::vector<double> adj_orig_area;
++
++    static double norm_cdf(double x) { return 0.5 * std::erfc(-x * 0.70710678118654752); }
++    static double soft_div_ceil(double x, double d)
++    {
++        double r = x / d, fl = std::floor(r);
++        if (r - fl < 1.0 / d)
++            return x + (1.0 - d) * fl;
++        return std::ceil(r);
++    }
++
++    void adjust_areas()
++    {
++        struct Item
++        {
++            int mc;
++            CellInfo *ci;
++            int kind, ctrl;
++            float x, y, cur, target;
++        };
++        std::vector<Item> items;
++        std::vector<std::vector<int>> bins(width * height);
++        if (adj_added.empty()) {
++            adj_added.resize(groups.size(), 0.0);
++            adj_orig_area.resize(groups.size(), 0.0);
++            for (int i = 0; i < int(ccells.size()); i++)
++                if (!mcells.at(i).is_fixed)
++                    adj_orig_area.at(mcells.at(i).group) += mcells.at(i).rect.area();
++        }
++        for (int i = 0; i < int(ccells.size()); i++) {
++            auto &mc = mcells.at(i);
++            if (mc.is_fixed || mc.group >= cfg.logic_groups)
++                continue;
++            for (CellInfo *ci : ccells.at(i).members) {
++                int kind = cfg.area_adj_kind(ctx, ci);
++                if (kind == 0)
++                    continue;
++                if (!adj_cell_area.count(ci->name)) {
++                    int grp;
++                    StaticRect r;
++                    if (!lookup_group(ci, grp, r))
++                        continue;
++                    adj_cell_area[ci->name] = r.area();
++                }
++                Item it;
++                it.mc = i;
++                it.ci = ci;
++                it.kind = kind;
++                it.ctrl = (kind == 2) ? cfg.area_adj_ff_ctrl(ctx, ci) : -1;
++                it.x = mc.pos.x;
++                it.y = mc.pos.y;
++                it.cur = adj_cell_area.at(ci->name);
++                it.target = it.cur;
++                int bx = std::max(0, std::min(width - 1, int(it.x))), by = std::max(0, std::min(height - 1, int(it.y)));
++                bins.at(by * width + bx).push_back(int(items.size()));
++                items.push_back(it);
++            }
++        }
++        const double sigma = cfg.area_adj_sigma;
++        const int reach = 2 + int(std::ceil(3 * sigma));
++        pool.run(items.size(), [&](int ii) {
++            auto &it = items.at(ii);
++            int bx = std::max(0, std::min(width - 1, int(it.x))), by = std::max(0, std::min(height - 1, int(it.y)));
++            double xl = bx - 2, xh = bx + 3, yl = by - 2, yh = by + 3;
++            double comp = 0, incomp = 0;
++            dict<int, double> ctrl_exp;
++            for (int y = std::max(0, by - reach); y <= std::min(height - 1, by + reach); y++) {
++                for (int x = std::max(0, bx - reach); x <= std::min(width - 1, bx + reach); x++) {
++                    for (int jj : bins.at(y * width + x)) {
++                        auto &jt = items.at(jj);
++                        if (jt.kind != it.kind)
++                            continue;
++                        if (it.kind == 1 && jj == ii)
++                            continue;
++                        double e = (norm_cdf((xh - jt.x) / sigma) - norm_cdf((xl - jt.x) / sigma)) *
++                                   (norm_cdf((yh - jt.y) / sigma) - norm_cdf((yl - jt.y) / sigma));
++                        if (e <= 1e-6)
++                            continue;
++                        if (it.kind == 1) {
++                            if (cfg.area_adj_lut_compatible(ctx, it.ci, jt.ci))
++                                comp += e;
++                            else
++                                incomp += e;
++                        } else {
++                            ctrl_exp[jt.ctrl] += e;
++                        }
++                    }
++                }
++            }
++            if (it.kind == 1) {
++                if (comp + incomp > 0)
++                    it.target = float((cfg.area_adj_lut_min * comp + cfg.area_adj_lut_max * incomp) / (comp + incomp));
++            } else {
++                double n = ctrl_exp.count(it.ctrl) ? ctrl_exp.at(it.ctrl) : 0;
++                if (n > 1e-6)
++                    it.target = float(cfg.area_adj_ff_site * soft_div_ceil(n, cfg.area_adj_ff_cap) / n);
++            }
++        });
++        std::vector<double> want(groups.size(), 0.0), filler(groups.size(), 0.0);
++        for (auto &it : items)
++            want.at(mcells.at(it.mc).group) += std::max(0.0f, it.target - it.cur);
++        for (auto &mc : mcells)
++            if (mc.is_spacer && !mc.is_dark)
++                filler.at(mc.group) += mc.rect.area();
++        std::vector<double> tau(groups.size(), 0.0), added(mcells.size(), 0.0);
++        double total_added = 0, total_area = 0;
++        for (int g = 0; g < cfg.logic_groups; g++) {
++            double room = std::min(cfg.area_adj_budget * adj_orig_area.at(g) - adj_added.at(g), 0.9 * filler.at(g));
++            tau.at(g) = (want.at(g) > 0 && room > 0) ? std::min(1.0, room / want.at(g)) : 0.0;
++            total_area += adj_orig_area.at(g) + adj_added.at(g);
++        }
++        for (auto &it : items) {
++            int g = mcells.at(it.mc).group;
++            double d = tau.at(g) * std::max(0.0f, it.target - it.cur);
++            if (d <= 0)
++                continue;
++            adj_cell_area[it.ci->name] = float(it.cur + d);
++            added.at(it.mc) += d;
++            adj_added.at(g) += d;
++            total_added += d;
++        }
++        std::vector<double> group_added(groups.size(), 0.0);
++        for (int i = 0; i < int(ccells.size()); i++) {
++            if (added.at(i) <= 0)
++                continue;
++            auto &mc = mcells.at(i);
++            double a = mc.rect.area();
++            if (a > 0)
++                mc.rect.h *= float((a + added.at(i)) / a);
++            group_added.at(mc.group) += added.at(i);
++        }
++        for (auto &mc : mcells) {
++            if (!mc.is_spacer || mc.is_dark || group_added.at(mc.group) <= 0)
++                continue;
++            mc.rect.h *= float((filler.at(mc.group) - group_added.at(mc.group)) / filler.at(mc.group));
++        }
++        area_adj_count++;
++        std::string s;
++        for (int g = 0; g < cfg.logic_groups; g++)
++            s += stringf(" %s want %.1f tau %.3f added %.1f (total %.1f of %.1f)", cfg.cell_groups.at(g).name.c_str(ctx),
++                         want.at(g), tau.at(g), group_added.at(g), adj_added.at(g), adj_orig_area.at(g));
++        log_info("Area adjustment %d at iter %d (%d cells):%s\n", area_adj_count, iter, int(items.size()), s.c_str());
++        if (total_area <= 0 || total_added / total_area < 0.01)
++            area_adj_done = true;
++        if (total_added <= 0)
++            return;
++        update_gradients(true, false);
++        if (cfg.area_adj_reset > 0) {
++            double wirelen_sum = 0, force_sum = 0;
++            for (int i = 0; i < int(ccells.size()); i++) {
++                auto &mc = mcells.at(i);
++                if (!groups.at(mc.group).enabled)
++                    continue;
++                wirelen_sum += std::abs(mc.ref_wl_grad.x) + std::abs(mc.ref_wl_grad.y);
++                force_sum += std::abs(mc.ref_dens_grad.x) + std::abs(mc.ref_dens_grad.y);
++            }
++            if (force_sum > 0) {
++                float lam = float(cfg.area_adj_reset * wirelen_sum / force_sum);
++                double l2 = 0;
++                for (int g = 0; g < int(groups.size()); g++) {
++                    if (!groups.at(g).enabled)
++                        continue;
++                    dens_penalty.at(g) = std::min(dens_penalty.at(g), lam);
++                    l2 += double(dens_penalty.at(g)) * dens_penalty.at(g);
++                }
++                if (alm_step >= 0)
++                    alm_step = (cfg.alm_alpha_h - 1.0) * std::sqrt(l2);
++                log_info("   multipliers reset to at most %f\n", lam);
++                update_gradients(true, false);
++            }
++        }
++    }
++
++
++
++
++    float slack_metric()
++    {
++        std::vector<float> s;
++        for (auto &net : nets) {
++            if (net.skip)
++                continue;
++            for (auto usr : net.ni->users)
++                s.push_back(tmg.get_setup_slack(CellPortKey(usr)));
++        }
++        if (s.empty())
++            return 0;
++        size_t k = std::min(s.size() - 1, size_t(float(s.size()) * cfg.ilr_quant));
++        std::nth_element(s.begin(), s.begin() + k, s.end());
++        return s.at(k);
++    }
++
++    int ilr_passes = 0, ilr_kept = 0;
++    void ilr_pass()
++    {
++        update_timing();
++        float m0 = slack_metric();
++        std::vector<RealPair> save_pos(ccells.size()), save_ref(ccells.size());
++        for (int i = 0; i < int(ccells.size()); i++) {
++            save_pos.at(i) = mcells.at(i).pos;
++            save_ref.at(i) = mcells.at(i).ref_pos;
++        }
++        compute_conc_density();
++        struct Arc
++        {
++            CellInfo *other;
++            IdString port, other_port;
++            bool is_driver;
++            float w;
++        };
++        std::vector<std::pair<float, int>> cands;
++        for (int i = 0; i < int(ccells.size()); i++) {
++            auto &mc = mcells.at(i);
++            if (mc.is_fixed || mc.group >= cfg.logic_groups || ccells.at(i).macro_idx != -1)
++                continue;
++            CellInfo *ci = ccells.at(i).base_cell;
++            float worst = std::numeric_limits<float>::max();
++            for (auto &port : ci->ports) {
++                NetInfo *ni = port.second.net;
++                if (!ni || nets.at(ni->udata).skip)
++                    continue;
++                if (port.second.type == PORT_IN)
++                    worst = std::min(worst, tmg.get_setup_slack(CellPortKey(ci->name, port.first)));
++                else if (port.second.type == PORT_OUT)
++                    for (auto usr : ni->users)
++                        worst = std::min(worst, tmg.get_setup_slack(CellPortKey(usr)));
++            }
++            cands.emplace_back(worst, i);
++        }
++        std::sort(cands.begin(), cands.end());
++        int n_try = std::max(1, int(cfg.ilr_frac * float(cands.size()))), moved = 0;
++        for (int c = 0; c < n_try && c < int(cands.size()); c++) {
++            int i = cands.at(c).second;
++            auto &mc = mcells.at(i);
++            CellInfo *ci = ccells.at(i).base_cell;
++            std::vector<Arc> arcs;
++            RealPair cen(0, 0);
++            float wsum = 0;
++            for (auto &port : ci->ports) {
++                NetInfo *ni = port.second.net;
++                if (!ni || nets.at(ni->udata).skip)
++                    continue;
++                if (port.second.type == PORT_OUT) {
++                    if (ni->users.entries() > 16)
++                        continue;
++                    for (auto usr : ni->users) {
++                        if (usr.cell == ci || (usr.cell->udata == -1 && usr.cell->bel == BelId()))
++                            continue;
++                        float cr = tmg.get_criticality(CellPortKey(usr));
++                        arcs.push_back({usr.cell, port.first, usr.port, true,
++                                        float(1.0 + cfg.timing_weight * std::pow(double(cr), double(cfg.crit_exp)))});
++                    }
++                } else if (port.second.type == PORT_IN && ni->driver.cell != ci &&
++                           !(ni->driver.cell->udata == -1 && ni->driver.cell->bel == BelId())) {
++                    float cr = tmg.get_criticality(CellPortKey(ci->name, port.first));
++                    arcs.push_back({ni->driver.cell, port.first, ni->driver.port, false,
++                                    float(1.0 + cfg.timing_weight * std::pow(double(cr), double(cfg.crit_exp)))});
++                }
++            }
++            if (arcs.empty())
++                continue;
++            for (auto &a : arcs) {
++                cen += cell_loc(a.other, false) * a.w;
++                wsum += a.w;
++            }
++            cen /= wsum;
++            auto cost_at = [&](RealPair p) {
++                float cost = 0;
++                Loc pl(int(p.x), int(p.y), 0);
++                for (auto &a : arcs) {
++                    RealPair o = cell_loc(a.other, false);
++                    Loc ol(int(o.x), int(o.y), 0);
++                    cost += a.w * float(a.is_driver ? cfg.predict_delay(ctx, cfg, pl, a.port, ol, a.other_port)
++                                                    : cfg.predict_delay(ctx, cfg, ol, a.other_port, pl, a.port));
++                }
++                return cost;
++            };
++            float w = cfg.ilr_window;
++            RealPair full(std::max(mc.pos.x - w, std::min(mc.pos.x + w, cen.x)),
++                          std::max(mc.pos.y - w, std::min(mc.pos.y + w, cen.y)));
++            full = limit_to_reg(ci->region, clamp_loc(full));
++            RealPair half = (mc.pos + full) * 0.5f;
++            float best = cost_at(mc.pos);
++            RealPair best_pos = mc.pos;
++            auto &g = groups.at(mc.group);
++            for (RealPair p : {full, half}) {
++                int tx = std::max(0, std::min(width - 1, int(p.x))), ty = std::max(0, std::min(height - 1, int(p.y)));
++                if (tx == int(mc.pos.x) && ty == int(mc.pos.y))
++                    continue;
++                if (g.conc_density.at(tx, ty) + mc.rect.area() > g.loc_area.at(tx, ty))
++                    continue;
++                float cst = cost_at(p);
++                if (cst < best) {
++                    best = cst;
++                    best_pos = p;
++                }
++            }
++            if (best_pos.x != mc.pos.x || best_pos.y != mc.pos.y) {
++                int ox = std::max(0, std::min(width - 1, int(mc.pos.x))), oy = std::max(0, std::min(height - 1, int(mc.pos.y)));
++                int tx = std::max(0, std::min(width - 1, int(best_pos.x))), ty = std::max(0, std::min(height - 1, int(best_pos.y)));
++                g.conc_density.at(ox, oy) -= mc.rect.area();
++                g.conc_density.at(tx, ty) += mc.rect.area();
++                mc.pos = mc.ref_pos = best_pos;
++                moved++;
++            }
++        }
++        ilr_passes++;
++        if (moved == 0)
++            return;
++        update_timing();
++        float m1 = slack_metric();
++        bool keep = m1 > m0;
++        if (!keep) {
++            for (int i = 0; i < int(ccells.size()); i++) {
++                mcells.at(i).pos = save_pos.at(i);
++                mcells.at(i).ref_pos = save_ref.at(i);
++            }
++            update_timing();
++        } else {
++            ilr_kept++;
++            update_gradients(true, false);
++        }
++        log_info("   local refinement at iter %d: %d of %d cells moved, slack metric %.0f -> %.0f, %s\n", iter, moved, n_try,
++                 m0, m1, keep ? "kept" : "reverted");
++    }
++
++    std::vector<RealPair> best_snapshot;
++    float best_metric = std::numeric_limits<float>::lowest();
++    int best_metric_iter = -1;
++
+     // Jacobi star-model relaxation: every movable cell moves halfway to the mean position of the cells it shares a
+     // (fanout <= 16) net with, fixed cells included, so the start reflects where the fixed IO and hard blocks are
+     // instead of a blob at the device centre.
+@@ -1396,6 +1808,61 @@ class StaticPlacer
+             }
+         }
+         tmg.run(false);
++        if (cfg.twb_window > 0 && iter >= cfg.twb_start) {
++            float worst = std::numeric_limits<float>::max();
++            for (auto &net : nets) {
++                if (net.skip)
++                    continue;
++                for (auto usr : net.ni->users)
++                    worst = std::min(worst, tmg.get_setup_slack(CellPortKey(usr)));
++            }
++            int active = 0;
++            for (auto &net : nets) {
++                if (net.skip)
++                    continue;
++                for (auto usr : net.ni->users.enumerate()) {
++                    float s = tmg.get_setup_slack(CellPortKey(usr.value));
++                    float c = std::max(0.0f, std::min(1.0f, 1.0f - (s - worst) / cfg.twb_window));
++                    auto &pp = net.ports.at(usr.index.idx());
++                    pp.twb = cfg.twb_decay * pp.twb + cfg.twb_cap * c;
++                    active += (c > 0);
++                }
++            }
++            log_info("   bounded timing weights: worst slack %.0f, %d pins in the window\n", worst, active);
++        }
++        if (cfg.twq_window > 0 && iter >= cfg.twq_start) {
++            std::vector<float> all;
++            for (auto &net : nets) {
++                if (net.skip)
++                    continue;
++                for (auto usr : net.ni->users)
++                    all.push_back(tmg.get_setup_slack(CellPortKey(usr)));
++            }
++            if (!all.empty()) {
++                float worst = *std::min_element(all.begin(), all.end());
++                size_t k = std::min(all.size() - 1, size_t(float(all.size()) * cfg.twq_maxfrac));
++                std::nth_element(all.begin(), all.begin() + k, all.end());
++                float thr = std::min(cfg.twq_window, all.at(k));
++                int active = 0;
++                for (auto &net : nets) {
++                    if (net.skip)
++                        continue;
++                    for (auto usr : net.ni->users.enumerate()) {
++                        float s = tmg.get_setup_slack(CellPortKey(usr.value));
++                        auto &pp = net.ports.at(usr.index.idx());
++                        if (s < thr && thr > worst) {
++                            float c = (thr - s) / (thr - worst);
++                            pp.twb = cfg.twq_cap * c * c;
++                            active++;
++                        } else {
++                            pp.twb *= cfg.twq_decay;
++                        }
++                    }
++                }
++                log_info("   quadratic timing weights: worst slack %.0f, window edge %.0f, %d of %d pins\n", worst, thr,
++                         active, int(all.size()));
++            }
++        }
+         if (cfg.arc_ratio > 0) {
+             float max_logic_overlap = 0;
+             for (auto &g : groups)
+@@ -1870,6 +2337,7 @@ class StaticPlacer
+     void place()
+     {
+         log_info("Running Static placer...\n");
++        wl_coeff = RealPair(cfg.wl_coeff, cfg.wl_coeff);
+         init_grid();
+         init_bels();
+         prepare_cells();
+@@ -1890,11 +2358,33 @@ class StaticPlacer
+             int best_overlap_iter = 0;
+             while (true) {
+                 step();
++                if (cfg.alm_beta > 0)
++                    update_penalties_alm();
++                else
+                 for (auto &p : dens_penalty)
+                     if (p < 50.0)
+                         p *= 1.025;
+                     else
+                         p += 1.0;
++                if (cfg.ilr_every > 0 && iter > 0 && (iter % cfg.ilr_every) == 0) {
++                    float lo = 0;
++                    for (int i = 0; i < cfg.logic_groups; i++)
++                        lo = std::max(lo, groups.at(i).overlap);
++                    if (lo < cfg.ilr_overlap)
++                        ilr_pass();
++                }
++                if (cfg.area_adj_budget > 0 && !area_adj_done && area_adj_count < cfg.area_adj_max) {
++                    float lo = 0;
++                    for (int i = 0; i < cfg.logic_groups; i++)
++                        lo = std::max(lo, groups.at(i).overlap);
++                    if (lo < cfg.area_adj_overlap) {
++                        adjust_areas();
++                        best_overlap = 1.0;
++                        best_overlap_iter = iter;
++                        ++iter;
++                        continue;
++                    }
++                }
+                 // wl_coeff.at(Axis::X) = std::max(0.005, 0.995 * wl_coeff.at(Axis::X));
+                 // wl_coeff.at(Axis::Y) = std::max(0.005, 0.995 * wl_coeff.at(Axis::Y));
+ 
+@@ -1920,8 +2410,31 @@ class StaticPlacer
+                         best_overlap = logic_overlap;
+                         best_overlap_iter = iter;
+                     }
++                    if (cfg.keep_best && logic_overlap < 2 * cfg.logic_overlap_stop &&
++                        (iter % std::max(1, cfg.timing_every)) == 0) {
++
++                        float m = slack_metric();
++                        if (m > best_metric) {
++                            best_metric = m;
++                            best_metric_iter = iter;
++                            best_snapshot.resize(ccells.size());
++                            for (int i = 0; i < int(ccells.size()); i++)
++                                best_snapshot.at(i) = mcells.at(i).pos;
++                        }
++                    }
+                     if (logic_overlap < cfg.logic_overlap_stop ||
+                         (logic_overlap < 2 * cfg.logic_overlap_stop && iter > (best_overlap_iter + 50))) {
++                        if (cfg.keep_best && !best_snapshot.empty()) {
++                            for (int i = 0; i < int(ccells.size()); i++) {
++                                if (mcells.at(i).is_fixed)
++                                    continue;
++                                mcells.at(i).pos = mcells.at(i).ref_pos = best_snapshot.at(i);
++                            }
++                            log_info("Keep-best: legalising the snapshot of iter %d (slack metric %.0f), last iter %d.\n",
++                                     best_metric_iter, best_metric, iter);
++                        }
++                        if (cfg.ilr_every > 0)
++                            log_info("Local refinement: %d passes, %d kept.\n", ilr_passes, ilr_kept);
+                         legalise_step(false);
+                         break;
+                     }
+diff --git a/common/place/placer_static.h b/common/place/placer_static.h
+index e8c17547..5bcb393d 100644
+--- a/common/place/placer_static.h
++++ b/common/place/placer_static.h
+@@ -91,6 +91,62 @@ struct PlacerStaticCfg
+     // Preconditioner from the cell's summed net (timing) weights instead of its pin count (Mai et al. TCAD 2024).
+     bool weighted_precond = false;
+     float arc_ratio = 0.0f, arc_exp = 8.0f, arc_min_crit = 0.5f, arc_start_overlap = 0.3f;
++
++
++
++
++
++    float alm_beta = 0, alm_alpha_l = 1.05f, alm_alpha_h = 1.06f, alm_theta = 1.0f, alm_eta = 1e-4f;
++
++    bool precond_elf = false;
++
++    float wl_coeff = 0.5f;
++
++
++
++
++
++    int ilr_every = 0;
++    float ilr_window = 4.0f, ilr_frac = 0.05f, ilr_overlap = 0.3f, ilr_quant = 0.002f;
++
++
++    bool keep_best = false;
++
++    std::function<int(Context *, const CellInfo *)> pin_weight;
++
++
++    float long_net_span = 0;
++
++
++
++    float twb_window = 0, twb_cap = 0.05f, twb_decay = 0.8f;
++    int twb_start = 10;
++
++
++
++
++
++
++    float twq_window = 0, twq_cap = 0.05f, twq_decay = 0.8f, twq_maxfrac = 0.05f;
++    int twq_start = 10;
++
++
++
++
++    float area_adj_budget = 0, area_adj_overlap = 0.15f, area_adj_sigma = 1.0f;
++    int area_adj_max = 3;
++
++
++    float area_adj_reset = 0.1f;
++
++
++
++    std::function<int(Context *, const CellInfo *)> area_adj_kind;
++    std::function<bool(Context *, const CellInfo *, const CellInfo *)> area_adj_lut_compatible;
++    std::function<int(Context *, const CellInfo *)> area_adj_ff_ctrl;
++    float area_adj_lut_min = 0.0625f, area_adj_lut_max = 0.125f, area_adj_ff_site = 0.5f;
++    int area_adj_ff_cap = 8;
++
+     // groups of cells that should be placed together.
+     // groups < logic_groups are logic like LUTs and FFs, further groups for BRAM/DSP/misc
+     std::vector<StaticCellGroupCfg> cell_groups;
+diff --git a/himbaechel/uarch/xilinx/xilinx.cc b/himbaechel/uarch/xilinx/xilinx.cc
+index 3c845d7f..60445143 100644
+--- a/himbaechel/uarch/xilinx/xilinx.cc
++++ b/himbaechel/uarch/xilinx/xilinx.cc
+@@ -126,6 +126,33 @@ po::options_description XilinxImpl::getUArchOptions()
+     specific.add_options()("static-ff-area", po::value<float>(),
+                            "static placer: area of a flipflop in slice-bel units of 1/16 (default 1.4: control-set "
+                            "and input-pin limits keep a slice from filling up)");
++    specific.add_options()("static-alm", po::value<std::string>(),
++                           "static placer: augmented-Lagrangian density term with per-group sub-gradient multipliers "
++                           "(elfPlace): BETA[,ALPHA_L,ALPHA_H[,THETA[,ETA]]], e.g. 2000,1.05,1.06,1,1e-4");
++    specific.add_options()("static-precond-elf", "static placer: preconditioner from sum 1/(net degree - 1) (elfPlace)");
++    specific.add_options()("static-wl-coeff", po::value<float>(),
++                           "static placer: wirelength smoothing coefficient 1/gamma per tile (default 0.5)");
++    specific.add_options()("static-tw-bounded", po::value<std::string>(),
++                           "static placer: bounded accumulated timing weights WINDOW_PS[,CAP,DECAY,START], e.g. "
++                           "2000,0.05,0.8,10, instead of 1 + W * crit^E");
++    specific.add_options()("static-area-adj", po::value<std::string>(),
++                           "static placer: clustering-compatibility area adjustment (elfPlace) of LUTs and flipflops: "
++                           "BUDGET[,MAX_ROUNDS[,RESET[,SIGMA[,KINDS]]]], e.g. 0.2,3,0.1,1,3 (KINDS 1 LUT, 2 FF, 3 both)");
++    specific.add_options()("static-tw-quad", po::value<std::string>(),
++                           "static placer: quadratic windowed timing weights WINDOW_PS,CAP,DECAY,MAXFRAC[,START], e.g. "
++                           "2000,0.05,0.8,0.05,10, instead of 1 + W * crit^E");
++    specific.add_options()("static-ilr", po::value<std::string>(),
++                           "static placer: interleaved local refinement EVERY[,WINDOW[,FRAC[,OVERLAP]]], e.g. 10,4,0.05,0.3: "
++                           "critical cells move toward their connections between iterations, kept only if the "
++                           "estimated slack improved");
++    specific.add_options()("static-keep-best", "static placer: legalise the late iteration with the best estimated slack");
++    specific.add_options()("static-pin-w", po::value<std::string>(),
++                           "static placer: preconditioner pin weights LUT,FF,LUTRAM,CARRY (default 1,1,1,1)");
++    specific.add_options()("static-long-net", po::value<float>(),
++                           "static placer: nets spanning more than this many tiles (half perimeter) are left out of "
++                           "the wirelength pull");
++    specific.add_options()("static-macro-lut-scale", po::value<float>(),
++                           "static placer: area factor of carry-chain and LUTRAM LUTs (default 1)");
+     specific.add_options()("static-grad-y", po::value<float>(),
+                            "static placer: weight of the vertical wirelength gradient (default 1); >1 flattens the placement");
+     specific.add_options()("static-hpwl-y", po::value<int>(),
+@@ -1459,13 +1486,112 @@ void XilinxImpl::configurePlacerStatic(PlacerStaticCfg &cfg)
+         log_info("Static placer target utilisation per group: COMB %.2f FF %.2f RAM %.2f DSP %.2f.\n", u[0], u[1], u[2],
+                  u[3]);
+     }
+-    cfg.get_cell_area_override = [this](Context *ctx, const CellInfo *ci) -> std::optional<StaticRect> {
++    if (ctx->args.options.count("static-alm")) {
++        std::string s = ctx->args.options.at("static-alm").as<std::string>();
++        int n = sscanf(s.c_str(), "%f,%f,%f,%f,%f", &cfg.alm_beta, &cfg.alm_alpha_l, &cfg.alm_alpha_h, &cfg.alm_theta,
++                       &cfg.alm_eta);
++        if (n < 1 || n == 2)
++            log_error("-o static-alm expects BETA[,ALPHA_L,ALPHA_H[,THETA[,ETA]]], got '%s'\n", s.c_str());
++        log_info("Static placer ALM: beta %g, step growth %g..%g, theta %g, eta %g.\n", cfg.alm_beta, cfg.alm_alpha_l,
++                 cfg.alm_alpha_h, cfg.alm_theta, cfg.alm_eta);
++    }
++    cfg.precond_elf = ctx->args.options.count("static-precond-elf") > 0;
++    if (ctx->args.options.count("static-wl-coeff"))
++        cfg.wl_coeff = ctx->args.options.at("static-wl-coeff").as<float>();
++    if (ctx->args.options.count("static-tw-bounded")) {
++        std::string s = ctx->args.options.at("static-tw-bounded").as<std::string>();
++        if (sscanf(s.c_str(), "%f,%f,%f,%d", &cfg.twb_window, &cfg.twb_cap, &cfg.twb_decay, &cfg.twb_start) < 1)
++            log_error("-o static-tw-bounded expects WINDOW_PS[,CAP,DECAY,START], got '%s'\n", s.c_str());
++        log_info("Static placer bounded timing weights: window %g ps, cap %g, decay %g, from iteration %d.\n",
++                 cfg.twb_window, cfg.twb_cap, cfg.twb_decay, cfg.twb_start);
++    }
++    if (ctx->args.options.count("static-area-adj")) {
++        std::string s = ctx->args.options.at("static-area-adj").as<std::string>();
++        int kinds = 3;
++        if (sscanf(s.c_str(), "%f,%d,%f,%f,%d", &cfg.area_adj_budget, &cfg.area_adj_max, &cfg.area_adj_reset,
++                   &cfg.area_adj_sigma, &kinds) < 1)
++            log_error("-o static-area-adj expects BUDGET[,MAX_ROUNDS[,RESET[,SIGMA[,KINDS]]]], got '%s'\n", s.c_str());
++        log_info("Static placer area adjustment: budget %g, at most %d rounds, multiplier reset %g, sigma %g, kinds %d.\n",
++                 cfg.area_adj_budget, cfg.area_adj_max, cfg.area_adj_reset, cfg.area_adj_sigma, kinds);
++        cfg.area_adj_kind = [this, kinds](Context *ctx, const CellInfo *ci) -> int {
++            if (ci->type == id_SLICE_FFX)
++                return (kinds & 2) ? 2 : 0;
++            if (ci->type != id_SLICE_LUTX || !(kinds & 1))
++                return 0;
++            auto tags = get_tags(ci);
++            if (tags->lut.is_memory || tags->lut.is_srl)
++                return 0;
++            if (ci->cluster != ClusterId() && ctx->getClusterRootCell(ci->cluster)->type == id_CARRY4)
++                return 0;
++            return 1;
++        };
++        cfg.area_adj_lut_compatible = [this](Context *ctx, const CellInfo *a, const CellInfo *b) -> bool {
++            auto ta = get_tags(a), tb = get_tags(b);
++            if (ta->lut.input_count > 5 || tb->lut.input_count > 5)
++                return false;
++            int distinct = ta->lut.input_count;
++            for (int i = 0; i < tb->lut.input_count; i++) {
++                bool shared = false;
++                for (int j = 0; j < ta->lut.input_count; j++)
++                    if (ta->lut.input_sigs[j] == tb->lut.input_sigs[i]) {
++                        shared = true;
++                        break;
++                    }
++                if (!shared)
++                    distinct++;
++            }
++            return distinct <= 5;
++        };
++        cfg.area_adj_ff_ctrl = [this](Context *ctx, const CellInfo *ci) -> int { return get_tags(ci)->ff.control_set; };
++    }
++    if (ctx->args.options.count("static-tw-quad")) {
++        std::string s = ctx->args.options.at("static-tw-quad").as<std::string>();
++        if (sscanf(s.c_str(), "%f,%f,%f,%f,%d", &cfg.twq_window, &cfg.twq_cap, &cfg.twq_decay, &cfg.twq_maxfrac,
++                   &cfg.twq_start) < 4)
++            log_error("-o static-tw-quad expects WINDOW_PS,CAP,DECAY,MAXFRAC[,START], got '%s'\n", s.c_str());
++        log_info("Static placer quadratic timing weights: window %g ps, cap %g, decay %g, at most %g of the pins, from "
++                 "iteration %d.\n",
++                 cfg.twq_window, cfg.twq_cap, cfg.twq_decay, cfg.twq_maxfrac, cfg.twq_start);
++    }
++    cfg.keep_best = ctx->args.options.count("static-keep-best") > 0;
++    if (ctx->args.options.count("static-ilr")) {
++        std::string s = ctx->args.options.at("static-ilr").as<std::string>();
++        if (sscanf(s.c_str(), "%d,%f,%f,%f", &cfg.ilr_every, &cfg.ilr_window, &cfg.ilr_frac, &cfg.ilr_overlap) < 1)
++            log_error("-o static-ilr expects EVERY[,WINDOW[,FRAC[,OVERLAP]]], got '%s'\n", s.c_str());
++        log_info("Static placer local refinement: every %d iterations, window %g tiles, %g of the cells, below overlap %g.\n",
++                 cfg.ilr_every, cfg.ilr_window, cfg.ilr_frac, cfg.ilr_overlap);
++    }
++    if (ctx->args.options.count("static-long-net"))
++        cfg.long_net_span = ctx->args.options.at("static-long-net").as<float>();
++    if (ctx->args.options.count("static-pin-w")) {
++        std::string s = ctx->args.options.at("static-pin-w").as<std::string>();
++        int w[4];
++        if (sscanf(s.c_str(), "%d,%d,%d,%d", &w[0], &w[1], &w[2], &w[3]) != 4)
++            log_error("-o static-pin-w expects LUT,FF,LUTRAM,CARRY, got '%s'\n", s.c_str());
++        log_info("Static placer pin weights: LUT %d FF %d LUTRAM %d CARRY %d.\n", w[0], w[1], w[2], w[3]);
++        std::array<int, 4> pw{w[0], w[1], w[2], w[3]};
++        cfg.pin_weight = [this, pw](Context *ctx, const CellInfo *ci) -> int {
++            if (ci->type == id_SLICE_FFX)
++                return pw[1];
++            if (ci->type == id_CARRY4)
++                return pw[3];
++            if (ci->type == id_SLICE_LUTX)
++                return (get_tags(ci)->lut.is_memory || get_tags(ci)->lut.is_srl) ? pw[2] : pw[0];
++            return 1;
++        };
++    }
++    float macro_lut_scale = ctx->args.options.count("static-macro-lut-scale")
++                                    ? ctx->args.options.at("static-macro-lut-scale").as<float>()
++                                    : 1.0f;
++    cfg.get_cell_area_override = [this, macro_lut_scale](Context *ctx, const CellInfo *ci) -> std::optional<StaticRect> {
+         if (ci->type != id_SLICE_LUTX)
+             return {};
+         auto tags = get_tags(ci);
+         if (tags->lut.is_memory ||
+             (ci->cluster != ClusterId() && ctx->getClusterRootCell(ci->cluster)->type == id_CARRY4)) {
+             // macro LUTs use either a half or whole LUT, always
++            if (macro_lut_scale != 1.0f)
++                return {StaticRect(1.0f, macro_lut_scale * ((tags->lut.input_count == 6) ? 0.125f : 0.0625f))};
+             return {(tags->lut.input_count == 6) ? StaticRect(1.0f, 0.125f) : StaticRect(1.0f, 0.0625f)};
+         } else {
+             switch (tags->lut.input_count) { // sliding scale, smaller LUTs pack better

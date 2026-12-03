@@ -1,0 +1,525 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Finn Freas <finn.freas@gmail.com>
+Date: Mon, 23 Nov 2026 15:23:59 -0500
+Subject: [PATCH] xilinx: hold fix: opt-in bounded exact detour search (-o
+ hold-fix-search[=N])
+
+Opt-in: nothing changes unless -o hold-fix-search is given, and it acts only under -o hold-model -o hold-fix; with it
+off, placement, routing, FASM and the timing reports are those of 0053.
+
+- When the 0053 detour walk aimed at the guard band does not reach it or cannot be bound (the walk still goes first
+  and is kept as before when it does), a depth-first search looks for a loop-free path over free wires only (never a
+  wire any net holds, never one wire twice) from the old branch point or one of its ancestors on the net's tree to
+  the sink pin, inside the 0053 box. It is pruned by a free-wire Dijkstra bound of the delay still to come (delays as
+  the hold check counts them) and bounded to N expansions per window (default 20000). Windows: the guard target plus
+  20 ps, then the zero-slack target plus the same top, then up to the setup room the 0053 setup guard allows (arc
+  setup slack - WNS - 50 ps, as fast delay), capped at the guard target + 500 ps. A path that does not bind leaves the
+  pin to the 0053 steps (lower aims, then a buffer).
+- The search may use the wires up to 3 pips above the sink pin although they are input-mux wires of another tile: the
+  0053 filter judges by the sink wire's tile, which for a slice pin is the CLB tile, and so also barred the
+  interconnect input-mux wires that feed that very pin.
+- A RAMB36 address pin has two halves on the same net that the model times as one pin: with the search, a detour of
+  one half is kept as the pin's fix only if the other half takes one too, else the pin goes on to a buffer, which
+  moves both halves.
+- With the search, the fix ends with a table of the violations left by what the last pass did with them (log only).
+
+No chipdb change. Source: build/holdz/nextpnr branch holdx e6e2184a..a966680c on 8eb6a748, squashed
+(docs/wip/release-0054.md).
+---
+ himbaechel/uarch/xilinx/hold_fix.cc | 316 +++++++++++++++++++++++++++-
+ himbaechel/uarch/xilinx/xilinx.cc   |   3 +
+ 2 files changed, 317 insertions(+), 2 deletions(-)
+
+diff --git a/himbaechel/uarch/xilinx/hold_fix.cc b/himbaechel/uarch/xilinx/hold_fix.cc
+index 6b0bc551..97d2f975 100644
+--- a/himbaechel/uarch/xilinx/hold_fix.cc
++++ b/himbaechel/uarch/xilinx/hold_fix.cc
+@@ -27,6 +27,7 @@
+  */
+ 
+ #include <cctype>
++#include <map>
+ #include <queue>
+ 
+ #include "log.h"
+@@ -105,10 +106,22 @@ static void wire_xy(Context *ctx, WireId w, int &x, int &y)
+ 
+ 
+ 
++struct DetourSearchStats
++{
++    long expansions = 0;
++    int guard = 0, zero = 0, failed = 0;
++};
+ struct DetourLevels
+ {
+     delay_t zero_extra = 0;
+     delay_t overshoot = 0;
++
++    int search_budget = 0;
++
++    delay_t extra_max = 0;
++    DetourSearchStats *stats = nullptr;
++
++    std::string *why = nullptr;
+ };
+ enum class DetourResult
+ {
+@@ -137,6 +150,8 @@ static DetourResult detour_arc_levels(Context *ctx, NetInfo *net, WireId sink_wi
+ {
+     const bool verbose = lv != nullptr && getenv("HOLDFIX_VERBOSE") != nullptr;
+     auto why = [&](const char *reason) {
++        if (lv != nullptr && lv->why != nullptr)
++            *lv->why = reason;
+         if (verbose)
+             log_info("Hold-fix detour: %s -> %s: %s\n", ctx->nameOf(net), ctx->nameOfWire(sink_wire), reason);
+     };
+@@ -262,6 +277,8 @@ static DetourResult detour_arc_levels(Context *ctx, NetInfo *net, WireId sink_wi
+             log_info("Hold-fix detour: %s -> %s: sink unreachable from the branch %s in the box (%zu wires reach the "
+                      "sink, private branch %zu wires)\n",
+                      ctx->nameOf(net), ctx->nameOfWire(sink_wire), ctx->nameOfWire(branch), distT.size(), priv.size());
++        if (lv != nullptr && lv->why != nullptr)
++            *lv->why = "sink unreachable from the branch in the box";
+         return NO;
+     }
+ 
+@@ -376,6 +393,196 @@ static DetourResult detour_arc_levels(Context *ctx, NetInfo *net, WireId sink_wi
+     if (first.reached && first.acc >= target && bind_path(first.path))
+         return DetourResult::GUARD;
+ 
++
++
++
++
++
++    if (lv->search_budget > 0) {
++
++
++
++        pool<WireId> own_entry;
++        {
++            std::vector<WireId> frontier{sink_wire};
++            for (int depth = 0; depth < 3; depth++) {
++                std::vector<WireId> up_next;
++                for (WireId w : frontier)
++                    for (PipId up : ctx->getPipsUphill(w)) {
++                        WireId s = ctx->getPipSrcWire(up);
++                        if (own_entry.insert(s).second)
++                            up_next.push_back(s);
++                    }
++                frontier.swap(up_next);
++            }
++        }
++        auto usable_free = [&](WireId w) {
++            return ctx->getBoundWireNet(w) == nullptr && (own_entry.count(w) || !entry_wire_elsewhere(w)) &&
++                   in_box(w);
++        };
++        dict<WireId, delay_t> distF;
++        {
++            std::priority_queue<QE, std::vector<QE>, QCmp> pq;
++            distF[sink_wire] = 0;
++            pq.push({0, sink_wire});
++            while (!pq.empty()) {
++                QE e = pq.top();
++                pq.pop();
++                if (e.d > distF.at(e.w))
++                    continue;
++                for (PipId up : ctx->getPipsUphill(e.w)) {
++                    WireId s = ctx->getPipSrcWire(up);
++                    if (!usable_free(s) || !ctx->checkPipAvailForNet(up, net))
++                        continue;
++                    delay_t nd = e.d + hold_pip_delay(ctx, up, ratio);
++                    auto it = distF.find(s);
++                    if (it == distF.end() || nd < it->second) {
++                        distF[s] = nd;
++                        pq.push({nd, s});
++                    }
++                }
++            }
++        }
++
++        auto arrival = [&](WireId w) {
++            delay_t a = 0;
++            for (int guard = 0; guard < 100000; guard++) {
++                auto it = net->wires.find(w);
++                if (it == net->wires.end() || it->second.pip == PipId())
++                    break;
++                a += hold_pip_delay(ctx, it->second.pip, ratio);
++                w = ctx->getPipSrcWire(it->second.pip);
++            }
++            return a;
++        };
++        const delay_t base = arrival(branch);
++
++        std::vector<std::pair<WireId, delay_t>> roots;
++        {
++            WireId w = branch;
++            for (int guard = 0; guard < 100000; guard++) {
++                if (in_box(w))
++                    roots.push_back({w, arrival(w)});
++                auto it = net->wires.find(w);
++                if (it == net->wires.end() || it->second.pip == PipId())
++                    break;
++                w = ctx->getPipSrcWire(it->second.pip);
++            }
++        }
++        struct Child
++        {
++            PipId pip;
++            WireId w;
++            delay_t acc, lb;
++        };
++        auto children = [&](WireId at, delay_t acc, const pool<WireId> &onpath, delay_t lo, delay_t hi) {
++            std::vector<Child> ch;
++            for (PipId dh : ctx->getPipsDownhill(at)) {
++                WireId n = ctx->getPipDstWire(dh);
++                if (onpath.count(n) || !distF.count(n))
++                    continue;
++                if (n != sink_wire && !usable_free(n))
++                    continue;
++                if (!ctx->checkPipAvailForNet(dh, net))
++                    continue;
++                delay_t a = acc + hold_pip_delay(ctx, dh, ratio);
++                delay_t lb = a + distF.at(n);
++                if (lb > hi)
++                    continue;
++                ch.push_back({dh, n, a, lb});
++            }
++
++
++            std::stable_sort(ch.begin(), ch.end(), [lo](const Child &x, const Child &y) {
++                const bool xr = x.lb >= lo, yr = y.lb >= lo;
++                if (xr != yr)
++                    return xr;
++                return xr ? x.lb < y.lb : x.lb > y.lb;
++            });
++            return ch;
++        };
++        int expansions = 0;
++        auto dfs = [&](delay_t lo, delay_t hi, std::vector<PipId> &found) {
++            int budget = lv->search_budget;
++            struct Frame
++            {
++                WireId w;
++                delay_t acc;
++                std::vector<Child> ch;
++                size_t next;
++            };
++            for (auto &root : roots) {
++                pool<WireId> onpath;
++                onpath.insert(root.first);
++                std::vector<Frame> st;
++                std::vector<PipId> path;
++                st.push_back({root.first, root.second, children(root.first, root.second, onpath, lo, hi), 0});
++                while (!st.empty()) {
++                    if (budget <= 0)
++                        return false;
++                    Frame &f = st.back();
++                    if (f.next >= f.ch.size()) {
++                        onpath.erase(f.w);
++                        st.pop_back();
++                        if (!path.empty())
++                            path.pop_back();
++                        continue;
++                    }
++                    const Child c = f.ch[f.next++];
++                    budget--;
++                    expansions++;
++                    if (c.w == sink_wire) {
++                        if (c.acc >= lo && c.acc <= hi) {
++                            found = path;
++                            found.push_back(c.pip);
++                            return true;
++                        }
++                        continue;
++                    }
++                    onpath.insert(c.w);
++                    path.push_back(c.pip);
++                    std::vector<Child> next_ch = children(c.w, c.acc, onpath, lo, hi);
++                    st.push_back({c.w, c.acc, std::move(next_ch), 0});
++                }
++            }
++            return false;
++        };
++        const delay_t hi = base + target + lv->overshoot;
++        const delay_t t_zero_x = std::min(target, branch_delay + lv->zero_extra);
++        std::vector<PipId> found;
++        DetourResult got = NO;
++        if (distF.count(sink_wire)) {
++            if (dfs(base + target, hi, found))
++                got = DetourResult::GUARD;
++            else if (t_zero_x < target && dfs(base + t_zero_x, hi, found))
++                got = DetourResult::ZERO;
++
++
++            const delay_t hi_wide = base + branch_delay + std::min(lv->extra_max, extra_delay + 500);
++            if (got == NO && hi_wide > hi && dfs(base + target, hi_wide, found))
++                got = DetourResult::GUARD;
++        }
++        if (lv->stats)
++            lv->stats->expansions += expansions;
++        if (got != NO && bind_path(found)) {
++            if (lv->stats)
++                (got == DetourResult::GUARD ? lv->stats->guard : lv->stats->zero)++;
++            if (verbose)
++                log_info("Hold-fix detour: %s -> %s: search kept %s, %zu pips, %d expansions\n", ctx->nameOf(net),
++                         ctx->nameOfWire(sink_wire), got == DetourResult::GUARD ? "guard" : "zero", found.size(),
++                         expansions);
++            return got;
++        }
++        if (lv->stats)
++            lv->stats->failed++;
++        if (lv->why != nullptr)
++            *lv->why = got == NO ? "search: no free loop-free path in the window" : "search: path did not bind";
++        if (verbose)
++            log_info("Hold-fix detour: %s -> %s: search found %s (%d expansions, %zu roots)\n", ctx->nameOf(net),
++                     ctx->nameOfWire(sink_wire), got == NO ? "nothing" : "a path that did not bind", expansions,
++                     roots.size());
++    }
++
+ 
+     const delay_t t_zero = std::min(target, branch_delay + lv->zero_extra);
+     std::vector<Walk> cands;
+@@ -540,6 +747,23 @@ void XilinxImpl::fixup_hold()
+         }
+     }
+ 
++
++    int search_budget = 0;
++    if (args.options.count("hold-fix-search")) {
++        search_budget = 20000;
++        std::string v = args.options["hold-fix-search"].as<std::string>();
++        if (!v.empty()) {
++            try {
++                search_budget = std::max(0, std::stoi(v));
++            } catch (...) {
++                search_budget = 20000;
++            }
++        }
++        if (!hold_model_hook.adjust)
++            log_warning("Hold-fix: -o hold-fix-search acts only under -o hold-model.\n");
++    }
++    DetourSearchStats search_stats;
++
+     double detour_max_ns = DEFAULT_DETOUR_MAX_NS;
+     if (args.options.count("hold-detour-max"))
+         detour_max_ns = args.options["hold-detour-max"].as<double>();
+@@ -591,6 +815,15 @@ void XilinxImpl::fixup_hold()
+     const delay_t wns_before = report_wns ? setup_wns() : 0;
+ 
+     int total_buffers = 0, total_detours = 0, total_short_zero = 0;
++
++
++    dict<std::string, std::string> why_ep, why_tgt;
++    auto endpoint_key = [this](const CriticalPath &cp) {
++        for (auto it = cp.segments.rbegin(); it != cp.segments.rend(); ++it)
++            if (it->type == CriticalPath::Segment::Type::ROUTING && it->to.first != IdString())
++                return it->to.first.str(ctx) + "/" + hold_pin_key(it->to.second.str(ctx));
++        return std::string("?");
++    };
+     for (int pass = 0; pass < max_passes; pass++) {
+         const auto &violations = ctx->timing_result.min_delay_violations;
+         if (violations.empty()) {
+@@ -606,6 +839,7 @@ void XilinxImpl::fixup_hold()
+         {
+             IdString net, sink_cell, sink_port;
+             delay_t extra;
++            delay_t extra_max = 0;
+         };
+         std::vector<Target> targets;
+         pool<std::string> seen;
+@@ -626,6 +860,9 @@ void XilinxImpl::fixup_hold()
+         for (const auto &cp : violations) {
+             const CriticalPath::Segment *last_routing = nullptr;
+             delay_t sum = 0;
++            delay_t extra_max = 0;
++            const std::string ek = endpoint_key(cp);
++            why_ep[ek] = "not taken";
+             for (const auto &seg : cp.segments)
+                 sum += seg.delay;
+             if (!model) {
+@@ -664,25 +901,31 @@ void XilinxImpl::fixup_hold()
+                     const delay_t added = deficit <= detour_max && r > 0.05 ? delay_t(deficit / r) : 900;
+                     if (best - added < wns + 50) {
+                         guarded++;
++                        why_ep[ek] = "setup guard (every arc would become setup critical)";
+                         continue;
+                     }
++                    extra_max = r > 0.05 ? delay_t(double(best - wns - 50) * r) : 0;
+                 }
+             }
+-            if (!last_routing)
++            if (!last_routing) {
++                why_ep[ek] = "no arc outside one site on the path";
+                 continue;
++            }
+ 
+ 
+             if (sum <= -hold_unmodelled / 2) {
+                 unmodelled++;
++                why_ep[ek] = "hold not modelled (another clock buffer / clock / die)";
+                 continue;
+             }
+ 
+             std::string key = last_routing->to.first.str(ctx) + "/" + hold_pin_key(last_routing->to.second.str(ctx));
++            why_ep[ek] = "tgt:" + key;
+             if (seen.count(key))
+                 continue;
+             seen.insert(key);
+             delay_t extra = (sum < 0 ? -sum : delay_t(0)) + detour_margin;
+-            targets.push_back({last_routing->net, last_routing->to.first, last_routing->to.second, extra});
++            targets.push_back({last_routing->net, last_routing->to.first, last_routing->to.second, extra, extra_max});
+         }
+         if (unmodelled > 0 && pass == 0)
+             log_warning("Hold-fix: %d hold check(s) the hold model cannot bound, left as violations.\n", unmodelled);
+@@ -710,7 +953,9 @@ void XilinxImpl::fixup_hold()
+             bool stale_report = sink->getPort(t.sink_port) != net; // report vs current netlist
+             if (stale_report)
+                 continue;
++            const std::string tkey = t.sink_cell.str(ctx) + "/" + hold_pin_key(t.sink_port.str(ctx));
+             bool small_enough_to_detour = t.extra <= detour_max;
++            why_tgt[tkey] = small_enough_to_detour ? "detour: none kept" : "deficit above the detour limit";
+             if (small_enough_to_detour) {
+                 PortRef pr;
+                 pr.cell = sink;
+@@ -734,11 +979,48 @@ void XilinxImpl::fixup_hold()
+                     DetourLevels lv;
+                     lv.zero_extra = std::max(t.extra - hold_model_hook.guard, delay_t(10));
+                     lv.overshoot = detour_margin;
++                    lv.search_budget = search_budget;
++                    lv.extra_max = t.extra_max;
++                    lv.stats = &search_stats;
++                    std::string dwhy;
++                    lv.why = &dwhy;
+                     const DetourResult r = detour_arc_levels(ctx, net, sink_wire, t.extra, ratio, &lv);
++
++
++
++                    bool partner_failed = false;
++                    if (search_budget > 0 && r != DetourResult::NONE) {
++                        const std::string pk = hold_pin_key(t.sink_port.str(ctx));
++                        std::vector<PortRef> partners;
++                        for (auto &u : net->users)
++                            if (u.cell == sink && u.port != t.sink_port && hold_pin_key(u.port.str(ctx)) == pk)
++                                partners.push_back(u);
++                        for (auto &u : partners) {
++                            const WireId w2 = ctx->getNetinfoSinkWire(net, u, 0);
++                            if (w2 == WireId() || w2 == sink_wire)
++                                continue;
++                            const double ratio2 = double(hold_model_hook.route_min(net, u, 1000) -
++                                                         hold_model_hook.route_min(net, u, 500)) /
++                                                  500.0;
++                            std::string dwhy2;
++                            DetourLevels lv2 = lv;
++                            lv2.why = &dwhy2;
++                            if (detour_arc_levels(ctx, net, w2, t.extra, ratio2, &lv2) == DetourResult::NONE)
++                                partner_failed = true;
++                        }
++                    }
++                    if (partner_failed) {
++                        why_tgt[tkey] = "RAMB36 half detoured, the other half not (went on to a buffer)";
++                        ft.push_back(t);
++                        continue;
++                    }
+                     if (r == DetourResult::GUARD) {
++                        why_tgt[tkey] = "detour to the guard made (short again after re-timing)";
+                         detoured++;
+                         continue;
+                     }
++                    why_tgt[tkey] = r == DetourResult::ZERO ? std::string("detour kept short of the guard (zero level)")
++                                                            : "detour: " + (dwhy.empty() ? std::string("none kept") : dwhy);
+                     if (r != DetourResult::NONE) {
+                         short_zero++;
+ 
+@@ -764,6 +1046,7 @@ void XilinxImpl::fixup_hold()
+             CellInfo *buf;
+             IdString sink_cell;
+             Loc origin;
++            std::string key;
+         };
+         std::vector<Pending> pending;
+         pool<IdString> touched_nets;
+@@ -788,7 +1071,9 @@ void XilinxImpl::fixup_hold()
+ 
+ 
+             const bool lutram_sink = sink->type == id_SLICE_LUTX && sink->getPort(id_CLK) != nullptr;
++            const std::string bkey = t.sink_cell.str(ctx) + "/" + hold_pin_key(t.sink_port.str(ctx));
+             if (hold_model_hook.route_min && lutram_sink) {
++                why_tgt[bkey] = "LUT-RAM pin, no buffer; " + why_tgt[bkey];
+                 lutram_left++;
+                 continue;
+             }
+@@ -869,11 +1154,14 @@ void XilinxImpl::fixup_hold()
+                 buf->disconnectPort(id_O6);
+                 ctx->cells.erase(buf->name);
+                 erase_net(buf_out);
++                why_tgt[bkey] = "no output mux free in the source slice for a buffer";
+                 no_exit++;
+                 continue;
+             }
+ 
++            why_tgt[bkey] = "buffered (short again after re-timing)";
+             pending.push_back({buf, t.sink_cell, ctx->getBelLocation(sink->bel)});
++            pending.back().key = bkey;
+             touched_nets.insert(net->name);
+             total_buffers++;
+         }
+@@ -896,6 +1184,7 @@ void XilinxImpl::fixup_hold()
+                     continue;
+                 }
+                 failed++;
++                why_tgt[p.key] = "no free LUT bel nearby for a buffer";
+                 // reconnect the sink to the original input net, drop the buffer
+                 NetInfo *orig = p.buf->getPort(id_A1);
+                 NetInfo *buf_out = p.buf->getPort(id_O6);
+@@ -1047,6 +1336,9 @@ void XilinxImpl::fixup_hold()
+         timing_analysis(ctx, false /*histogram*/, true /*fmax*/, false /*path*/, true /*warn_on_failure*/,
+                         true /*update_results*/);
+     }
++    if (search_budget > 0)
++        log_info("Hold-fix: detour search kept %d at the guard, %d at zero slack, found none for %d (%ld expansions).\n",
++                 search_stats.guard, search_stats.zero, search_stats.failed, search_stats.expansions);
+     if (report_wns) {
+         const delay_t wns_after = setup_wns();
+         auto ns = [this](delay_t d) {
+@@ -1059,6 +1351,26 @@ void XilinxImpl::fixup_hold()
+     }
+ 
+     const size_t left = ctx->timing_result.min_delay_violations.size();
++    if (search_budget > 0 && left > 0) {
++        std::map<std::string, int> cls;
++        for (const auto &cp : ctx->timing_result.min_delay_violations) {
++            const std::string ek = endpoint_key(cp);
++            std::string r = "appeared after the last pass";
++            auto it = why_ep.find(ek);
++            if (it != why_ep.end()) {
++                r = it->second;
++                if (r.rfind("tgt:", 0) == 0) {
++                    const std::string tk = r.substr(4);
++                    auto jt = why_tgt.find(tk);
++                    r = jt != why_tgt.end() ? jt->second : "target not reached in the pass";
++                }
++            }
++            cls[r]++;
++        }
++        log_info("Hold-fix: the %zu violation(s) left, by what the last pass that took them did:\n", left);
++        for (auto &c : cls)
++            log_info("Hold-fix left:   %5d  %s\n", c.second, c.first.c_str());
++    }
+     log_info("Hold-fix verdict: %zu hold violation(s) remain.\n", left);
+ 
+ 
+diff --git a/himbaechel/uarch/xilinx/xilinx.cc b/himbaechel/uarch/xilinx/xilinx.cc
+index 002d2c74..6208f867 100644
+--- a/himbaechel/uarch/xilinx/xilinx.cc
++++ b/himbaechel/uarch/xilinx/xilinx.cc
+@@ -102,6 +102,9 @@ po::options_description XilinxImpl::getUArchOptions()
+     specific.add_options()("hold-fix", po::value<std::string>()->implicit_value(""),
+                            "after routing, fix hold-time (min-delay) violations: small deficits by a routing "
+                            "detour, larger ones by a feedthrough LUT; optional value sets the max passes (default 8)");
++    specific.add_options()("hold-fix-search", po::value<std::string>()->implicit_value(""),
++                           "[N]: under -o hold-model -o hold-fix, before the lower aims a bounded exact search for a "
++                           "loop-free detour over free wires (N expansions per aim, default 20000)");
+     specific.add_options()("lut6-first", "after placement, move a LUT alone on a 5LUT to its 6LUT and a flip-flop alone on "
+                            "an x5FF to its xFF where the tile stays legal (their outputs then avoid the slower xMUX pin)");
+     specific.add_options()("crit-bel-repair", po::value<std::string>()->implicit_value(""),

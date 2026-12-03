@@ -12,6 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import place_bench as pb
 import place_compare as pc
 import place_shape as ps
+import exact_mode
 
 OUT = Path("/mnt/c/Users/finnf/open-dfx-xc7-vivado/build/exact_sa")
 OTHER = Path("/mnt/c/Users/finnf/open-dfx-xc7-vivado/build/exact")
@@ -27,6 +28,7 @@ def vivado(d, v, s, grid, k=100):
     if not (o / "status.txt").exists() and (OTHER / name(d, v, s) / "status.txt").exists():
         o = OTHER / name(d, v, s)
     st = o / "status.txt"
+    exact_mode.seen(o)
     if not st.exists() or not st.read_text().startswith("rc 0"):
         return None
     sl = dict(l.split(None, 1) for l in (o / "slack.txt").read_text().splitlines() if " " in l)

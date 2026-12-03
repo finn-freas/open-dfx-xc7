@@ -1,7 +1,9 @@
 # WIP: Vivado-calibrated arc delay table (`-o dtab`) -- state file
 
-Owner: the delay-table agent (resumed 2026-11-10 after the hard stop). Lever 1 of
-docs/wip/placement-research-2026-11.txt. Updated at every milestone; the resume commands are at the end.
+Owner: the delay-table agent (resumed 2026-11-10 after the hard stop). The idea is the delay lookup table filled from
+routed data of Marquardt, Betz, Rose, "Timing-Driven Placement for FPGAs" (FPGA 2000), calibrated against the vendor
+router as AMF-Placer 2.0 does (Liang et al., IEEE TCAD 2024). Updated at every milestone; the resume commands are at
+the end.
 
 ## What it is
 An arc delay table fitted on Vivado's routed net delays, used instead of the linear `static-delay=816,40,40,18,18`
@@ -50,6 +52,13 @@ estimate by the static global placer's timing update and by sa-refine. All opt-i
    run (cb2_dt rv_soc s1 was in the router when killed). **No Vivado-timed result of any dtab variant existed.**
 
 ## Table accuracy (Vivado's routed net delay, SLOW_MAX; error = model - Vivado)
+**Which import the data comes from:** training and held-out arcs are from the exact import WITH the LUT pin locks
+(flow/exact_src.py, nextpnr's LUT input pins locked; Vivado only routes), all but the 3 `vref` runs (Vivado's own
+placement and pins, held-out only). The packing agent found (docs/wip/packing-decomposition.md) that those locks cost
+5-16 % Fmax, so the table has the pin-lock penalty in it. Measured: on the `vref` arcs (32125 arcs, free pins) the
+table is pessimistic by +63 ps per arc overall, +79 ps between tiles, +81 ps for routed same-slice LUT inputs, +106 ps
+at distance 1-2 (mean |error| 213 ps, r 0.90, still better than static 408 / 0.69). A table for a flow without the
+locks must be refitted on lock-free imports (`pk_mix.py --tags nfree` sources); none of that data existed in volume.
 Held-out seed 3 + vref, 184 runs. Cell = mean error / mean |error| ps / Pearson r.
 
 | arc class | n | Vivado mean ps | static 816,40,40,18,18 | sa-refine 313+1.235*matrix | table (t_mean) | table + fanout (t_fo) |
@@ -113,13 +122,152 @@ gives those arcs the fast wires. Bench variant `cb2_dtc` uses t_fo_c200.
 ## Bench (exact import, Vivado timer) -- RUNNING
 Yardstick: Vivado 2025.2 timer (`wns_noicap` of slack.txt, Fmax = 1000 / (5 - WNS) MHz) on the exact import of our
 placement (flow/exact_src.py + vivado/build_rte.tcl "fixed" mode, Vivado only routes), same seed against `ua_dxy`.
-Results table: filled in below when runs finish (`python3 flow/dtab/dt_table.py`).
+All numbers below are with the LUT pin locks (the standard exact import); they are valid as variant-vs-control.
+Table: `python3 flow/dtab/dt_table.py cb2_dt cb2_dtnf cb2_dt_tw20ce4 cb2_dt_tw10 cb2_dt_tw20`.
+
+State 2026-11-10 14:53 (Fmax MHz seeds 1 / 2 / 3; % = mean of variant / ua_dxy same seed - 1; "-" = not timed yet):
+
+| variant | rv_soc | bram | rv_big | rv_mul | mean % (t) | runs |
+|---|---|---|---|---|---|---|
+| ua_dxy (control = cb_all2) | 115.2 / 109.4 / 112.2 | 149.1 / 150.3 / 142.2 | 88.9 / 98.4 / 105.6 | 124.8 / 113.9 / 114.7 | | |
+| cb2_dt (table + fanout term) | 115.5 / 119.8 / 125.4 (+7.2 %) | 140.9 / 151.8 / 152.7 (+1.0 %) | 93.1 / 94.1 / 101.1 (-1.3 %) | 109.1 / 112.8 / 115.5 (-4.3 %) | +0.6 (0.3) | 12 of 12 |
+| cb2_dtnf (table, no fanout term) | 116.4 / 118.0 / 114.7 (+3.7 %) | 144.9 / 146.6 / 149.2 (-0.1 %) | 92.0 / 92.6 / 93.9 (-4.5 %) | 116.0 / 98.6 / 114.5 (-6.9 %) | -1.9 (-1.0) | 12 of 12 |
+| cb2_dt_tw20ce4 (W 20, E 4), state 15:38 | 110.4 / 107.4 / - (-3.1 %) | 150.5 / 147.4 / - (-0.5 %) | 99.4 / 97.8 / - (+5.6 %) | 112.0 / - / - (-10.2 %) | -0.9 (-0.3) | 7 of 12 |
+| cb2_dt_tw10 (W 10) | 96.0 (-16.7 %) | 147.9 (-0.8 %) | 102.2 (+15.0 %) | 113.6 (-9.0 %) | -2.9 (-0.4) | 4 of 12 |
+| cb2_dt_tw20 (W 20) | - | - | - | - | - | 0 of 12 |
+
+Reading of the complete row (cb2_dt, 12 runs):
+- **The table alone is neutral in the mean (+0.6 %, t 0.3) and has the old signature**: rv_soc gains (+0.3 / +9.5 /
+  +11.8 %, to 81 % of Vivado's own placement), rv_mul loses (-12.6 / -1.0 / +0.7 %), rv_big -1.3 %, bram +1.0 %.
+  Per seed the spread (-12.6 .. +11.8 %) is as large as the control's seed spread, so only the rv_soc gain is
+  likely real (2 of 3 seeds, and its worst path changes, below).
+- What changes on rv_soc: the control's worst Vivado path is always the fanout-29 operand register -> carry chains
+  path (slice$10967/C -> slice$10845/S, net delay 5.1-5.3 ns). With the table + fanout term the worst path becomes a
+  block-RAM output path or a CE path in all 3 seeds: the fanout term makes the placer see that path as critical and
+  shorten it. Without the fanout term (cb2_dtnf s1) it stays the operand path.
+- rv_mul: the worst path stays the operand register -> two carry chains path in dt s1, dtnf s1, tw20ce4 s1, tw10 s1,
+  with more net delay than the control (5.0-5.5 ns against 4.4 ns in ua_dxy s1). A more accurate estimate of that path
+  does not give the placer a way to shorten it (one register, ~28 sinks along two chains).
+- The timing weights that failed with the linear model fail the same way with the table (seed 1): tw10 rv_soc
+  -16.7 %, rv_mul -9.0 %; tw20ce4 rv_soc -4.2 %, rv_mul -10.2 %. The hypothesis "the wrong delay model is why the
+  timing pull hurts rv_mul" is not supported so far: rv_mul loses with the calibrated model too, and now rv_soc
+  loses as well under the stronger pull.
+- cb2_dtnf complete (12 runs): -1.9 % (t -1.0), rv_big -4.5 %, rv_mul -6.9 %. The fanout term is the useful part of
+  the table (dt +0.6 against dtnf -1.9); the (dx, dy) + crossing part alone does not help.
+
+### Without the LUT pin locks (lock-free exact import, seed 1 only)
+`pk_mix.py DESIGN 1 --variant cb2_dt --tags nfree --prefix dt` against the packing agent's control `pknfree`
+(same thing for ua_dxy); Vivado timer, Vivado's router picks the LUT pins. Show: `bash build/dtab/s_nfree_show.sh`.
+
+| design | ua_dxy lock-free | cb2_dt lock-free | % | share of Vivado's own placement: control -> cb2_dt |
+|---|---|---|---|---|
+| rv_soc | 133.3 | 132.9 | -0.3 | 90 -> 89 % |
+| bram | 157.7 | 148.5 | -5.8 | 96 -> 90 % |
+| rv_big | 100.8 | 106.1 | +5.3 | 91 -> 96 % |
+| rv_mul | 130.9 | 128.3 | -2.0 | 82 -> 81 % |
+
+Mean -0.7 % (one seed): the same picture as with the locks at seed 1 (+0.3 / -5.5 / +4.7 / -12.6), neutral.
+
+## Per-arc timing terms on top of the table (`-o arc-adapt`, 2026-11-10 15:20)
+Tried because the table alone is neutral. In the worktree (common/place/placer_static.{cc,h}, xilinx.cc), opt-in:
+`-o arc-adapt=RATIO[,START[,ALPHA,BETA,PCT,MOM,CLAMP]]` (defaults 0.5, 0.3, 0.9, 3, 0.3, 0.5, 0.002). It reuses the
+existing 2-pin arc term of the static placer (`--placer-static-arc-ratio`: tanh-smoothed |x_d - x_s| per arc, scaled to
+RATIO of the wirelength gradient, ramped 0.1 per timing update, active once the logic overlap is below START) with
+new weights:
+- negative-slack arcs only (table-estimated slack), weight (1 - s/T)^max(ALPHA, BETA * s / s_thr), T = clock period,
+  s_thr = slack at quantile PCT of the negative arcs: the adaptive exponent of AMF-Placer 2.0 (Liang et al., TCAD 2024);
+- s clamped at quantile CLAMP (0.2 %) of the negative arcs so the ICAPE2 paths do not take all the weight; weights
+  normalised to 1 at the clamp;
+- momentum MOM over the timing updates (every 10 iterations), as DREAMPlace 4.0 (Liao et al., DATE 2022) smooths
+  net weights; an arc that turns positive decays instead of vanishing.
+The damper against wirelength loss is the RATIO cap. Not done: the arcs in the preconditioner.
+No-op: the rebuilt binary without the option reproduces cb2_dt rv_soc s1 (FASM identical) and ua_dxy rv_soc / rv_mul
+s1 (flow/dtab/noop.py: only the version line differs).
+A first version read the slack of unconstrained ports as -2147 s (largest delay_t cast to float and back), which
+zeroed every weight; those runs were deleted before any reached Vivado.
+Variants (START 0.5 = about the last 120 of ~480 iterations, 9-13 timing updates; 2200-2800 negative arcs):
+`cb2_dtap` = cb2_dt + `-o arc-adapt=0.5,0.5` (net weights W 5 kept), `cb2_dtap0` = the same with
+`--placer-static-timingweight 0` (arcs instead of net weights). nextpnr runs done for seeds 1-3.
+
+Trap found on the way: flow/xroute.py caches an export in build/exact/src/<name>, so re-running a variant under the
+same name and calling exact_src.py again hands Vivado the OLD placement. The first 13 Vivado results of cb2_dtap* were
+of the zero-weight runs (9 of them equal to cb2_dt to 0.1 MHz, which also shows the yardstick is reproducible); they
+are moved to C:\...\build\exact_stale_dtap. To redo a variant: build/dtab/s_redo_ap.sh (removes build/exact/src,
+npr, claims, designs/exact and the result directories, re-exports, checks place.txt differs).
+
+Result, Vivado timer, exact import with pin locks, state 17:03 (Fmax seeds 1 / 2 / 3, % vs ua_dxy same seed):
+
+| variant | rv_soc | bram | rv_big | rv_mul | mean % (t) | runs |
+|---|---|---|---|---|---|---|
+| cb2_dt (for reference) | 115.5 / 119.8 / 125.4 (+7.2 %) | 140.9 / 151.8 / 152.7 (+1.0 %) | 93.1 / 94.1 / 101.1 (-1.3 %) | 109.1 / 112.8 / 115.5 (-4.3 %) | +0.6 (0.3) | 12 |
+| cb2_dtap (arcs + net weights) | 114.9 / 115.3 / 114.2 (+2.3 %) | 150.0 / 146.1 / 150.4 (+1.2 %) | 102.6 / 100.3 / 101.8 (+4.6 %) | 113.9 / 113.3 / 121.1 (-1.2 %) | +1.7 (1.0) | 12 |
+
+- Best row of this workstream and the first without a large loser, but not a proven gain: t 1.0, and rv_mul is
+  -8.7 / -0.5 / +5.6 % per seed. The seed spread is much smaller than the control's on rv_soc (114-115 against 109-115)
+  and rv_big (100-103 against 89-106). Share of Vivado's own placement (with locks): 77 / 91 / 92 / 73 %.
+- **Seeds 4-6 did not confirm it** (the control has seeds 1-6; stopped at 9 of 12 runs, Vivado timer):
+
+| cb2_dtap | rv_soc | bram | rv_big | rv_mul | mean % (t) | runs |
+|---|---|---|---|---|---|---|
+| ua_dxy seeds 4 / 5 / 6 | 122.4 / 117.8 / 119.2 | 146.3 / 148.3 / 148.9 | 96.8 / 90.0 / 105.2 | 107.8 / 122.8 / 121.0 | | |
+| cb2_dtap seeds 4 / 5 / 6 | 110.2 / 110.2 / 113.1 (-7.2 %) | 146.2 / 149.2 / - (+0.3 %) | 102.5 / 85.6 / - (+0.4 %) | 98.2 / 115.1 / - (-7.6 %) | -3.9 (-2.3) | 9 |
+| cb2_dtap seeds 1-6 | -2.5 % | +0.8 % | +2.9 % | -3.8 % | -0.7 (-0.5) | 21 |
+
+  The +1.7 % of seeds 1-3 was seed luck of the control (rv_soc control 109-115 on seeds 1-3, 118-122 on 4-6). What
+  the arc terms do reproducibly is narrow rv_soc to 110-115 MHz on all six seeds, below the control's better seeds.
+- cb2_dtap0 (arcs instead of net weights), 6 of 12 runs: rv_soc 119.3 / 109.2, bram 148.3 / 149.5, rv_big 99.1 (s1),
+  rv_mul 105.4 (s1, -15.6 %); mean -0.3 % (t -0.1). Not continued.
+
+## VERDICT (2026-11-10 evening): not adopted
+Rule: adopt as an opt-in option with a patch in install/patches/nextpnr only on a consistent exact-import gain with
+no design losing. Vivado timer, exact import with pin locks, % vs ua_dxy (= cb_all2, same binary with the table off)
+on the same seed:
+
+| variant | rv_soc | bram | rv_big | rv_mul | mean % (t) | runs |
+|---|---|---|---|---|---|---|
+| cb2_dt (table + fanout term in global placer and sa-refine) | +7.2 | +1.0 | -1.3 | -4.3 | +0.6 (0.3) | 12 |
+| cb2_dtnf (no fanout term) | +3.7 | -0.1 | -4.5 | -6.9 | -1.9 (-1.0) | 12 |
+| cb2_dt_tw20ce4 (W 20, E 4 on the table) | -1.7 (3 seeds) | +1.4 (3) | +5.6 (2) | -5.8 (2) | -0.1 (-0.1) | 10 |
+| cb2_dt_tw10 (W 10 on the table) | -16.7 (s1) | -0.8 (s1) | +15.0 (s1) | -9.0 (s1) | -2.9 (-0.4) | 4 |
+| cb2_dtap (per-arc adaptive terms + table), seeds 1-6 | -2.5 | +0.8 | +2.9 | -3.8 | -0.7 (-0.5) | 21 |
+| cb2_dtap0 (arcs instead of net weights) | +1.6 (2) | -0.6 (2) | +11.4 (s1) | -15.6 (s1) | -0.3 (-0.1) | 6 |
+
+- No variant is a consistent gain; rv_mul loses in every one. No patch was added to install/patches/nextpnr; the
+  code stays as docs/drafts/nextpnr-delay-table.patch (worktree build/src/nextpnr-dtab) and is a no-op when off.
+- The table itself is a better delay model than the linear one (mean |error| between tiles 332 -> 277 ps, no bias on
+  long / column-crossing / high-fanout arcs, path-level error 18.9 -> 9.7 %), and that did not turn into Fmax. Like
+  route calibration, the carry DI arcs and the fanout-aware arc delay before it: placement quality here is not
+  limited by the accuracy of the placer's delay estimate.
+- The hypothesis that the timing-weight settings failed because of the delay model is not supported on these designs:
+  with the table they fail the same way (rv_mul -6..-10 %), and per-arc / adaptive-exponent / momentum weighting
+  does not change that.
+- Only reproducible effect: with the fanout term rv_soc's worst Vivado path stops being the fanout-29 operand
+  register path (3 of 3 seeds, +7.2 %); the same term costs rv_mul, where that register cannot be placed near its
+  sinks at all. That points again at replication (the replication agent's work), not at the model.
+- Worth keeping from this work: the dataset + fit + measure scripts (flow/dtab) as the way to score any placer delay
+  model against Vivado; `-o dtab-eval`; the finding that the calibration data carries the LUT pin-lock penalty
+  (+63 ps per arc on free-pin placements), so a refit on lock-free imports is the first step if the table is revisited.
+
+## Unfinished (stopped on purpose; 31 Vivado runs not timed)
+nextpnr runs and exact sources exist for all of them; names in build/dtab/q_dt.txt without a result:
+cb2_dtap s6 (bram, rv_big, rv_mul), cb2_dtap0 s2 (rv_big, rv_mul) and s3 (all 4), cb2_dt_tw20ce4 s3 (rv_big, rv_mul),
+cb2_dt_tw10 s2-s3 (8), cb2_dt_tw20 s1-s3 (12). Defined but never run: cb2_dtgp, cb2_dtsa, cb2_dtc. None of them can
+change the verdict (every completed row has a losing design). To finish them anyway:
+`rm -f build/dtab/STOP; TAG=dt setsid nohup bash flow/dtab/dt_viv.sh 1 > build/dtab/dt_viv_1.out 2>&1 &`
+then `python3 flow/dtab/dt_table.py cb2_dtap0 cb2_dt_tw20ce4 cb2_dt_tw10 cb2_dt_tw20`.
+flow/place_bench.py is NOT committed by this agent: its uncommitted diff also holds the replication agent's
+`split` / `split2` hunk. My hunks: the `"dtab"` binary line and the three blocks of `cb2_dt*` variants.
+Final state 2026-11-10 20:32: nothing of this workstream is running; build/dtab/STOP is present.
 
 ## Log
 - 2026-11-10 11:50 resumed. Scripts rescued to flow/dtab/. No-op re-checked. Started the bench: producer
   flow/dtab/dt_run.sh (V = cb2_dt cb2_dtnf cb2_dt_tw10 cb2_dt_tw20ce4 cb2_dt_tw20, seeds 1-3, 4 designs, nextpnr one at a
   time) + 2 Vivado workers flow/dtab/dt_viv.sh (each run takes a vivado_slot.sh lock). Leave-one-design-out fits
   started (flow/dtab/lodo.sh).
+- 12:50 interim, seed 1 only (Vivado timer, % vs ua_dxy s1): cb2_dt rv_soc +0.3, bram -5.5, rv_big +4.7, rv_mul -12.6;
+  cb2_dtnf +1.0 / -2.8 / +3.5 / -7.1; cb2_dt_tw10 -16.7 / -0.8 / +15.0 / -9.0. Vivado slots are shared with two other
+  agents (about one of my runs per 4 min); each of my runs is its own rte_dump_vivado.sh process, so it sources the
+  current vivado_slot.sh (45 s release gap). Extra variants defined, not run: cb2_dtgp, cb2_dtsa, cb2_dtc.
 
 ## Resume commands
 ```

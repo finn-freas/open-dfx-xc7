@@ -1,0 +1,1117 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Finn Freas <finn.freas@gmail.com>
+Date: Tue, 24 Nov 2026 11:12:03 -0500
+Subject: [PATCH] xilinx: clock-crossing checks (buffer paths, I/O-logic
+ launches, declared-asynchronous crossings, MMCM / PLL derived clocks), XDC
+ reader query forms, hold model exempts declared-asynchronous startpoints
+
+Squash of these commits (build/rel56 rehearsal, source branch batch55r / dfxfix54):
+- 6af32169 timing: hold model clock terms include the clock-pin route delays the analyser adds with clock skew, for related and unrelated pairs alike
+- c0b2ca13 xilinx: clock crossing check: another buffer path (MMCM>BUFG against BUFG) counts as another buffer type; a crossing nextpnr does not time at all also fails under hold-fix
+- 203118a3 xilinx: clock crossing check sees I/O-logic input registers (ILOGIC / ISERDES) as launches from their clock
+- d913d385 xilinx: clock crossing check lists crossings the design declares asynchronous apart and never fails them
+- 7f4a28df xilinx: default-on warning for register paths between a clock and a clock derived from it through an MMCM / PLL
+- a89655f3 xilinx: hold model: startpoints of a crossing the design declares asynchronous take no part in an endpoint hold check
+- d7dd72fe xilinx: XDC reader takes get_clocks -of [get_nets], attribute -filter terms and get_pins -of_objects
+- a87ce01b xilinx: crossing checks: exempt endpoints counted and printed; the MMCM / PLL warning names the measured part
+- aaf83ea3 xilinx: the default-on crossing warning also covers related clocks through different plain buffers of one source
+- ebc21b23 xilinx: XDC reader: a nested [query] stays one word, -quiet on path exceptions, attribute filters see a register's reg
+- 3ac92845 xilinx: hold model prints its exempt endpoint count also when it is 0
+- 556ef45e xilinx: hold model counts the endpoints checked without their declared-asynchronous startpoints
+- 06a1dd3e xilinx: XDC reader: never a guess on the new query forms, an empty side drops the whole path exception
+- 0f584f40 xilinx: crossing warnings: no measured number as a bound; each pair names its clock path kinds
+- 8f63a23d xilinx: clock cone: an ISERDES's parallel outputs launch on CLKDIV
+---
+ common/kernel/report.cc               |  10 +-
+ common/kernel/timing.cc               |  34 ++-
+ common/kernel/timing.h                |   5 +
+ common/kernel/timing_log.cc           |  19 +-
+ himbaechel/uarch/xilinx/hold_model.cc | 319 ++++++++++++++++++++++++--
+ himbaechel/uarch/xilinx/xdc.cc        | 276 +++++++++++++++++++++-
+ himbaechel/uarch/xilinx/xilinx.cc     |   4 +
+ himbaechel/uarch/xilinx/xilinx.h      |  16 ++
+ 8 files changed, 645 insertions(+), 38 deletions(-)
+
+diff --git a/common/kernel/report.cc b/common/kernel/report.cc
+index 4c1ef9f0..ba0135f7 100644
+--- a/common/kernel/report.cc
++++ b/common/kernel/report.cc
+@@ -19,6 +19,7 @@
+ 
+ #include "json11.hpp"
+ #include "nextpnr.h"
++#include "timing.h"
+ 
+ NEXTPNR_NAMESPACE_BEGIN
+ 
+@@ -123,9 +124,12 @@ static Json::array json_report_critical_paths(const Context *ctx)
+ 
+     // Cross-domain paths
+     for (auto &report : ctx->timing_result.xclock_paths) {
+-        critPathsJson.push_back(Json::object({{"from", clock_event_name(ctx, report.clock_pair.start)},
+-                                              {"to", clock_event_name(ctx, report.clock_pair.end)},
+-                                              {"path", report_critical_path(report)}}));
++        auto entry = Json::object({{"from", clock_event_name(ctx, report.clock_pair.start)},
++                                   {"to", clock_event_name(ctx, report.clock_pair.end)},
++                                   {"path", report_critical_path(report)}});
++        if (timing_unsigned_clock_pairs.count(std::make_pair(report.clock_pair.start.clock, report.clock_pair.end.clock)))
++            entry["not_signed_off"] = "clock insertion through an MMCM / PLL not modelled";
++        critPathsJson.push_back(entry);
+     }
+ 
+     return critPathsJson;
+diff --git a/common/kernel/timing.cc b/common/kernel/timing.cc
+index 460abde3..a17227a9 100644
+--- a/common/kernel/timing.cc
++++ b/common/kernel/timing.cc
+@@ -1547,26 +1547,50 @@ void TimingAnalyser::build_slack_histogram_report()
+ }
+ 
+ HoldModelHook hold_model_hook;
++pool<std::pair<IdString, IdString>> timing_unsigned_clock_pairs;
+ 
+ 
+ static delay_t hold_adjustment(const Context *ctx, const CriticalPath &report, const CellInfo *capture,
+-                               IdString capture_port)
++                               IdString capture_port, bool clock_skew)
+ {
+     using T = CriticalPath::Segment::Type;
+     const CellInfo *launch = nullptr;
+     delay_t arrival = 0;
+     int n_logic = 0;
+     delay_t clock_terms = 0;
++    IdString launch_port;
+     for (const auto &seg : report.segments) {
+-        if (seg.type == T::CLK_TO_Q && launch == nullptr && ctx->cells.count(seg.to.first))
++        if (seg.type == T::CLK_TO_Q && launch == nullptr && ctx->cells.count(seg.to.first)) {
+             launch = ctx->cells.at(seg.to.first).get();
++            launch_port = seg.to.second;
++        }
+         if (seg.type == T::CLK_TO_Q || seg.type == T::SOURCE || seg.type == T::LOGIC || seg.type == T::ROUTING)
+             arrival += seg.delay;
+         if (seg.type == T::LOGIC)
+             n_logic++;
+-        if (seg.type == T::CLK_SKEW || seg.type == T::CLK_TO_CLK)
++        if (seg.type == T::CLK_TO_CLK)
+             clock_terms += seg.delay;
+     }
++    if (clock_skew) {
++
++        auto clk_route = [ctx](const CellInfo *ci, IdString port) -> delay_t {
++            int n = 0;
++            ctx->getPortTimingClass(ci, port, n);
++            if (n == 0)
++                return 0;
++            const IdString cp = ctx->getPortClockingInfo(ci, port, 0).clock_port;
++            const NetInfo *net = ci->getPort(cp);
++            if (net == nullptr || net->driver.cell == nullptr || net->driver.cell->bel == BelId() || ci->bel == BelId())
++                return 0;
++            PortRef pr;
++            pr.cell = const_cast<CellInfo *>(ci);
++            pr.port = cp;
++            return ctx->getNetinfoRouteDelay(net, pr);
++        };
++        if (launch != nullptr)
++            clock_terms += clk_route(launch, launch_port);
++        clock_terms -= clk_route(capture, capture_port);
++    }
+     hold_model_hook.clock_terms = clock_terms;
+     return hold_model_hook.adjust(launch, capture, capture_port, arrival, n_logic);
+ }
+@@ -1646,7 +1670,7 @@ void TimingAnalyser::write_hold_report(const std::string &filename, delay_t marg
+                 DelayPair lau = sp ? clk_route(sp, sp_port) : DelayPair(0);
+                 std::vector<std::string> explain;
+                 hold_model_hook.explain = &explain;
+-                const delay_t adj = hold_model_hook.adjust ? hold_adjustment(ctx, report, ci, ep.first.port) : 0;
++                const delay_t adj = hold_model_hook.adjust ? hold_adjustment(ctx, report, ci, ep.first.port, with_clock_skew) : 0;
+                 hold_model_hook.explain = nullptr;
+                 hold_slack -= adj;
+                 out << "E\t" << hold_slack << "\t" << arr.value.minDelay() << "\t" << req.value.maxDelay() << "\t"
+@@ -1733,7 +1757,7 @@ std::vector<CriticalPath> TimingAnalyser::get_min_delay_violations()
+ 
+                 if (hold_model_hook.adjust) {
+                     auto report = build_critical_path_report(dom_pair_id, ep.first, false);
+-                    delay_t adj = hold_adjustment(ctx, report, ci, ep.first.port);
++                    delay_t adj = hold_adjustment(ctx, report, ci, ep.first.port, with_clock_skew);
+                     hold_slack -= adj;
+ 
+ 
+diff --git a/common/kernel/timing.h b/common/kernel/timing.h
+index e837fc36..609f3049 100644
+--- a/common/kernel/timing.h
++++ b/common/kernel/timing.h
+@@ -55,6 +55,11 @@ struct HoldModelHook
+ };
+ extern HoldModelHook hold_model_hook;
+ 
++
++
++
++extern pool<std::pair<IdString, IdString>> timing_unsigned_clock_pairs;
++
+ struct CellPortKey
+ {
+     CellPortKey() {};
+diff --git a/common/kernel/timing_log.cc b/common/kernel/timing_log.cc
+index a5a4f744..80196759 100644
+--- a/common/kernel/timing_log.cc
++++ b/common/kernel/timing_log.cc
+@@ -22,6 +22,7 @@
+ #include <algorithm>
+ #include "log.h"
+ #include "nextpnr.h"
++#include "timing.h"
+ #include "util.h"
+ 
+ NEXTPNR_NAMESPACE_BEGIN
+@@ -204,6 +205,15 @@ static void log_crit_paths(const Context *ctx, TimingResult &result)
+     }
+ }
+ 
++
++static const char *pair_verdict(const ClockPair &pair, bool passed)
++{
++    if (!passed)
++        return "FAIL";
++    return timing_unsigned_clock_pairs.count(std::make_pair(pair.start.clock, pair.end.clock)) ? "NOT SIGNED OFF"
++                                                                                                 : "PASS";
++}
++
+ static void log_fmax(Context *ctx, TimingResult &result, bool warn_on_failure)
+ {
+     log_break();
+@@ -316,7 +326,7 @@ static void log_fmax(Context *ctx, TimingResult &result, bool warn_on_failure)
+ 
+             if (!warn_on_failure || passed)
+                 log_info("Max frequency for %s -> %s: %.02f MHz (%s at %.02f MHz)\n", ev_a.c_str(), ev_b.c_str(), fmax,
+-                         passed ? "PASS" : "FAIL", target);
++                         pair_verdict(report.clock_pair, passed), target);
+             else if (allow_fail || bool_or_default(ctx->settings, ctx->id("timing/ignoreRelClk"), false))
+                 log_warning("Max frequency for  %s -> %s: %.02f MHz (%s at %.02f MHz)\n", ev_a.c_str(), ev_b.c_str(),
+                             fmax, passed ? "PASS" : "FAIL", target);
+@@ -341,7 +351,8 @@ static void log_fmax(Context *ctx, TimingResult &result, bool warn_on_failure)
+         auto ev_a = clock_event_name(ctx, report.clock_pair.start, max_width_xca);
+         auto ev_b = clock_event_name(ctx, report.clock_pair.end, max_width_xcb);
+         std::string msg = stringf("Max delay for %s -> %s: %.02f ns (%s at requirement %.02f ns, slack %.02f ns)\n",
+-                                  ev_a.c_str(), ev_b.c_str(), ctx->getDelayNS(path_delay), passed ? "PASS" : "FAIL",
++                                  ev_a.c_str(), ev_b.c_str(), ctx->getDelayNS(path_delay),
++                                  pair_verdict(report.clock_pair, passed),
+                                   ctx->getDelayNS(requirement), ctx->getDelayNS(requirement - path_delay));
+         if (!warn_on_failure || passed)
+             log_info("%s", msg.c_str());
+@@ -363,7 +374,7 @@ static void log_fmax(Context *ctx, TimingResult &result, bool warn_on_failure)
+             std::string msg = stringf("Min delay (%s) for %s -> %s (worst at %s): %.02f ns (%s at requirement "
+                                       "%.02f ns, slack %.02f ns)\n",
+                                       path.what.c_str(), ev_a.c_str(), ev_b.c_str(), path.endpoint.c_str(ctx),
+-                                      ctx->getDelayNS(path.delay), held ? "PASS" : "FAIL",
++                                      ctx->getDelayNS(path.delay), pair_verdict(path.clock_pair, held),
+                                       ctx->getDelayNS(path.requirement),
+                                       ctx->getDelayNS(path.delay - path.requirement));
+             if (!warn_on_failure || held)
+@@ -391,7 +402,7 @@ static void log_fmax(Context *ctx, TimingResult &result, bool warn_on_failure)
+         std::string msg = stringf("Max delay for %s %s -> %s (worst at %s%s): %.02f ns (%s at requirement %.02f ns, "
+                                   "slack %.02f ns)\n",
+                                   path.what.c_str(), ev_a.c_str(), ev_b.c_str(), path.endpoint.c_str(ctx),
+-                                  latency.c_str(), ctx->getDelayNS(path.delay), passed ? "PASS" : "FAIL",
++                                  latency.c_str(), ctx->getDelayNS(path.delay), pair_verdict(path.clock_pair, passed),
+                                   ctx->getDelayNS(path.requirement), ctx->getDelayNS(path.requirement - path.delay));
+         if (!warn_on_failure || passed)
+             log_info("%s", msg.c_str());
+diff --git a/himbaechel/uarch/xilinx/hold_model.cc b/himbaechel/uarch/xilinx/hold_model.cc
+index 11002e20..61c5d0a5 100644
+--- a/himbaechel/uarch/xilinx/hold_model.cc
++++ b/himbaechel/uarch/xilinx/hold_model.cc
+@@ -36,6 +36,8 @@
+ 
+ 
+ #include <cctype>
++#include <chrono>
++#include <cstdlib>
+ #include <fstream>
+ #include <map>
+ #include <set>
+@@ -260,6 +262,113 @@ ClockPath clock_path(const Context *ctx, const NetInfo *net)
+         cp.path += (cp.path.empty() ? "" : ">") + *it;
+     return cp;
+ }
++
++
++
++
++
++
++bool crossing_declared(const Context *ctx, const NetInfo *lclk, const NetInfo *cclk, const CellInfo *cap,
++                       std::string &why)
++{
++    const IdString id_fp_to = ctx->id("NEXTPNR_FALSE_PATH_TO"), id_async_reg = ctx->id("ASYNC_REG");
++    const ClockConstraint *lc = lclk->clkconstr.get(), *cc = cclk->clkconstr.get();
++    if (lc != nullptr && cc != nullptr && cc->name != IdString() && lc->false_path_to.count(cc->name)) {
++        why = "by constraint: clock groups / false path between the clocks";
++        return true;
++    }
++    if (cap->attrs.count(id_fp_to)) {
++        why = "by constraint: set_false_path -to the capture cell";
++        return true;
++    }
++    for (const auto &ex : ctx->timing_exceptions) {
++        const bool relaxes = ex.kind == TimingException::FALSE_PATH ||
++                             (ex.kind == TimingException::MAX_DELAY && ex.datapath_only);
++        if (!relaxes || !ex.through.empty() || !ex.from_cells.empty())
++            continue;
++        if (ex.from_clocks.empty() && ex.to_clocks.empty() && ex.to_cells.empty())
++            continue;
++        if (!ex.from_clocks.empty() && !(lc != nullptr && ex.from_clocks.count(lc->name)))
++            continue;
++        if (!ex.to_clocks.empty() && !(cc != nullptr && ex.to_clocks.count(cc->name)))
++            continue;
++        if (!ex.to_cells.empty() && !ex.to_cells.count(cap->name))
++            continue;
++        why = "by constraint: " + (ex.name.empty() ? std::string("a timing exception") : ex.name);
++        return true;
++    }
++    auto ar = cap->attrs.find(id_async_reg);
++    if (ar != cap->attrs.end()) {
++        std::string v = ar->second.is_string ? ar->second.as_string() : std::to_string(ar->second.as_int64());
++        for (auto &ch : v)
++            ch = std::tolower(static_cast<unsigned char>(ch));
++        if (v == "true" || v == "1") {
++            why = "by attribute (ASYNC_REG capture flip-flop, synchronizer)";
++            return true;
++        }
++    }
++    return false;
++}
++
++
++
++
++struct ClockCone
++{
++    const Context *ctx;
++    std::map<const NetInfo *, std::vector<const NetInfo *>> memo;
++    std::set<const NetInfo *> busy;
++    explicit ClockCone(const Context *ctx) : ctx(ctx) {}
++    const std::vector<const NetInfo *> &operator()(const NetInfo *net)
++    {
++        auto found = memo.find(net);
++        if (found != memo.end())
++            return found->second;
++        std::vector<const NetInfo *> clocks;
++        auto add = [&clocks](const NetInfo *k) {
++            if (k != nullptr && std::find(clocks.begin(), clocks.end(), k) == clocks.end())
++                clocks.push_back(k);
++        };
++        const CellInfo *d = net->driver.cell;
++        if (d != nullptr && !busy.count(net)) {
++            busy.insert(net);
++            const std::string dt = d->type.str(ctx);
++            if (dt.rfind("ILOGIC", 0) == 0 || dt.rfind("ISERDES", 0) == 0) {
++
++                const std::string port = net->driver.port.str(ctx);
++                const bool parallel_out = port.size() == 2 && port[0] == 'Q' && port[1] >= '1' && port[1] <= '8';
++                const NetInfo *clkdiv = d->ports.count(ctx->id("CLKDIV")) ? d->getPort(ctx->id("CLKDIV")) : nullptr;
++                if (parallel_out && clkdiv != nullptr)
++                    add(clkdiv);
++                else
++                    for (const char *pn : {"CK", "CLK"})
++                        if (d->ports.count(ctx->id(pn)))
++                            add(d->getPort(ctx->id(pn)));
++            }
++            int n = 0;
++            const TimingPortClass cls = ctx->getPortTimingClass(d, net->driver.port, n);
++            if (cls == TMG_REGISTER_OUTPUT && n > 0) {
++                add(d->getPort(ctx->getPortClockingInfo(d, net->driver.port, 0).clock_port));
++            } else if (cls == TMG_COMB_OUTPUT) {
++                if (d->type == id_SLICE_LUTX && d->getPort(id_CLK) != nullptr)
++                    add(d->getPort(id_CLK));
++                for (auto &p : d->ports) {
++                    if (p.second.type != PORT_IN || p.second.net == nullptr)
++                        continue;
++                    DelayQuad dq;
++                    if (!ctx->getCellDelay(d, p.first, net->driver.port, dq))
++                        continue;
++                    const std::vector<const NetInfo *> sub = (*this)(p.second.net);
++                    for (const NetInfo *k : sub)
++                        add(k);
++                }
++            }
++            busy.erase(net);
++        }
++        return memo.emplace(net, std::move(clocks)).first->second;
++    }
++};
++
+ }
+ 
+ void XilinxImpl::init_hold_model()
+@@ -453,6 +562,10 @@ void XilinxImpl::install_hold_model(const std::string &file)
+     auto flagged = hold_clock_flagged;
+     hold_clock_modelled = std::make_shared<pool<std::pair<IdString, IdString>>>();
+     auto modelled = hold_clock_modelled;
++    hold_clock_exempt = std::make_shared<pool<std::pair<IdString, IdString>>>();
++    auto exempt = hold_clock_exempt;
++    hold_clock_skipped = std::make_shared<pool<std::pair<IdString, IdString>>>();
++    auto skipped = hold_clock_skipped;
+ 
+ 
+     struct XClk
+@@ -566,7 +679,8 @@ void XilinxImpl::install_hold_model(const std::string &file)
+         }
+         return memo.emplace(key, std::move(cone)).first->second;
+     };
+-    hold_model_hook.adjust = [c, shared, region, die_measured, unmodelled, walk, rows, flagged, modelled, xclk_of](
++    hold_model_hook.adjust = [c, shared, region, die_measured, unmodelled, walk, rows, flagged, modelled, exempt,
++                              skipped, xclk_of](
+                                      const CellInfo *launch, const CellInfo *capture, IdString port,
+                                      delay_t arrival, int n_logic) -> delay_t {
+         if (capture->bel == BelId())
+@@ -804,6 +918,13 @@ void XilinxImpl::install_hold_model(const std::string &file)
+                 continue;
+             const NetInfo *lclk = clock_net(c, s.cell);
+             if (lclk != cclk) {
++
++
++                std::string why;
++                if (lclk != nullptr && crossing_declared(c, lclk, cclk, capture, why)) {
++                    skipped->insert(std::make_pair(capture->name, port));
++                    continue;
++                }
+                 delay_t z;
+                 std::string rel;
+                 if (!cross(s.cell, lclk, s.arrival, z, rel)) {
+@@ -831,7 +952,11 @@ void XilinxImpl::install_hold_model(const std::string &file)
+         {
+ 
+             const NetInfo *tclk = clock_net(c, launch);
+-            if (tclk != cclk) {
++            std::string twhy;
++            if (tclk != cclk && tclk != nullptr && crossing_declared(c, tclk, cclk, capture, twhy)) {
++
++
++            } else if (tclk != cclk) {
+                 delay_t z;
+                 std::string rel;
+                 const delay_t a = arrival - n_logic * shared->logic;
+@@ -862,6 +987,11 @@ void XilinxImpl::install_hold_model(const std::string &file)
+                           std::to_string(worst) + "\t" + std::to_string(shared->margin) + "\t" +
+                           (leaf_ok ? "leaf" : "noleaf"));
+ 
++        if (!any_cross && worst == std::numeric_limits<delay_t>::max()) {
++
++            exempt->insert(std::make_pair(capture->name, port));
++            return -hold_unmodelled;
++        }
+         if (!any_cross)
+             return arrival - worst + hold_fix_up + shared->margin;
+ 
+@@ -903,6 +1033,21 @@ void XilinxImpl::check_clock_crossings()
+         const CellInfo *d = net->driver.cell;
+         if (d != nullptr && !busy.count(net)) {
+             busy.insert(net);
++
++
++            const std::string dt = d->type.str(ctx);
++            if (dt.rfind("ILOGIC", 0) == 0 || dt.rfind("ISERDES", 0) == 0) {
++
++                const std::string port = net->driver.port.str(ctx);
++                const bool parallel_out = port.size() == 2 && port[0] == 'Q' && port[1] >= '1' && port[1] <= '8';
++                const NetInfo *clkdiv = d->ports.count(ctx->id("CLKDIV")) ? d->getPort(ctx->id("CLKDIV")) : nullptr;
++                if (parallel_out && clkdiv != nullptr)
++                    add(clkdiv);
++                else
++                    for (const char *pn : {"CK", "CLK"})
++                        if (d->ports.count(ctx->id(pn)))
++                            add(d->getPort(ctx->id(pn)));
++            }
+             int n = 0;
+             const TimingPortClass cls = ctx->getPortTimingClass(d, net->driver.port, n);
+             if (cls == TMG_REGISTER_OUTPUT && n > 0) {
+@@ -938,7 +1083,15 @@ void XilinxImpl::check_clock_crossings()
+         std::string example;
+     };
+     std::map<std::string, Group> groups;
+-    int n_diff = 0, n_same = 0, n_diff_untimed = 0, n_modelled = 0;
++    int n_diff = 0, n_same = 0, n_diff_untimed = 0, n_same_untimed = 0, n_modelled = 0, n_async = 0;
++
++
++
++
++
++    auto declared = [&](const NetInfo *lclk, const NetInfo *cclk, const CellInfo *cap, std::string &why) {
++        return crossing_declared(ctx, lclk, cclk, cap, why);
++    };
+     for (auto &ci : ctx->cells) {
+         const CellInfo *cell = ci.second.get();
+         for (auto &p : cell->ports) {
+@@ -951,18 +1104,38 @@ void XilinxImpl::check_clock_crossings()
+             if (cclk == nullptr)
+                 continue;
+             const ClockPath &cpath = path_of(cclk);
+-
+-            const NetInfo *other = nullptr;
++
++
++            const NetInfo *other = nullptr, *async_other = nullptr;
++            std::string async_why;
+             bool diff = false;
+             for (const NetInfo *lclk : cone(p.second.net)) {
+                 if (lclk == cclk)
+                     continue;
+-                const bool d = path_of(lclk).buf != cpath.buf;
++                std::string why;
++                if (declared(lclk, cclk, cell, why)) {
++                    if (async_other == nullptr) {
++                        async_other = lclk;
++                        async_why = why;
++                    }
++                    continue;
++                }
++                const bool d = path_of(lclk).path != cpath.path;
+                 if (other == nullptr || (d && !diff)) {
+                     other = lclk;
+                     diff = d;
+                 }
+             }
++            if (other == nullptr && async_other != nullptr) {
++
++                const ClockPath &apath = path_of(async_other);
++                Group &g = groups["declared asynchronous (" + async_why + "): " + apath.buf + " -> " + cpath.buf];
++                g.endpoints++;
++                if (g.example.empty())
++                    g.example = async_other->name.str(ctx) + " -> " + cell->name.str(ctx) + "/" + p.first.str(ctx);
++                n_async++;
++                continue;
++            }
+             if (other == nullptr)
+                 continue;
+             const ClockPath &lpath = path_of(other);
+@@ -989,8 +1162,11 @@ void XilinxImpl::check_clock_crossings()
+                 n_diff++;
+                 if (!timed)
+                     n_diff_untimed++;
+-            } else
++            } else {
+                 n_same++;
++                if (!timed)
++                    n_same_untimed++;
++            }
+         }
+     }
+     if (groups.empty()) {
+@@ -1002,23 +1178,134 @@ void XilinxImpl::check_clock_crossings()
+     for (auto &g : groups)
+         log_info("    %s: %d endpoint(s), %d unmodelled, %d by the table, e.g. %s\n", g.first.c_str(),
+                  g.second.endpoints, g.second.timed, g.second.modelled, g.second.example.c_str());
++    if (hold_clock_exempt && hold_clock_skipped)
++        log_info("hold-model: %d endpoint(s) checked without their startpoints of a crossing declared asynchronous; %d "
++                 "of them exempt (every startpoint declared, the timer's own path included)\n",
++                 int(hold_clock_skipped->size()), int(hold_clock_exempt->size()));
+     if (n_modelled > 0)
+         log_info("hold-model: %d endpoint(s) between clock buffers of one pad timed with the measured clock-buffer "
+                  "insertion table\n",
+                  n_modelled);
+-    if (n_same > 0)
+-        log_warning("hold-model: not modelled: %d endpoint(s) between two clock nets of one buffer type\n", n_same);
+-    if (n_diff > 0) {
+-        const bool fail = ctx->args.options.count("hold-fix") &&
+-                          !bool_or_default(ctx->settings, ctx->id("timing/allowFail"), false);
+-        const std::string msg = "hold-model: not modelled: " + std::to_string(n_diff) +
+-                                " endpoint(s) between clock buffers of different type (" +
+-                                std::to_string(n_diff_untimed) + " of them not timed by nextpnr at all)\n";
+-        if (fail)
++    if (n_async > 0)
++        log_info("hold-model: %d endpoint(s) between clocks the design declares asynchronous: not checked, as "
++                 "declared\n",
++                 n_async);
++
++
++    const bool fail_mode = ctx->args.options.count("hold-fix") &&
++                           !bool_or_default(ctx->settings, ctx->id("timing/allowFail"), false);
++    auto report = [&](bool fail, const std::string &msg) {
++        if (fail && fail_mode)
+             log_nonfatal_error("%s", msg.c_str());
+         else
+             log_warning("%s", msg.c_str());
++    };
++    if (n_same > 0)
++        report(n_same_untimed > 0, "hold-model: not modelled: " + std::to_string(n_same) +
++                                           " endpoint(s) between two clock nets of one buffer type (" +
++                                           std::to_string(n_same_untimed) + " of them not timed by nextpnr at all)\n");
++    if (n_diff > 0)
++        report(true, "hold-model: not modelled: " + std::to_string(n_diff) +
++                             " endpoint(s) between clock buffers of different type (" +
++                             std::to_string(n_diff_untimed) + " of them not timed by nextpnr at all)\n");
++}
++
++void XilinxImpl::find_derived_clock_crossings()
++{
++    const auto t0 = std::chrono::steady_clock::now();
++    struct TimeLog
++    {
++        std::chrono::steady_clock::time_point t0;
++        ~TimeLog()
++        {
++            if (getenv("NEXTPNR_XCLOCK_TIME"))
++                log_info("clock crossing search: %.3f s\n",
++                         std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
++        }
++    } time_log{t0};
++    timing_unsigned_clock_pairs.clear();
++    derived_crossings.clear();
++    buffer_crossings.clear();
++    crossing_kinds.clear();
++    ClockCone cone(ctx);
++    std::map<const NetInfo *, ClockPath> paths;
++    auto path_of = [&](const NetInfo *k) -> const ClockPath & {
++        auto it = paths.find(k);
++        if (it == paths.end())
++            it = paths.emplace(k, clock_path(ctx, k)).first;
++        return it->second;
++    };
++    auto derived = [](const ClockPath &cp) {
++        return cp.path.find("MMCM") != std::string::npos || cp.path.find("PLL") != std::string::npos;
++    };
++    for (auto &ci : ctx->cells) {
++        const CellInfo *cell = ci.second.get();
++        for (auto &p : cell->ports) {
++            if (p.second.type != PORT_IN || p.second.net == nullptr)
++                continue;
++            int n = 0;
++            if (ctx->getPortTimingClass(cell, p.first, n) != TMG_REGISTER_INPUT || n == 0)
++                continue;
++            const NetInfo *cclk = cell->getPort(ctx->getPortClockingInfo(cell, p.first, 0).clock_port);
++            if (cclk == nullptr)
++                continue;
++            const ClockPath &cpath = path_of(cclk);
++            for (const NetInfo *lclk : cone(p.second.net)) {
++                if (lclk == cclk)
++                    continue;
++                const ClockPath &lpath = path_of(lclk);
++
++
++                if (lpath.source == nullptr || lpath.source != cpath.source)
++                    continue;
++                std::string why;
++                if (crossing_declared(ctx, lclk, cclk, cell, why))
++                    continue;
++                timing_unsigned_clock_pairs.insert(std::make_pair(lclk->name, cclk->name));
++                crossing_kinds[std::make_pair(lclk->name, cclk->name)] = lpath.path + " -> " + cpath.path;
++                if (derived(lpath) || derived(cpath))
++                    derived_crossings[std::make_pair(lclk->name, cclk->name)]++;
++                else
++                    buffer_crossings[std::make_pair(lclk->name, cclk->name)]++;
++            }
++        }
+     }
+ }
+ 
++void XilinxImpl::warn_derived_clock_crossings()
++{
++    auto list = [&](const std::map<std::pair<IdString, IdString>, int> &m, int &total) {
++        std::string pairs;
++        total = 0;
++        for (auto &e : m) {
++            total += e.second;
++            pairs += (pairs.empty() ? "" : ", ") + std::string("'") + e.first.first.str(ctx) + "' -> '" +
++                     e.first.second.str(ctx) + "' [" + crossing_kinds[e.first] + "]: " + std::to_string(e.second);
++        }
++        return pairs;
++    };
++    if (!buffer_crossings.empty()) {
++        int total = 0;
++        const std::string pairs = list(buffer_crossings, total);
++        log_warning("clock crossings between clock buffers of one source: %d register input(s) on %d clock pair(s) "
++                    "between two clock nets of one pad through different buffers (%s). Setup and hold on these "
++                    "endpoints are not signed off: nextpnr does not model the insertion difference of the two buffer "
++                    "paths, and the error has no known bound (one measured BUFG -> BUFR pair on xc7a35t-1: setup "
++                    "1.69 ns optimistic), so their slack lines say NOT SIGNED OFF. Check these paths in Vivado, or declare the crossing asynchronous if it "
++                    "is synchronised.\n",
++                    total, int(buffer_crossings.size()), pairs.c_str());
++    }
++    if (derived_crossings.empty())
++        return;
++    int total = 0;
++    const std::string pairs = list(derived_crossings, total);
++    log_warning("clock crossings through an MMCM / PLL: %d register input(s) on %d clock pair(s) between a clock and a "
++                "clock derived from it through an MMCM / PLL, or two such derived clocks (%s). Setup and hold on these "
++                "endpoints are not signed off: nextpnr does not model the MMCM / PLL clock insertion, and the error has "
++                "no known bound (the specimens measured on xc7a35t-1 put an MMCM / PLL output -2.9 to +4.6 ns from its "
++                "input clock), so their slack lines say NOT SIGNED OFF. Check these paths in Vivado, or declare the crossing asynchronous if it is "
++                "synchronised.\n",
++                total, int(derived_crossings.size()), pairs.c_str());
++}
++
+ NEXTPNR_NAMESPACE_END
+diff --git a/himbaechel/uarch/xilinx/xdc.cc b/himbaechel/uarch/xilinx/xdc.cc
+index 8e82942d..c76d732c 100644
+--- a/himbaechel/uarch/xilinx/xdc.cc
++++ b/himbaechel/uarch/xilinx/xdc.cc
+@@ -328,20 +328,25 @@ void XilinxImpl::parse_xdc(const std::string &filename)
+         return &found->second;
+     };
+ 
+-
++
++
+     auto tcl_words = [](const std::string &str) {
+         std::vector<std::string> words;
+         std::string word;
+-        int depth = 0;
++        int depth = 0, nested = 0;
+         bool quoted = false;
+         for (char c : str) {
+-            if (c == '"' && depth == 0)
++            if (c == '"' && depth == 0 && nested == 0)
+                 quoted = !quoted;
+             else if (c == '{' && !quoted)
+                 depth++;
+             else if (c == '}' && !quoted)
+                 depth--;
+-            const bool separates_words = std::isspace(c) && depth == 0 && !quoted;
++            else if (c == '[' && !quoted && depth == 0 && (word.empty() || nested > 0))
++                nested++;
++            else if (c == ']' && !quoted && depth == 0 && nested > 0)
++                nested--;
++            const bool separates_words = std::isspace(c) && depth == 0 && nested == 0 && !quoted;
+             if (!separates_words)
+                 word += c;
+             else if (!word.empty()) {
+@@ -464,6 +469,10 @@ void XilinxImpl::parse_xdc(const std::string &filename)
+         std::string kind;
+         std::vector<std::string> names;
+         std::vector<std::pair<std::string, bool>> filters;
++
++        std::vector<std::pair<std::string, std::string>> attr_or;
++
++        std::string of;
+         bool hier = false, include_generated = false, supported = true;
+     };
+     auto parse_query = [&](const std::string &sel, const char *what) {
+@@ -496,11 +505,30 @@ void XilinxImpl::parse_xdc(const std::string &filename)
+                 q.include_generated = true;
+                 continue;
+             }
++            if ((w == "-of" || w == "-of_objects") && cursor + 1 < int(words.size())) {
++                q.of = words.at(++cursor);
++                continue;
++            }
+             const bool is_filter = w == "-filter" && cursor + 1 < int(words.size());
+             if (is_filter) {
+                 std::vector<std::string> expr = tcl_words(strip_quotes(words.at(++cursor)));
+                 const bool is_name_filter =
+                         expr.size() == 3 && expr.at(0) == "NAME" && (expr.at(1) == "=~" || expr.at(1) == "==");
++
++                bool is_attr_filter = !is_name_filter && (q.kind == "get_cells" || q.kind == "get_pins") &&
++                                      expr.size() >= 3 && expr.size() % 4 == 3;
++                for (int t = 0; is_attr_filter && t < int(expr.size()); t += 4) {
++                    const bool term_ok = expr.at(t + 1) == "==" && expr.at(t) != "NAME" &&
++                                         (q.kind == "get_cells" || expr.at(t) == "REF_PIN_NAME") &&
++                                         (t + 3 >= int(expr.size()) || expr.at(t + 3) == "||");
++                    if (!term_ok)
++                        is_attr_filter = false;
++                }
++                if (is_attr_filter) {
++                    for (int t = 0; t < int(expr.size()); t += 4)
++                        q.attr_or.emplace_back(expr.at(t), strip_quotes(expr.at(t + 2)));
++                    continue;
++                }
+                 if (!is_name_filter) {
+                     log_warning("%s: unsupported -filter '%s', only NAME =~ <glob> or NAME == <name>; the "
+                                 "command is NOT applied (on line %d)\n",
+@@ -520,11 +548,85 @@ void XilinxImpl::parse_xdc(const std::string &filename)
+             for (const std::string &name : tcl_words(strip_quotes(w)))
+                 q.names.push_back(strip_quotes(name));
+         }
++
++        const char *why_not = nullptr;
++        if (!q.of.empty() && (q.kind == "get_clocks" || q.kind == "get_pins")) {
++            const bool nested_is_command = q.of.size() >= 2 && q.of.front() == '[' && q.of.back() == ']';
++            std::vector<std::string> nw =
++                    nested_is_command ? tcl_words(q.of.substr(1, q.of.size() - 2)) : std::vector<std::string>{};
++            if (q.kind == "get_clocks") {
++                bool ok = nested_is_command && nw.size() >= 2 && nw.front() == "get_nets";
++                for (size_t k = 1; ok && k < nw.size(); k++)
++                    ok = nw.at(k) != "" && nw.at(k).front() != '-' && nw.at(k).find_first_of("*?") == std::string::npos;
++                if (!ok)
++                    why_not = "get_clocks -of_objects is read only of [get_nets <names>], no options or wildcards";
++            } else if (!(nested_is_command && !nw.empty() && nw.front() == "get_cells"))
++                why_not = "get_pins -of_objects is read only of [get_cells ...]";
++        }
++        if (!q.of.empty() && q.kind != "get_clocks" && q.kind != "get_pins")
++            why_not = "-of_objects is read only on get_clocks and get_pins";
++        else if (!q.of.empty() && (!q.names.empty() || !q.filters.empty()))
++            why_not = "-of_objects with names or a NAME filter beside it";
++        else if (q.kind == "get_pins" && !q.attr_or.empty() && q.of.empty())
++            why_not = "a REF_PIN_NAME filter is read only with -of_objects [get_cells ...]";
++        else if (!q.attr_or.empty() && !q.filters.empty())
++            why_not = "an attribute filter and a NAME filter together";
++        if (why_not != nullptr) {
++            log_warning("%s: unsupported query '%s' (%s), the command is NOT applied (on line %d)\n", what, sel.c_str(),
++                        why_not, lineno);
++            q.supported = false;
++        }
+         return q;
+     };
+ 
+ 
++    auto lower = [](std::string v) {
++        for (auto &ch : v)
++            ch = std::tolower(static_cast<unsigned char>(ch));
++        return v;
++    };
++
++
++
++
++    auto attr_match = [&](const CellInfo *ci, const XdcQuery &q) {
++        const bool is_a_register = ci->type.in(id_FDRE, id_FDSE, id_FDCE, id_FDPE, id_LDCE, id_LDPE);
++        const NetInfo *qnet = is_a_register ? ci->getPort(id_Q) : nullptr;
++        for (const auto &t : q.attr_or) {
++            for (const dict<IdString, Property> *attrs : {&ci->attrs, qnet ? &qnet->attrs : nullptr}) {
++                if (attrs == nullptr)
++                    continue;
++                auto it = attrs->find(ctx->id(t.first));
++                if (it == attrs->end())
++                    continue;
++                const std::string v =
++                        it->second.is_string ? it->second.as_string() : std::to_string(it->second.as_int64());
++                if (lower(v) == lower(t.second))
++                    return true;
++            }
++        }
++        return false;
++    };
+     auto query_cells = [&](const XdcQuery &q) {
++        if (!q.attr_or.empty()) {
++            std::vector<CellInfo *> named, cells;
++            for (const std::string &name : q.names)
++                match_cells(name, false, q.hier, named);
++            if (q.names.empty())
++                for (auto &cell : ctx->cells)
++                    named.push_back(cell.second.get());
++            for (CellInfo *ci : named)
++                if (attr_match(ci, q))
++                    cells.push_back(ci);
++            std::string terms, names;
++            for (const auto &t : q.attr_or)
++                terms += (terms.empty() ? "" : " || ") + t.first + " == " + t.second;
++            for (CellInfo *ci : cells)
++                names += (names.empty() ? "" : " ") + ci->name.str(ctx);
++            log_info("XDC: -filter {%s} matches %d cell(s) (on line %d): %s\n", terms.c_str(), int(cells.size()),
++                     lineno, names.c_str());
++            return cells;
++        }
+         std::vector<CellInfo *> named, filtered, cells;
+         for (const std::string &name : q.names)
+             match_cells(name, false, q.hier, named);
+@@ -569,6 +671,21 @@ void XilinxImpl::parse_xdc(const std::string &filename)
+ 
+     auto query_pins = [&](const XdcQuery &q) {
+         std::vector<std::pair<CellInfo *, IdString>> pins;
++        if (!q.of.empty()) {
++
++            XdcQuery cq = parse_query(q.of, "get_pins -of_objects");
++            if (!cq.supported || cq.kind != "get_cells")
++                return pins;
++            for (CellInfo *ci : query_cells(cq))
++                for (auto &port : ci->ports) {
++                    bool hit = q.attr_or.empty();
++                    for (const auto &t : q.attr_or)
++                        hit = hit || (t.first == "REF_PIN_NAME" && port.first.str(ctx) == t.second);
++                    if (hit)
++                        pins.emplace_back(ci, port.first);
++                }
++            return pins;
++        }
+         std::vector<std::pair<std::string, bool>> patterns = q.filters;
+         for (const std::string &name : q.names)
+             patterns.emplace_back(name, false);
+@@ -623,6 +740,13 @@ void XilinxImpl::parse_xdc(const std::string &filename)
+ 
+     auto query_clocks = [&](const XdcQuery &q) {
+         std::vector<XdcClockPattern> clocks;
++        if (!q.of.empty()) {
++
++            XdcQuery nq = parse_query(q.of, "get_clocks -of_objects");
++            for (const std::string &name : nq.names)
++                clocks.push_back(XdcClockPattern{name, false, true});
++            return clocks;
++        }
+         for (const std::string &name : q.names)
+             clocks.push_back(XdcClockPattern{name, q.include_generated});
+         for (const auto &f : q.filters)
+@@ -803,6 +927,21 @@ void XilinxImpl::parse_xdc(const std::string &filename)
+         linebuf.clear();
+         if (isempty(line))
+             continue;
++        {
++
++
++            int brackets = 0, braces = 0;
++            bool negative = false;
++            for (char ch : line) {
++                brackets += ch == '[' ? 1 : ch == ']' ? -1 : 0;
++                braces += ch == '{' ? 1 : ch == '}' ? -1 : 0;
++                negative = negative || brackets < 0 || braces < 0;
++            }
++            if (brackets != 0 || braces != 0 || negative) {
++                log_warning("unbalanced brackets or braces, the command is NOT applied (on line %d)\n", lineno);
++                continue;
++            }
++        }
+ 
+         std::vector<std::string> arguments = split_to_args(line, true);
+         if (arguments.empty())
+@@ -1310,7 +1449,7 @@ void XilinxImpl::parse_xdc(const std::string &filename)
+                     setup_only = true;
+                 else if (a == "-hold")
+                     hold_only = true;
+-                else if (a == "-reset_path")
++                else if (a == "-reset_path" || a == "-quiet")
+                     continue;
+                 else {
+                     log_warning("set_false_path: unsupported argument '%s' (only -from, -to, -setup), NOT applied (on "
+@@ -1367,6 +1506,20 @@ void XilinxImpl::parse_xdc(const std::string &filename)
+                 goto nextline;
+             }
+             const bool is_to = !tq.kind.empty();
++            if (is_to && tq.kind == "get_pins") {
++
++
++                auto pins = query_pins(tq);
++                bool all_async = !pins.empty();
++                for (auto &pin : pins)
++                    all_async = all_async && (pin.second == ctx->id("PRE") || pin.second == ctx->id("CLR"));
++                if (all_async) {
++                    log_info("set_false_path: -to %d asynchronous set / reset pin(s): not timed here, nothing to cut "
++                             "(on line %d)\n",
++                             int(pins.size()), lineno);
++                    goto nextline;
++                }
++            }
+             std::vector<CellInfo *> cells = query_endpoint_cells(is_to ? tq : fq);
+             IdString tag = ctx->id(is_to ? "NEXTPNR_FALSE_PATH_TO" : "NEXTPNR_FALSE_PATH_FROM");
+             for (CellInfo *ci : cells)
+@@ -1400,7 +1553,7 @@ void XilinxImpl::parse_xdc(const std::string &filename)
+                     to = arguments.at(++c);
+                 else if (a == "-through" && has_value)
+                     through.push_back(arguments.at(++c));
+-                else if (a == "-reset_path")
++                else if (a == "-reset_path" || a == "-quiet")
+                     continue;
+                 else if (is_number && !got_value) {
+                     pe.ex.value = ctx->getDelayFromNS(v);
+@@ -2141,6 +2294,85 @@ void XilinxImpl::apply_xdc_clock_exceptions()
+     auto resolve = [&](const std::vector<XdcClockPattern> &patterns, int lineno) {
+         pool<IdString> clocks;
+         for (const auto &pat : patterns) {
++            if (pat.of_net) {
++
++
++
++
++                const NetInfo *ni = ctx->getNetByAlias(ctx->id(pat.pattern));
++                const ClockConstraint *cc = ni != nullptr ? ni->clkconstr.get() : nullptr;
++                std::string stop;
++                auto is_constant_net = [&](const NetInfo *n) {
++                    return n == nullptr || n->constant_value != IdString() ||
++                           (n->driver.cell != nullptr &&
++                            n->driver.cell->type.in(ctx->id("PSEUDO_GND"), ctx->id("PSEUDO_VCC"), id_GND, id_VCC));
++                };
++
++
++                const bool from_a_mux = ni != nullptr && ni->driver.cell != nullptr &&
++                                        ni->driver.cell->type == id_BUFGCTRL &&
++                                        !is_constant_net(ni->driver.cell->ports.count(id_I1)
++                                                                 ? ni->driver.cell->getPort(id_I1)
++                                                                 : nullptr);
++                if (from_a_mux) {
++                    cc = nullptr;
++                    stop = stringf("clock multiplexer '%s' (a BUFGCTRL with two clock inputs)",
++                                   ni->driver.cell->name.c_str(ctx));
++                }
++                for (int hop = 0; cc == nullptr && stop.empty() && ni != nullptr && hop < 3; hop++) {
++                    const CellInfo *d = ni->driver.cell;
++                    if (d == nullptr) {
++                        stop = "an undriven net";
++                        break;
++                    }
++                    const std::string t = d->type.str(ctx);
++                    auto input = [&](IdString pn) { return d->ports.count(pn) ? d->getPort(pn) : nullptr; };
++                    auto is_constant = [&](const NetInfo *n) {
++                        return n == nullptr || n->constant_value != IdString() ||
++                               (n->driver.cell != nullptr && n->driver.cell->type.in(ctx->id("PSEUDO_GND"),
++                                                                                    ctx->id("PSEUDO_VCC"), id_GND,
++                                                                                    id_VCC));
++                    };
++                    const NetInfo *up = nullptr;
++                    if (d->type == id_BUFGCTRL) {
++                        if (is_constant(input(id_I1)))
++                            up = input(id_I0);
++                    } else if (d->type.in(id_BUFG, id_BUFGCE, id_BUFH, id_BUFHCE, id_BUFIO)) {
++                        up = input(id_I);
++                    } else if (d->type == id_BUFR) {
++                        auto div = d->params.find(ctx->id("BUFR_DIVIDE"));
++                        const bool bypass = div == d->params.end() || div->second.as_string() == "BYPASS";
++                        if (bypass)
++                            up = input(id_I);
++                    } else if (t.find("IBUF") != std::string::npos || t.find("INBUF") != std::string::npos) {
++                        up = input(id_I) != nullptr ? input(id_I) : input(id_PAD);
++                    }
++                    if (up == nullptr) {
++                        stop = stringf("cell '%s' of type %s (not a single-input plain buffer)", d->name.c_str(ctx),
++                                       t.c_str());
++                        break;
++                    }
++                    ni = up;
++                    cc = ni->clkconstr.get();
++                }
++                if (cc != nullptr && cc->name != IdString()) {
++                    clocks.insert(cc->name);
++                    log_info("    get_clocks -of [get_nets %s] = clock '%s' (on line %d)\n", pat.pattern.c_str(),
++                             cc->name.c_str(ctx), lineno);
++                } else if (ni == nullptr && stop.empty())
++                    log_warning("get_clocks -of: no net '%s' (on line %d), so it resolves to no clock\n",
++                                pat.pattern.c_str(), lineno);
++                else if (from_a_mux)
++                    log_warning("get_clocks -of: net '%s' is driven by %s, which passes two clocks, so it resolves "
++                                "to no clock (on line %d)\n",
++                                pat.pattern.c_str(), stop.c_str(), lineno);
++                else
++                    log_warning("get_clocks -of: net '%s' carries no clock%s%s, so it resolves to no clock (on line "
++                                "%d)\n",
++                                pat.pattern.c_str(), stop.empty() ? "" : "; its walk to a clock stops at ",
++                                stop.c_str(), lineno);
++                continue;
++            }
+             std::string dotted = pat.pattern;
+             std::replace(dotted.begin(), dotted.end(), '/', '.');
+             bool matched = false;
+@@ -2221,11 +2453,23 @@ void XilinxImpl::apply_xdc_clock_exceptions()
+             log_info("    clock '%s': %s %.3f ns (on line %d)\n", clk.c_str(ctx),
+                      cs.is_jitter ? "input jitter" : "uncertainty", cs.value_ns, cs.lineno);
+     }
++
++
+     for (auto &pe : xdc_path_exceptions) {
+-        for (IdString clk : resolve(pe.from_clocks, pe.lineno))
+-            pe.ex.from_clocks.insert(clk);
+-        for (IdString clk : resolve(pe.to_clocks, pe.lineno))
+-            pe.ex.to_clocks.insert(clk);
++        for (const bool is_to : {false, true}) {
++            const std::vector<XdcClockPattern> &patterns = is_to ? pe.to_clocks : pe.from_clocks;
++            if (patterns.empty())
++                continue;
++            pool<IdString> got = resolve(patterns, pe.lineno);
++            if (got.empty() && !pe.dropped) {
++                log_warning("%s: its %s clocks are none of this design's clocks, so the whole command is NOT "
++                            "applied\n",
++                            pe.ex.name.c_str(), is_to ? "-to" : "-from");
++                pe.dropped = true;
++            }
++            for (IdString clk : got)
++                (is_to ? pe.ex.to_clocks : pe.ex.from_clocks).insert(clk);
++        }
+     }
+ }
+ 
+@@ -2284,6 +2528,8 @@ void XilinxImpl::apply_xdc_path_exceptions()
+         return IdString();
+     };
+     for (auto &pe : xdc_path_exceptions) {
++        if (pe.dropped)
++            continue;
+         TimingException ex = pe.ex;
+         auto take_cells = [&](const std::vector<IdString> &names, pool<IdString> &cells) {
+             for (IdString name : names)
+@@ -2327,6 +2573,16 @@ void XilinxImpl::apply_xdc_path_exceptions()
+             for (auto &usr : ni->users)
+                 ex.through.insert(std::make_pair(usr.cell->name, usr.port));
+         }
++
++        const bool side_gone = (!named_from.empty() && ex.from_cells.empty()) ||
++                               (!named_to.empty() && ex.to_cells.empty()) ||
++                               ((!named_through.empty() || !pe.through_nets.empty()) && ex.through.empty());
++        if (side_gone) {
++            log_warning("%s: all cells or pins of one of its sides are gone after packing, so the whole command is "
++                        "NOT applied\n",
++                        ex.name.c_str());
++            continue;
++        }
+         if (lost_some)
+             log_warning("%s: some of its cells or pins are gone after packing; the rest is applied\n",
+                         ex.name.c_str());
+diff --git a/himbaechel/uarch/xilinx/xilinx.cc b/himbaechel/uarch/xilinx/xilinx.cc
+index 108be519..0e7be274 100644
+--- a/himbaechel/uarch/xilinx/xilinx.cc
++++ b/himbaechel/uarch/xilinx/xilinx.cc
+@@ -1051,6 +1051,8 @@ void XilinxImpl::close_routed_tiles()
+ 
+ void XilinxImpl::prePlace()
+ {
++
++    find_derived_clock_crossings();
+     apply_holdbufs();
+     apply_preplaced();
+     close_routed_tiles();
+@@ -1549,6 +1551,7 @@ void XilinxImpl::configurePlacerStatic(PlacerStaticCfg &cfg)
+ void XilinxImpl::preRoute()
+ {
+     nonfatal_before_route = had_nonfatal_error;
++    find_derived_clock_crossings();
+     lut_a6_perm = ctx->args.options.count("lut-a6-perm");
+ 
+ 
+@@ -2289,6 +2292,7 @@ void XilinxImpl::postRoute()
+             ctx->settings.erase(allow_fail_key);
+         had_nonfatal_error = flag_at_entry;
+     }
++    warn_derived_clock_crossings();
+     const ArchArgs &args = ctx->args;
+ 
+     if (args.options.count("hold-report")) {
+diff --git a/himbaechel/uarch/xilinx/xilinx.h b/himbaechel/uarch/xilinx/xilinx.h
+index 8b75ed66..53c87642 100644
+--- a/himbaechel/uarch/xilinx/xilinx.h
++++ b/himbaechel/uarch/xilinx/xilinx.h
+@@ -219,6 +219,7 @@ struct XilinxImpl : HimbaechelAPI
+     {
+         std::string pattern;
+         bool include_generated = false;
++        bool of_net = false;
+     };
+     struct XdcClockException
+     {
+@@ -244,6 +245,7 @@ struct XilinxImpl : HimbaechelAPI
+         std::vector<IdString> through_nets;
+         std::vector<std::pair<IdString, IdString>> through;
+         int lineno = 0;
++        bool dropped = false;
+     };
+     std::vector<XdcPathException> xdc_path_exceptions;
+     void apply_xdc_path_exceptions();
+@@ -429,10 +431,24 @@ struct XilinxImpl : HimbaechelAPI
+     std::shared_ptr<pool<std::pair<IdString, IdString>>> hold_clock_flagged;
+ 
+     std::shared_ptr<pool<std::pair<IdString, IdString>>> hold_clock_modelled;
++
++    std::shared_ptr<pool<std::pair<IdString, IdString>>> hold_clock_exempt;
++
++    std::shared_ptr<pool<std::pair<IdString, IdString>>> hold_clock_skipped;
+ 
+ 
+ 
+     void check_clock_crossings();
++
++
++
++    std::map<std::pair<IdString, IdString>, int> derived_crossings;
++
++    std::map<std::pair<IdString, IdString>, int> buffer_crossings;
++
++    std::map<std::pair<IdString, IdString>, std::string> crossing_kinds;
++    void find_derived_clock_crossings();
++    void warn_derived_clock_crossings();
+     std::string hold_sink_class(const CellInfo *cell, IdString port) const;
+     bool clock_rates_measured() const;
+     bool is_global_clock_bel(BelId bel) const;

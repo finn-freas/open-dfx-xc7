@@ -29,7 +29,8 @@ ROOT = Path(__file__).resolve().parent.parent
 CONFIG = {
     "svtests": ROOT / "upstream" / "chipsalliance_sv-tests",
     "yosys": ROOT / "toolchain" / "oss-cad-suite" / "bin" / "yosys",
-    "out": ROOT / "build" / "svtests",
+    "out": Path(os.environ.get("SVT_OUT") or ROOT / "build" / "svtests"),
+    "slang_plugin": os.environ.get("SVT_SLANG") or "slang",
     "jobs": 6,
     "win_root": "C:/Users/finnf/open-dfx-xc7-vivado/svtests",
     "win_mnt": Path("/mnt/c/Users/finnf/open-dfx-xc7-vivado/svtests"),
@@ -123,17 +124,58 @@ def script_slang(p):
     if "fx68k" in p["tags"].split():
         a.append("--allow-dup-initial-drivers")
     a += p["files"]
-    s = "plugin -i slang\nread_slang " + " ".join(a) + "\n"
+    s = f"plugin -i {CONFIG['slang_plugin']}\nread_slang " + " ".join(a) + "\n"
     s += (f"hierarchy -top \\{top}\n" if top else "hierarchy -auto-top\n") + ELAB.replace("clean\n", "")
     return s
 
 
-FRONTENDS = {"yosys": script_builtin, "slang": script_slang}
+def script_slang_ofx(p):
+    """yosys-slang as `ofx build` falls back to it (flow/build_openxc7.py auto_slang_args), with the test's include
+    directories and defines and the per-core options of the sv-tests runner (what a project gives in slang_args)."""
+    a = ["-DSYNTHESIS", "-DYOSYS", "--ignore-timing", "--single-unit", "--ignore-assertions"]
+    top = p["top_module"].strip()
+    if top:
+        a.append("--top=" + top)
+    for d in p["incdirs"]:
+        a += ["-I", d]
+    for d in p["defines"]:
+        a += ["-D", d]
+    tags = p["tags"].split()
+    a += (["-DVERILATOR"] if "ariane" in tags else []) + (["--allow-use-before-declare"] if "black-parrot" in tags
+                                                           else []) + (["--allow-dup-initial-drivers"] if "fx68k" in tags else [])
+    s = f"plugin -i {CONFIG['slang_plugin']}\nread_slang " + " ".join(a + p["files"]) + "\n"
+    return s + (f"hierarchy -top \\{top}\n" if top else "hierarchy -auto-top\n") + ELAB.replace("clean\n", "")
+
+
+FRONTENDS = {"yosys": script_builtin, "slang": script_slang, "slang_ofx": script_slang_ofx}
+FRONTEND_STEPS = ("Verilog-2005 frontend", "AST frontend", "HIERARCHY pass")
+ERROR_RE = r"(?:[^\s:][^:]*:\d+(?:[.:-]\d+)*: )?ERROR:|[^\s:][^:]*:\d+(?:[.:-]\d+)*: error: "
+
+
+def failed_in_frontend(log):
+    """as flow/build_openxc7.py failed_in_frontend: the last step yosys announced"""
+    step = None
+    for line in log.splitlines():
+        m = re.match(r"\d+(?:\.\d+)*\. Executing (.+)", line)
+        if m:
+            step = m.group(1)
+    return step is None or step.startswith(FRONTEND_STEPS)
+
+
+def auto_result(e):
+    """`ofx build`'s front end (--frontend auto) on a test: the built-in parser's result when it reads the design
+    (or fails after reading it), else the slang_ofx result."""
+    y, s = e.get("yosys"), e.get("slang_ofx")
+    if y is None or s is None:
+        return None
+    if y["rc"] == 0 or not y.get("frontend_fail", True):
+        return y
+    return s
 
 
 def first_error(log):
     for line in log.splitlines():
-        if re.search(r"\bERROR\b|error:|Assert|terminate called|Segmentation", line):
+        if re.match(ERROR_RE, line) or re.search(r"Assertion .*failed|^terminate called|Segmentation fault", line):
             return line.strip()[:300]
     return log.strip().splitlines()[-1][:300] if log.strip() else ""
 
@@ -159,7 +201,7 @@ def run_one(rel, p, fe):
     if m:
         top = m.group(1).lstrip("\\")
     return {"rc": rc, "pass": passed, "secs": round(time.time() - t0, 2), "top": top, "timeout": TIMEOUT or int(p["timeout"]),
-            "error": "" if rc == 0 else first_error(log)}
+            "error": "" if rc == 0 else first_error(log), "frontend_fail": rc != 0 and failed_in_frontend(log)}
 
 
 def all_tests(only=None):
@@ -265,12 +307,15 @@ def cmd_ingest(a):
 
 def cmd_report(a):
     res = json.loads((CONFIG["out"] / "results.json").read_text())
-    fes = ["yosys", "slang", "vivado"]
     groups = {}
     for rel, e in res.items():
         groups.setdefault(e["group"], []).append(e)
-    print("| group | tests | yosys read_verilog -sv | yosys-slang | Vivado 2025.2 synth_design -rtl |")
-    print("|---|---|---|---|---|")
+        if auto_result(e) is not None:
+            e["auto"] = auto_result(e)
+    fes = ["yosys", "slang", "slang_ofx", "auto", "vivado"]
+    print("| group | tests | yosys read_verilog -sv | yosys-slang (sv-tests flags) | yosys-slang (ofx fallback flags) "
+          "| ofx build (auto) | Vivado 2025.2 synth_design -rtl |")
+    print("|---|---|---|---|---|---|---|")
     tot = {fe: [0, 0] for fe in fes}
     for g in sorted(groups, key=lambda x: (x.startswith("core:"), int(x.split("-")[1]) if x.startswith("chapter-") else 0, x)):
         es = groups[g]
@@ -283,6 +328,7 @@ def cmd_report(a):
             cells.append(f"{ok}/{len(ran)}" if ran else "-")
         print(f"| {g} | {len(es)} | " + " | ".join(cells) + " |")
     print("| **total** | %d | " % len(res) + " | ".join(f"**{tot[fe][0]}/{tot[fe][1]}**" for fe in fes) + " |")
+    fes = ["yosys", "slang", "vivado"]
     both = [e for e in res.values() if all(fe in e for fe in fes)]
     def cls(e):
         return "".join("P" if e[fe]["pass"] else "f" for fe in fes)

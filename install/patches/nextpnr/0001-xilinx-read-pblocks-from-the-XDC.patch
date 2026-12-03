@@ -29,7 +29,6 @@ The block RAM regrowth after placement now honours a cell's region.
 
 The router is not constrained: a Region bounds bels only.
 
-Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
  himbaechel/uarch/xilinx/bram_place.cc   |   4 +-
  himbaechel/uarch/xilinx/pack.cc         |   4 +

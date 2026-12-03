@@ -1,0 +1,30 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Finn Freas <finn.freas@gmail.com>
+Date: Sun, 15 Nov 2026 02:05:56 -0500
+Subject: [PATCH] placer_static: build the FFT tables before the parallel
+ run_fft (run-to-run nondeterminism)
+
+---
+ common/place/placer_static.cc | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/common/place/placer_static.cc b/common/place/placer_static.cc
+index 72c8fea2..cf73ce50 100644
+--- a/common/place/placer_static.cc
++++ b/common/place/placer_static.cc
+@@ -789,6 +789,12 @@ class StaticPlacer
+         cs_table_fft.resize(m * 3 / 2, 0);
+         work_area_fft.resize(std::round(std::sqrt(m)) + 2, 0);
+         work_area_fft.at(0) = 0;
++
++
++
++
++        FFTArray init_tables(m, m);
++        ddct2d(m, m, -1, init_tables.data(), nullptr, work_area_fft.data(), cs_table_fft.data());
+     }
+ 
+     template <typename TFunc> void iter_slithers(RealPair pos, StaticRect rect, TFunc func)
+-- 
+2.53.0
+

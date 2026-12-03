@@ -1,0 +1,1012 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Finn Freas <finn.freas@gmail.com>
+Date: Tue, 24 Nov 2026 03:10:44 -0500
+Subject: [PATCH] xilinx: hold verdict rule (fail below 0, guard band on
+ ICAPE2; -o hold-strict), -o hold-warn, LUT-RAM / SRL clocked starts,
+ clock-buffer insertion table
+
+Squash of these commits (build/rel56 rehearsal, source branch batch55r / dfxfix54):
+- c1bc51d4 xilinx: hold fix verdict: fail below 0 model slack (below the guard band on ICAPE2 pins), warn inside the band; -o hold-strict keeps failing below the band everywhere
+- b683387c xilinx: hold fix: -o hold-warn: the fix runs, what the model leaves is a warning (count and the five worst), hold never fails the run
+- 970d4cfd xilinx: hold model: an SRL / LUT-RAM read at a constant address is a clocked start (an FF fed only by it gets a hold check); route class lutram_a for the read address of a clocked LUT when the model has it; hold-warn lists the unbounded checks on their own
+- 77ca0db3 xilinx: hold-warn: the model acts after routing only and nothing it or the fix does raises an error; a partition is a region that holds its routing, has partition pins or excludes placement (a placement-only pblock is fixed); the re-analysis restores the error flag of before routing
+- 9f724d1b xilinx: hold model: clock crossings between buffers of one pad timed with a measured insertion table; crossings it cannot bound reported with their endpoint count
+- df55938a xilinx: hold model clock-buffer table: take the timer clock terms of the path (clock-to-clock, own clock route skew) back out
+---
+ common/kernel/timing.cc                     |  13 +-
+ common/kernel/timing.h                      |  10 +
+ himbaechel/uarch/xilinx/hardblock_timing.cc |  31 ++
+ himbaechel/uarch/xilinx/hold_fix.cc         | 135 +++++-
+ himbaechel/uarch/xilinx/hold_model.cc       | 463 ++++++++++++++++++--
+ himbaechel/uarch/xilinx/xilinx.cc           |  26 ++
+ himbaechel/uarch/xilinx/xilinx.h            |  25 ++
+ 7 files changed, 652 insertions(+), 51 deletions(-)
+
+diff --git a/common/kernel/timing.cc b/common/kernel/timing.cc
+index 24bdfb68..460abde3 100644
+--- a/common/kernel/timing.cc
++++ b/common/kernel/timing.cc
+@@ -1556,6 +1556,7 @@ static delay_t hold_adjustment(const Context *ctx, const CriticalPath &report, c
+     const CellInfo *launch = nullptr;
+     delay_t arrival = 0;
+     int n_logic = 0;
++    delay_t clock_terms = 0;
+     for (const auto &seg : report.segments) {
+         if (seg.type == T::CLK_TO_Q && launch == nullptr && ctx->cells.count(seg.to.first))
+             launch = ctx->cells.at(seg.to.first).get();
+@@ -1563,7 +1564,10 @@ static delay_t hold_adjustment(const Context *ctx, const CriticalPath &report, c
+             arrival += seg.delay;
+         if (seg.type == T::LOGIC)
+             n_logic++;
++        if (seg.type == T::CLK_SKEW || seg.type == T::CLK_TO_CLK)
++            clock_terms += seg.delay;
+     }
++    hold_model_hook.clock_terms = clock_terms;
+     return hold_model_hook.adjust(launch, capture, capture_port, arrival, n_logic);
+ }
+ 
+@@ -1733,10 +1737,15 @@ std::vector<CriticalPath> TimingAnalyser::get_min_delay_violations()
+                     hold_slack -= adj;
+ 
+ 
+-                    if (hold_slack < hold_model_hook.guard) {
++                    const delay_t guard =
++                            hold_model_hook.verdict_guard ? hold_model_hook.verdict_guard(ci, ep.first.port)
++                                                          : hold_model_hook.guard;
++                    if (hold_slack >= guard && hold_slack < hold_model_hook.guard && hold_model_hook.band)
++                        hold_model_hook.band->emplace_back(ci->name, ep.first.port, hold_slack);
++                    if (hold_slack < guard) {
+                         CriticalPath::Segment seg;
+                         seg.type = CriticalPath::Segment::Type::CLK_SKEW;
+-                        seg.delay = -adj - hold_model_hook.guard;
++                        seg.delay = -adj - guard;
+                         seg.from = seg.to = std::make_pair(ci->name, ep.first.port);
+                         seg.net = IdString();
+                         report.segments.push_back(seg);
+diff --git a/common/kernel/timing.h b/common/kernel/timing.h
+index 16b855ca..e837fc36 100644
+--- a/common/kernel/timing.h
++++ b/common/kernel/timing.h
+@@ -22,6 +22,7 @@
+ #define TIMING_H
+ 
+ #include <functional>
++#include <tuple>
+ #include "nextpnr.h"
+ 
+ NEXTPNR_NAMESPACE_BEGIN
+@@ -39,9 +40,18 @@ struct HoldModelHook
+             adjust;
+ 
+     std::vector<std::string> *explain = nullptr;
++
++
++
++    delay_t clock_terms = 0;
+ 
+ 
+     delay_t guard = 0;
++
++
++
++    std::function<delay_t(const CellInfo *capture, IdString capture_port)> verdict_guard;
++    std::vector<std::tuple<IdString, IdString, delay_t>> *band = nullptr;
+ };
+ extern HoldModelHook hold_model_hook;
+ 
+diff --git a/himbaechel/uarch/xilinx/hardblock_timing.cc b/himbaechel/uarch/xilinx/hardblock_timing.cc
+index 0b0e891b..ddc5d8e5 100644
+--- a/himbaechel/uarch/xilinx/hardblock_timing.cc
++++ b/himbaechel/uarch/xilinx/hardblock_timing.cc
+@@ -255,6 +255,25 @@ bool XilinxImpl::clock_pin_is_inverted(const CellInfo *cell, IdString clock_port
+     return false;
+ }
+ 
++bool XilinxImpl::clocked_lut_output(const CellInfo *cell, IdString port) const
++{
++    if (!di2_timed || cell->type != id_SLICE_LUTX || !port.in(id_O6, id_O5))
++        return false;
++    const PortInfo *clk = cell->ports.count(id_CLK) ? &cell->ports.at(id_CLK) : nullptr;
++    if (clk == nullptr || clk->net == nullptr || cell->ports.at(port).type != PORT_OUT)
++        return false;
++
++
++
++
++    for (IdString a : {id_A1, id_A2, id_A3, id_A4, id_A5, id_A6}) {
++        const NetInfo *n = cell->getPort(a);
++        if (n != nullptr && n->driver.cell != nullptr && !n->driver.cell->type.in(id_PSEUDO_GND, id_PSEUDO_VCC))
++            return false;
++    }
++    return true;
++}
++
+ TimingPortClass XilinxImpl::getPortTimingClass(const CellInfo *cell, IdString port, int &clockInfoCount) const
+ {
+     const HardblockTiming *t = hardblock_timing_of(cell);
+@@ -265,6 +284,11 @@ TimingPortClass XilinxImpl::getPortTimingClass(const CellInfo *cell, IdString po
+             clockInfoCount = 1;
+             return TMG_REGISTER_INPUT;
+         }
++        if (clocked_lut_output(cell, port)) {
++
++            clockInfoCount = 1;
++            return TMG_REGISTER_OUTPUT;
++        }
+         const TimingPortClass cls = ctx->get_port_timing_class_default(cell, port, clockInfoCount);
+         IdString partner;
+         if (cls != TMG_REGISTER_INPUT && ramb36_untimed_half(cell, port, partner))
+@@ -302,6 +326,13 @@ TimingClockingInfo XilinxImpl::getPortClockingInfo(const CellInfo *cell, IdStrin
+             di.hold = DelayPair(100);
+             return di;
+         }
++        if (clocked_lut_output(cell, port)) {
++            TimingClockingInfo q;
++            q.clock_port = id_CLK;
++            q.edge = clock_pin_is_inverted(cell, id_CLK) ? FALLING_EDGE : RISING_EDGE;
++            q.clockToQ = DelayQuad(lutram_clk_o);
++            return q;
++        }
+         IdString partner;
+         int n_default = 0;
+         const bool mirrored = ctx->get_port_timing_class_default(cell, port, n_default) != TMG_REGISTER_INPUT &&
+diff --git a/himbaechel/uarch/xilinx/hold_fix.cc b/himbaechel/uarch/xilinx/hold_fix.cc
+index 97d2f975..1d1c9f03 100644
+--- a/himbaechel/uarch/xilinx/hold_fix.cc
++++ b/himbaechel/uarch/xilinx/hold_fix.cc
+@@ -718,23 +718,55 @@ static BelId place_hold_buffer(XilinxImpl *impl, Context *ctx, CellInfo *buf, Lo
+     return BelId();
+ }
+ 
++bool XilinxImpl::hold_partitioned(std::string &why) const
++{
++    const ArchArgs &args = ctx->args;
++    for (const char *o : {"prerouted", "partition-pins", "preplaced"})
++        if (args.options.count(o)) {
++            why = std::string("-o ") + o;
++            return true;
++        }
++    if (bool_or_default(ctx->settings, ctx->id("router2/regionKeepOut"), false)) {
++        why = "--router2-region-keep-out";
++        return true;
++    }
++    for (const auto &r : ctx->region) {
++        const Region *reg = r.second.get();
++        if (!reg->partition_pins.empty() || reg->constr_pips || reg->constr_wires) {
++            why = "region '" + reg->name.str(ctx) + "' holds its routing or has partition pins";
++            return true;
++        }
++    }
++    if (!exclusive_pblock_bels.empty()) {
++        why = "an EXCLUDE_PLACEMENT pblock";
++        return true;
++    }
++    return false;
++}
++
+ void XilinxImpl::fixup_hold()
+ {
+     const ArchArgs &args = ctx->args;
+     if (!args.options.count("hold-fix"))
+         return;
+-
+-
+-
+-    const bool partitioned = !ctx->region.empty() || args.options.count("prerouted") ||
+-                             args.options.count("partition-pins") || args.options.count("preplaced");
+-    if (partitioned) {
+-        log_warning("Hold-fix: not run in a partitioned build (pblocks / prerouted / partition pins); %zu hold "
+-                    "violation(s) left in the report.\n",
+-                    ctx->timing_result.min_delay_violations.size());
++
++
++
++
++
++    std::string partition_why;
++    const bool partitioned = hold_partitioned(partition_why);
++    const bool warn_mode_early = args.options.count("hold-warn") != 0;
++    if (partitioned && !warn_mode_early) {
++        log_warning("Hold-fix: not run in a partitioned build (%s); %zu hold violation(s) left in the report.\n",
++                    partition_why.c_str(), ctx->timing_result.min_delay_violations.size());
+         log_info("Hold-fix verdict: %zu hold violation(s) remain.\n", ctx->timing_result.min_delay_violations.size());
+         return;
+     }
++    if (partitioned)
++        log_warning("Hold-fix: not run in a partitioned build (%s); what the model flags is reported below "
++                    "(-o hold-warn).\n",
++                    partition_why.c_str());
+     int max_passes = DEFAULT_MAX_PASSES;
+     {
+         std::string v = args.options["hold-fix"].as<std::string>();
+@@ -746,6 +778,8 @@ void XilinxImpl::fixup_hold()
+             }
+         }
+     }
++    if (partitioned)
++        max_passes = 0;
+ 
+ 
+     int search_budget = 0;
+@@ -1315,6 +1349,29 @@ void XilinxImpl::fixup_hold()
+     }
+ 
+     bool anything_was_fixed = total_detours > 0 || total_buffers > 0 || total_short_zero > 0;
++
++
++
++
++
++
++    const bool warn_mode = args.options.count("hold-warn") != 0;
++    const bool verdict_rule = report_wns && (warn_mode || !args.options.count("hold-strict"));
++    std::vector<std::tuple<IdString, IdString, delay_t>> band;
++    if (verdict_rule && warn_mode) {
++        hold_model_hook.verdict_guard = [](const CellInfo *, IdString) {
++            return std::numeric_limits<delay_t>::lowest();
++        };
++        hold_model_hook.band = &band;
++    } else if (verdict_rule) {
++        const delay_t g = hold_model_hook.guard;
++
++        const IdString icap = ctx->id("ICAP_ICAP");
++        hold_model_hook.verdict_guard = [g, icap](const CellInfo *c, IdString) {
++            return c->type == icap || c->type == id_ICAPE2 ? g : 0;
++        };
++        hold_model_hook.band = &band;
++    }
+     if (anything_was_fixed) {
+         log_info("Hold-fix: %d detour(s) + %d feedthrough buffer(s) total; %zu hold violation(s) remain.\n",
+                  total_detours, total_buffers, ctx->timing_result.min_delay_violations.size());
+@@ -1332,10 +1389,68 @@ void XilinxImpl::fixup_hold()
+         // still surface real timing failures.  The fmax is computed too:
+         // update_results replaces ctx->timing_result, which --report reads, and
+         // without it the report of a fixed design has an empty fmax.
+-        had_nonfatal_error = false;
++        had_nonfatal_error = nonfatal_before_route;
++
++        timing_analysis(ctx, false , true , false , true ,
++                        true );
++    } else if (verdict_rule) {
++
++        had_nonfatal_error = nonfatal_before_route;
++
+         timing_analysis(ctx, false /*histogram*/, true /*fmax*/, false /*path*/, true /*warn_on_failure*/,
+                         true /*update_results*/);
+     }
++    if (verdict_rule) {
++        hold_model_hook.verdict_guard = nullptr;
++        hold_model_hook.band = nullptr;
++        if (warn_mode)
++            log_info("Hold-fix: verdict: warnings only (-o hold-warn): what the model leaves below the %d ps guard band "
++                     "is reported, the run does not fail on hold.\n",
++                     int(hold_model_hook.guard));
++        else
++            log_info("Hold-fix: verdict: fail below 0 model slack (below the %d ps guard band on ICAPE2 pins); "
++                     "-o hold-strict fails below the guard band everywhere.\n",
++                     int(hold_model_hook.guard));
++        if (!band.empty()) {
++            std::sort(band.begin(), band.end(),
++                      [](const std::tuple<IdString, IdString, delay_t> &a,
++                         const std::tuple<IdString, IdString, delay_t> &b) { return std::get<2>(a) < std::get<2>(b); });
++
++            std::vector<std::tuple<IdString, IdString, delay_t>> uniq;
++            pool<std::pair<IdString, IdString>> seen_band;
++            for (auto &x : band)
++                if (seen_band.insert({std::get<0>(x), std::get<1>(x)}).second)
++                    uniq.push_back(x);
++
++            std::vector<std::tuple<IdString, IdString, delay_t>> unbounded, bounded;
++            for (auto &x : uniq)
++                (std::get<2>(x) <= -hold_unmodelled / 2 ? unbounded : bounded).push_back(x);
++            if (warn_mode)
++                log_warning("Hold-fix: %zu endpoint(s) left below the %d ps guard band by the model (%zu below 0), not "
++                            "failing (-o hold-warn)%s\n",
++                            bounded.size(), int(hold_model_hook.guard),
++                            size_t(std::count_if(bounded.begin(), bounded.end(),
++                                                 [](const std::tuple<IdString, IdString, delay_t> &x) {
++                                                     return std::get<2>(x) < 0;
++                                                 })),
++                            bounded.empty() ? "." : "; the worst:");
++            else
++                log_warning("Hold-fix: %zu endpoint(s) left inside the guard band (model slack in [0, %d) ps), not "
++                            "failing; the worst:\n",
++                            bounded.size(), int(hold_model_hook.guard));
++            for (size_t i = 0; i < bounded.size() && i < 5; i++)
++                log_warning("    %4d ps  %s.%s\n", int(std::get<2>(bounded[i])), std::get<0>(bounded[i]).c_str(ctx),
++                            std::get<1>(bounded[i]).c_str(ctx));
++            if (!unbounded.empty()) {
++                log_warning("Hold-fix: %zu hold check(s) the model cannot bound (no slack known), not failing "
++                            "(-o hold-warn); the first:\n",
++                            unbounded.size());
++                for (size_t i = 0; i < unbounded.size() && i < 5; i++)
++                    log_warning("    unbounded  %s.%s\n", std::get<0>(unbounded[i]).c_str(ctx),
++                                std::get<1>(unbounded[i]).c_str(ctx));
++            }
++        }
++    }
+     if (search_budget > 0)
+         log_info("Hold-fix: detour search kept %d at the guard, %d at zero slack, found none for %d (%ld expansions).\n",
+                  search_stats.guard, search_stats.zero, search_stats.failed, search_stats.expansions);
+diff --git a/himbaechel/uarch/xilinx/hold_model.cc b/himbaechel/uarch/xilinx/hold_model.cc
+index 01a9686d..11002e20 100644
+--- a/himbaechel/uarch/xilinx/hold_model.cc
++++ b/himbaechel/uarch/xilinx/hold_model.cc
+@@ -38,6 +38,7 @@
+ #include <cctype>
+ #include <fstream>
+ #include <map>
++#include <set>
+ #include <sstream>
+ 
+ #include "log.h"
+@@ -68,6 +69,15 @@ struct HoldModelParams
+     std::string leaf_bufg;
+     delay_t leaf_margin = 10, leaf_unseen = 100, leaf_step = 40;
+     int leaf_far_lo = -1, leaf_far_hi = 1 << 30;
++
++
++
++
++
++    dict<std::string, delay_t> xclk_ins;
++    std::vector<std::string> xclk_pads;
++
++    delay_t xclk_ratio = 1000, xclk_hold_slow = 0;
+ };
+ 
+ HoldModelParams default_params()
+@@ -119,6 +129,24 @@ HoldModelParams default_params()
+     p.margin = -35;
+     p.dies = {"xc7a50t"};
+ 
++
++
++
++    p.xclk_ins = {{"fast.early.BUFG.X0Y0", 1204},  {"fast.early.BUFG.X0Y1", 1187},  {"fast.early.BUFG.X1Y0", 1201},
++                  {"fast.early.BUFG.X1Y1", 1184},  {"fast.early.BUFH.X1Y1", 1189},  {"fast.early.BUFIO.X1Y1", 729},
++                  {"fast.early.BUFR.X1Y0", 574},   {"fast.early.BUFR.X1Y1", 560},   {"slow.early.BUFG.X0Y0", 3365},
++                  {"slow.early.BUFG.X0Y1", 3336},  {"slow.early.BUFG.X1Y0", 3361},  {"slow.early.BUFG.X1Y1", 3332},
++                  {"slow.early.BUFH.X1Y1", 3338},  {"slow.early.BUFIO.X1Y1", 2039}, {"slow.early.BUFR.X1Y0", 1681},
++                  {"slow.early.BUFR.X1Y1", 1663},  {"fast.late.BUFG.X0Y0", 1572},   {"fast.late.BUFG.X0Y1", 1555},
++                  {"fast.late.BUFG.X1Y0", 1570},   {"fast.late.BUFG.X1Y1", 1564},   {"fast.late.BUFH.X1Y1", 1555},
++                  {"fast.late.BUFR.X1Y0", 915},    {"fast.late.BUFR.X1Y1", 915},    {"slow.late.BUFG.X0Y0", 3674},
++                  {"slow.late.BUFG.X0Y1", 3645},   {"slow.late.BUFG.X1Y0", 3672},   {"slow.late.BUFG.X1Y1", 3656},
++                  {"slow.late.BUFH.X1Y1", 3646},   {"slow.late.BUFR.X1Y0", 1865},   {"slow.late.BUFR.X1Y1", 1865}};
++    p.xclk_pads = {"X114Y77/IOB_X0Y1"};
++
++
++    p.xclk_ratio = 1600;
++    p.xclk_hold_slow = 370;
+     return p;
+ }
+ 
+@@ -180,6 +208,60 @@ const NetInfo *clock_net(const Context *ctx, const CellInfo *cell)
+ }
+ }
+ 
++namespace {
++
++
++
++struct ClockPath
++{
++    std::string buf, path;
++    const NetInfo *source = nullptr;
++};
++
++std::string clock_element(const Context *ctx, const CellInfo *d)
++{
++    const std::string t = d->type.str(ctx);
++    for (const char *p : {"BUFG", "BUFH", "BUFR", "BUFIO", "BUFMR", "MMCM", "PLL"})
++        if (t.rfind(p, 0) == 0)
++            return p;
++    if (t.find("INBUF") != std::string::npos || t.find("IBUF") != std::string::npos || t == "PAD")
++        return "pad";
++    return "fabric";
++}
++
++ClockPath clock_path(const Context *ctx, const NetInfo *net)
++{
++    ClockPath cp;
++    std::vector<std::string> elems;
++    const NetInfo *n = net;
++    for (int i = 0; i < 8 && n != nullptr; i++) {
++        cp.source = n;
++        const CellInfo *d = n->driver.cell;
++        if (d == nullptr) {
++            elems.push_back("none");
++            break;
++        }
++        const std::string e = clock_element(ctx, d);
++        elems.push_back(e);
++        if (e == "pad" || e == "fabric")
++            break;
++        const NetInfo *up = nullptr;
++        for (const char *pn : {"I0", "I", "CLKIN1", "CLKIN"}) {
++            auto it = d->ports.find(ctx->id(pn));
++            if (it != d->ports.end() && it->second.type == PORT_IN && it->second.net != nullptr) {
++                up = it->second.net;
++                break;
++            }
++        }
++        n = up;
++    }
++    cp.buf = elems.empty() ? "none" : elems.front();
++    for (auto it = elems.rbegin(); it != elems.rend(); ++it)
++        cp.path += (cp.path.empty() ? "" : ">") + *it;
++    return cp;
++}
++}
++
+ void XilinxImpl::init_hold_model()
+ {
+     if (!ctx->args.options.count("hold-model")) {
+@@ -199,6 +281,14 @@ void XilinxImpl::init_hold_model()
+         log_error("hold-guard: %d ps, expected 0 or more\n", guard);
+     hold_model_hook.guard = guard;
+     log_info("hold-model: guard band %d ps (a hold check fails below this model slack; -o hold-guard)\n", guard);
++    if (ctx->args.options.count("hold-warn") && ctx->args.options.count("hold-fix")) {
++        hold_warn_mode = true;
++        parked_hold_hook = hold_model_hook;
++        hold_model_hook.route_min = nullptr;
++        hold_model_hook.adjust = nullptr;
++        log_info("hold-model: -o hold-warn: the model acts after routing only; the timing reports up to then are the "
++                 "timer's own\n");
++    }
+ }
+ 
+ void XilinxImpl::install_hold_model(const std::string &file)
+@@ -239,6 +329,24 @@ void XilinxImpl::install_hold_model(const std::string &file)
+                 prm.margin = std::stoi(a);
+             else if (key == "die" && (ls >> a))
+                 prm.dies.push_back(a);
++            else if (key == "xclk" && (ls >> a)) {
++
++                if (a == "ins" && (ls >> b)) {
++                    std::string c;
++                    ls >> c;
++                    prm.xclk_ins[b] = std::stoi(c);
++                } else if (a == "pad" && (ls >> b))
++                    prm.xclk_pads.push_back(b);
++                else if (a == "ratio" && (ls >> b))
++                    prm.xclk_ratio = std::stoi(b);
++                else if (a == "hold_slow" && (ls >> b))
++                    prm.xclk_hold_slow = std::stoi(b);
++                else if (a == "off") {
++                    prm.xclk_ins.clear();
++                    prm.xclk_pads.clear();
++                } else
++                    log_error("hold-model: bad line '%s' in '%s'\n", line.c_str(), file.c_str());
++            }
+             else if (key == "leaf" && (ls >> a >> b)) {
+                 std::string c, d;
+                 if (a == "late" && (ls >> c >> d))
+@@ -299,11 +407,17 @@ void XilinxImpl::install_hold_model(const std::string &file)
+                 row = i;
+     };
+     auto shared = std::make_shared<HoldModelParams>(prm);
+-    hold_model_hook.route_min = [c, shared](const NetInfo *net, const PortRef &sink, delay_t max_delay) -> delay_t {
++    lutram_clk_o = prm.ram_clk_o;
++    hold_model_hook.route_min =[c, shared](const NetInfo *net, const PortRef &sink, delay_t max_delay) -> delay_t {
+         (void)net;
+         if (sink.cell == nullptr)
+             return max_delay;
+-        const std::string rc = route_class(sink_class(c, sink.cell, sink.port));
++        std::string rc = route_class(sink_class(c, sink.cell, sink.port));
++
++
++        if (rc == "lut" && sink.cell->type == id_SLICE_LUTX && sink.cell->getPort(id_CLK) != nullptr &&
++            shared->route.count("lutram_a"))
++            rc = "lutram_a";
+         if (rc == "bram_addr" && shared->route2.count(rc)) {
+ 
+ 
+@@ -335,6 +449,44 @@ void XilinxImpl::install_hold_model(const std::string &file)
+             bound = std::max(bound, delay_t(it2->second.first * max_delay) - it2->second.second);
+         return std::max<delay_t>(0, std::min(bound, max_delay));
+     };
++    hold_clock_flagged = std::make_shared<pool<std::pair<IdString, IdString>>>();
++    auto flagged = hold_clock_flagged;
++    hold_clock_modelled = std::make_shared<pool<std::pair<IdString, IdString>>>();
++    auto modelled = hold_clock_modelled;
++
++
++    struct XClk
++    {
++        std::string cls;
++        const NetInfo *source = nullptr;
++    };
++    auto xclk_of = [c, shared](const NetInfo *clk) -> XClk {
++        XClk x;
++        if (clk == nullptr || clk->driver.cell == nullptr || shared->xclk_ins.empty())
++            return x;
++        const ClockPath cp = clock_path(c, clk);
++        static const std::map<std::string, std::string> classes = {
++                {"pad>BUFG", "BUFG"}, {"pad>BUFR", "BUFR"}, {"pad>BUFG>BUFH", "BUFH"}, {"pad>BUFIO", "BUFIO"}};
++        auto it = classes.find(cp.path);
++        if (it == classes.end() || cp.source == nullptr || cp.source->driver.cell == nullptr)
++            return x;
++        const CellInfo *pad = cp.source->driver.cell;
++        if (pad->bel == BelId())
++            return x;
++        const std::string bel = c->getBelName(pad->bel).str(c);
++        if (std::find(shared->xclk_pads.begin(), shared->xclk_pads.end(), bel.substr(0, bel.find('.'))) ==
++            shared->xclk_pads.end())
++            return x;
++        x.cls = it->second;
++        if (x.cls == "BUFR") {
++            const CellInfo *b = clk->driver.cell;
++            auto dv = b->params.find(c->id("BUFR_DIVIDE"));
++            if (dv != b->params.end() && !(dv->second.is_string && dv->second.as_string() == "BYPASS"))
++                x.cls = "BUFRdiv";
++        }
++        x.source = cp.source;
++        return x;
++    };
+     auto warned = std::make_shared<pool<std::string>>();
+     auto unmodelled = [c, warned](const std::string &why) {
+         if (!warned->count(why)) {
+@@ -363,7 +515,8 @@ void XilinxImpl::install_hold_model(const std::string &file)
+     using WalkFn = std::function<const Cone &(const NetInfo *, int, Memo &)>;
+     auto walk = std::make_shared<WalkFn>();
+     WalkFn *self = walk.get();
+-    *walk = [c, shared, self](const NetInfo *net, int depth, Memo &memo) -> const Cone & {
++    const XilinxImpl *impl = this;
++    *walk = [c, impl, shared, self](const NetInfo *net, int depth, Memo &memo) -> const Cone & {
+         const auto key = std::make_pair(net, depth);
+         auto found = memo.find(key);
+         if (found != memo.end())
+@@ -382,7 +535,7 @@ void XilinxImpl::install_hold_model(const std::string &file)
+         const TimingPortClass cls = d != nullptr ? c->getPortTimingClass(d, net->driver.port, n) : TMG_IGNORE;
+         if (d == nullptr) {
+             cone.io = true;
+-        } else if (cls == TMG_REGISTER_OUTPUT && n > 0) {
++        } else if (cls == TMG_REGISTER_OUTPUT && n > 0 && !impl->clocked_lut_output(d, net->driver.port)) {
+             add(d, c->getPortClockingInfo(d, net->driver.port, 0).clockToQ.minDelay());
+         } else if (cls != TMG_GEN_CLOCK && cls != TMG_IGNORE) {
+ 
+@@ -413,7 +566,7 @@ void XilinxImpl::install_hold_model(const std::string &file)
+         }
+         return memo.emplace(key, std::move(cone)).first->second;
+     };
+-    hold_model_hook.adjust = [c, shared, region, die_measured, unmodelled, walk, rows](
++    hold_model_hook.adjust = [c, shared, region, die_measured, unmodelled, walk, rows, flagged, modelled, xclk_of](
+                                      const CellInfo *launch, const CellInfo *capture, IdString port,
+                                      delay_t arrival, int n_logic) -> delay_t {
+         if (capture->bel == BelId())
+@@ -432,9 +585,27 @@ void XilinxImpl::install_hold_model(const std::string &file)
+             return unmodelled("a path from an input port or a clockless startpoint");
+         const NetInfo *cclk = clock_net(c, capture);
+         const CellInfo *drv = cclk != nullptr ? cclk->driver.cell : nullptr;
+-        if (drv == nullptr || drv->type.str(c).rfind("BUFG", 0) != 0)
++        const bool cap_bufg = drv != nullptr && drv->type.str(c).rfind("BUFG", 0) == 0;
++
++
++
++        XClk cx_v;
++        bool cx_done = false;
++        auto get_cx = [&]() -> const XClk & {
++            if (!cx_done) {
++                cx_done = true;
++                if (capture->type == id_SLICE_FFX)
++                    cx_v = xclk_of(cclk);
++            }
++            return cx_v;
++        };
++        auto not_bufg = [&]() {
++            flagged->insert(std::make_pair(capture->name, port));
+             return unmodelled(std::string("clock ") + (cclk ? cclk->name.str(c) : "?") + " (driver " +
+                               (drv ? drv->type.str(c) : "none") + ", not a BUFG)");
++        };
++        if (!cap_bufg && (get_cx().cls.empty() || get_cx().cls == "BUFRdiv"))
++            return not_bufg();
+         const NetInfo *dnet = capture->getPort(port);
+         PortRef pr;
+         pr.cell = const_cast<CellInfo *>(capture);
+@@ -552,38 +723,6 @@ void XilinxImpl::install_hold_model(const std::string &file)
+             rel = lr == cr ? "col" : "row";
+             return shared->skew.at(kind + "." + rel);
+         };
+-        auto *ex = hold_model_hook.explain;
+-        auto bel_name = [c](const CellInfo *ci) {
+-            return ci->bel == BelId() ? std::string("-") : c->getBelName(ci->bel).str(c);
+-        };
+-        delay_t worst = std::numeric_limits<delay_t>::max();
+-        for (const auto &s : starts) {
+-            if (s.cell->bel == BelId())
+-                continue;
+-            const NetInfo *lclk = clock_net(c, s.cell);
+-            if (lclk != cclk)
+-                return unmodelled(std::string("clocks ") + (lclk ? lclk->name.str(c) : "?") + " -> " +
+-                                  cclk->name.str(c) + " (two clock nets)");
+-            std::string rel;
+-            const delay_t sk = skew_of(s.cell, rel);
+-            worst = std::min(worst, s.arrival - sk);
+-            if (ex)
+-                ex->push_back("S\t" + s.cell->name.str(c) + "\t" + bel_name(s.cell) + "\t" + rel + "\t" +
+-                              std::to_string(s.arrival) + "\t" + std::to_string(sk) + "\t" +
+-                              std::to_string(s.arrival - sk));
+-        }
+-        {
+-
+-            if (clock_net(c, launch) != cclk)
+-                return unmodelled(std::string("clocks -> ") + cclk->name.str(c) + " (two clock nets)");
+-            std::string rel;
+-            const delay_t sk = skew_of(launch, rel);
+-            const delay_t a = arrival - n_logic * shared->logic;
+-            worst = std::min(worst, a - sk);
+-            if (ex)
+-                ex->push_back("T\t" + launch->name.str(c) + "\t" + bel_name(launch) + "\t" + rel + "\t" +
+-                              std::to_string(a) + "\t" + std::to_string(sk) + "\t" + std::to_string(a - sk));
+-        }
+         const std::string cls = sink_class(c, capture, port);
+         std::string hcls = cls;
+         if (cls == "ff_d" && shared->hold.count("ff_d_route")) {
+@@ -621,13 +760,121 @@ void XilinxImpl::install_hold_model(const std::string &file)
+             hold_now = c->getPortClockingInfo(capture, port, 0).hold.maxDelay();
+         auto h = shared->hold.find(hcls);
+         const delay_t hold_fix_up = h != shared->hold.end() && n > 0 ? h->second - hold_now : 0;
++
++
++        auto cross = [&](const CellInfo *l, const NetInfo *lclk, delay_t a, delay_t &z, std::string &rel) -> bool {
++            const XClk &cx = get_cx();
++            if (cx.cls.empty() || cx.cls == "BUFRdiv")
++                return false;
++            const XClk lx = xclk_of(lclk);
++            if (lx.cls.empty() || lx.source != cx.source)
++                return false;
++            int lc, lr;
++            region(l, lc, lr);
++
++            const std::string lcls = lx.cls == "BUFRdiv" ? "BUFR" : lx.cls;
++            auto get = [&](const std::string &k, delay_t &v) {
++                auto it = shared->xclk_ins.find(k);
++                if (it == shared->xclk_ins.end())
++                    return false;
++                v = it->second;
++                return true;
++            };
++            delay_t ef, es, lf, ls;
++            const std::string lr_name = rname(lc, lr), cr_name = rname(cc, cr);
++            if (!get("fast.early." + lcls + "." + lr_name, ef) || !get("slow.early." + lcls + "." + lr_name, es) ||
++                !get("fast.late." + cx.cls + "." + cr_name, lf) || !get("slow.late." + cx.cls + "." + cr_name, ls))
++                return false;
++            const delay_t zf = a - (lf - ef) - (hold_now + hold_fix_up);
++            const delay_t zs = delay_t(int64_t(a) * shared->xclk_ratio / 1000) - (ls - es) - shared->xclk_hold_slow;
++            z = std::min(zf, zs);
++            rel = "xclk:" + lx.cls + "." + lr_name + ">" + cx.cls + "." + cr_name + ":fast" + std::to_string(lf - ef) +
++                  ":slow" + std::to_string(ls - es);
++            return true;
++        };
++        auto *ex = hold_model_hook.explain;
++        auto bel_name = [c](const CellInfo *ci) {
++            return ci->bel == BelId() ? std::string("-") : c->getBelName(ci->bel).str(c);
++        };
++        delay_t worst = std::numeric_limits<delay_t>::max();
++        delay_t zx = std::numeric_limits<delay_t>::max();
++        bool any_cross = false;
++        for (const auto &s : starts) {
++            if (s.cell->bel == BelId())
++                continue;
++            const NetInfo *lclk = clock_net(c, s.cell);
++            if (lclk != cclk) {
++                delay_t z;
++                std::string rel;
++                if (!cross(s.cell, lclk, s.arrival, z, rel)) {
++                    flagged->insert(std::make_pair(capture->name, port));
++                    return unmodelled(std::string("clocks ") + (lclk ? lclk->name.str(c) : "?") + " -> " +
++                                      cclk->name.str(c) + " (two clock nets)");
++                }
++                zx = std::min(zx, z);
++                any_cross = true;
++                if (ex)
++                    ex->push_back("S\t" + s.cell->name.str(c) + "\t" + bel_name(s.cell) + "\t" + rel + "\t" +
++                                  std::to_string(s.arrival) + "\t-\t" + std::to_string(z));
++                continue;
++            }
++            if (!cap_bufg)
++                return not_bufg();
++            std::string rel;
++            const delay_t sk = skew_of(s.cell, rel);
++            worst = std::min(worst, s.arrival - sk);
++            if (ex)
++                ex->push_back("S\t" + s.cell->name.str(c) + "\t" + bel_name(s.cell) + "\t" + rel + "\t" +
++                              std::to_string(s.arrival) + "\t" + std::to_string(sk) + "\t" +
++                              std::to_string(s.arrival - sk));
++        }
++        {
++
++            const NetInfo *tclk = clock_net(c, launch);
++            if (tclk != cclk) {
++                delay_t z;
++                std::string rel;
++                const delay_t a = arrival - n_logic * shared->logic;
++                if (!cross(launch, tclk, a, z, rel)) {
++                    flagged->insert(std::make_pair(capture->name, port));
++                    return unmodelled(std::string("clocks -> ") + cclk->name.str(c) + " (two clock nets)");
++                }
++                zx = std::min(zx, z);
++                any_cross = true;
++                if (ex)
++                    ex->push_back("T\t" + launch->name.str(c) + "\t" + bel_name(launch) + "\t" + rel + "\t" +
++                                  std::to_string(a) + "\t-\t" + std::to_string(z));
++            } else {
++                if (!cap_bufg)
++                    return not_bufg();
++                std::string rel;
++                const delay_t sk = skew_of(launch, rel);
++                const delay_t a = arrival - n_logic * shared->logic;
++                worst = std::min(worst, a - sk);
++                if (ex)
++                    ex->push_back("T\t" + launch->name.str(c) + "\t" + bel_name(launch) + "\t" + rel + "\t" +
++                                  std::to_string(a) + "\t" + std::to_string(sk) + "\t" + std::to_string(a - sk));
++            }
++        }
+         if (ex)
+             ex->push_back("H\t" + cls + "\t" + hcls + "\t" + std::to_string(hold_now) + "\t" +
+                           std::to_string(hold_now + hold_fix_up) + "\t" + std::to_string(r0) + "\t" +
+                           std::to_string(worst) + "\t" + std::to_string(shared->margin) + "\t" +
+                           (leaf_ok ? "leaf" : "noleaf"));
+ 
+-        return arrival - worst + hold_fix_up + shared->margin;
++        if (!any_cross)
++            return arrival - worst + hold_fix_up + shared->margin;
++
++
++
++        modelled->insert(std::make_pair(capture->name, port));
++        delay_t z = zx;
++        if (worst != std::numeric_limits<delay_t>::max())
++            z = std::min(z, worst - (hold_now + hold_fix_up) - shared->margin);
++        if (ex)
++            ex->push_back("XC\t" + std::to_string(zx) + "\t" + std::to_string(z) + "\t" +
++                          std::to_string(hold_model_hook.clock_terms));
++        return arrival - hold_now + hold_model_hook.clock_terms - z;
+     };
+ }
+ 
+@@ -636,4 +883,142 @@ std::string XilinxImpl::hold_sink_class(const CellInfo *cell, IdString port) con
+     return sink_class(ctx, cell, port);
+ }
+ 
++
++void XilinxImpl::check_clock_crossings()
++{
++
++
++    std::map<const NetInfo *, std::vector<const NetInfo *>> memo;
++    std::set<const NetInfo *> busy;
++    std::function<const std::vector<const NetInfo *> &(const NetInfo *)> cone;
++    cone = [&](const NetInfo *net) -> const std::vector<const NetInfo *> & {
++        auto found = memo.find(net);
++        if (found != memo.end())
++            return found->second;
++        std::vector<const NetInfo *> clocks;
++        auto add = [&clocks](const NetInfo *k) {
++            if (k != nullptr && std::find(clocks.begin(), clocks.end(), k) == clocks.end())
++                clocks.push_back(k);
++        };
++        const CellInfo *d = net->driver.cell;
++        if (d != nullptr && !busy.count(net)) {
++            busy.insert(net);
++            int n = 0;
++            const TimingPortClass cls = ctx->getPortTimingClass(d, net->driver.port, n);
++            if (cls == TMG_REGISTER_OUTPUT && n > 0) {
++                const IdString cp = ctx->getPortClockingInfo(d, net->driver.port, 0).clock_port;
++                add(d->getPort(cp));
++            } else if (cls == TMG_COMB_OUTPUT) {
++                if (d->type == id_SLICE_LUTX && d->getPort(id_CLK) != nullptr)
++                    add(d->getPort(id_CLK));
++                for (auto &p : d->ports) {
++                    if (p.second.type != PORT_IN || p.second.net == nullptr)
++                        continue;
++                    DelayQuad dq;
++                    if (!ctx->getCellDelay(d, p.first, net->driver.port, dq))
++                        continue;
++                    for (const NetInfo *k : cone(p.second.net))
++                        add(k);
++                }
++            }
++            busy.erase(net);
++        }
++        return memo.emplace(net, std::move(clocks)).first->second;
++    };
++    std::map<const NetInfo *, ClockPath> paths;
++    auto path_of = [&](const NetInfo *k) -> const ClockPath & {
++        auto it = paths.find(k);
++        if (it == paths.end())
++            it = paths.emplace(k, clock_path(ctx, k)).first;
++        return it->second;
++    };
++    struct Group
++    {
++        int endpoints = 0, timed = 0, modelled = 0;
++        std::string example;
++    };
++    std::map<std::string, Group> groups;
++    int n_diff = 0, n_same = 0, n_diff_untimed = 0, n_modelled = 0;
++    for (auto &ci : ctx->cells) {
++        const CellInfo *cell = ci.second.get();
++        for (auto &p : cell->ports) {
++            if (p.second.type != PORT_IN || p.second.net == nullptr)
++                continue;
++            int n = 0;
++            if (ctx->getPortTimingClass(cell, p.first, n) != TMG_REGISTER_INPUT || n == 0)
++                continue;
++            const NetInfo *cclk = cell->getPort(ctx->getPortClockingInfo(cell, p.first, 0).clock_port);
++            if (cclk == nullptr)
++                continue;
++            const ClockPath &cpath = path_of(cclk);
++
++            const NetInfo *other = nullptr;
++            bool diff = false;
++            for (const NetInfo *lclk : cone(p.second.net)) {
++                if (lclk == cclk)
++                    continue;
++                const bool d = path_of(lclk).buf != cpath.buf;
++                if (other == nullptr || (d && !diff)) {
++                    other = lclk;
++                    diff = d;
++                }
++            }
++            if (other == nullptr)
++                continue;
++            const ClockPath &lpath = path_of(other);
++            const auto ep = std::make_pair(cell->name, p.first);
++            const bool timed = hold_clock_flagged && hold_clock_flagged->count(ep);
++
++            const bool by_table = !timed && hold_clock_modelled && hold_clock_modelled->count(ep);
++            const bool one_source = lpath.source == cpath.source;
++            const std::string key = lpath.buf + " -> " + cpath.buf + " (" + lpath.path + " -> " + cpath.path + ", " +
++                                    (one_source ? "one source" : "two sources") + ")";
++            Group &g = groups[key];
++            g.endpoints++;
++            if (timed)
++                g.timed++;
++            if (by_table)
++                g.modelled++;
++            if (g.example.empty())
++                g.example = other->name.str(ctx) + " -> " + cell->name.str(ctx) + "/" + p.first.str(ctx);
++            if (by_table) {
++                n_modelled++;
++                continue;
++            }
++            if (diff) {
++                n_diff++;
++                if (!timed)
++                    n_diff_untimed++;
++            } else
++                n_same++;
++        }
++    }
++    if (groups.empty()) {
++        log_info("hold-model: no register is captured on another clock net than one of its startpoints\n");
++        return;
++    }
++    log_info("hold-model: clock crossings (launch -> capture clock buffer: endpoints, reported unmodelled by the "
++             "timer, timed with the clock-buffer table):\n");
++    for (auto &g : groups)
++        log_info("    %s: %d endpoint(s), %d unmodelled, %d by the table, e.g. %s\n", g.first.c_str(),
++                 g.second.endpoints, g.second.timed, g.second.modelled, g.second.example.c_str());
++    if (n_modelled > 0)
++        log_info("hold-model: %d endpoint(s) between clock buffers of one pad timed with the measured clock-buffer "
++                 "insertion table\n",
++                 n_modelled);
++    if (n_same > 0)
++        log_warning("hold-model: not modelled: %d endpoint(s) between two clock nets of one buffer type\n", n_same);
++    if (n_diff > 0) {
++        const bool fail = ctx->args.options.count("hold-fix") &&
++                          !bool_or_default(ctx->settings, ctx->id("timing/allowFail"), false);
++        const std::string msg = "hold-model: not modelled: " + std::to_string(n_diff) +
++                                " endpoint(s) between clock buffers of different type (" +
++                                std::to_string(n_diff_untimed) + " of them not timed by nextpnr at all)\n";
++        if (fail)
++            log_nonfatal_error("%s", msg.c_str());
++        else
++            log_warning("%s", msg.c_str());
++    }
++}
++
+ NEXTPNR_NAMESPACE_END
+diff --git a/himbaechel/uarch/xilinx/xilinx.cc b/himbaechel/uarch/xilinx/xilinx.cc
+index 2d04de5b..108be519 100644
+--- a/himbaechel/uarch/xilinx/xilinx.cc
++++ b/himbaechel/uarch/xilinx/xilinx.cc
+@@ -102,6 +102,10 @@ po::options_description XilinxImpl::getUArchOptions()
+     specific.add_options()("hold-fix", po::value<std::string>()->implicit_value(""),
+                            "after routing, fix hold-time (min-delay) violations: small deficits by a routing "
+                            "detour, larger ones by a feedthrough LUT; optional value sets the max passes (default 8)");
++    specific.add_options()("hold-warn", "with -o hold-model -o hold-fix: what the model leaves below the guard band after "
++                           "the fix is a warning (count and the five worst); hold never fails the run");
++    specific.add_options()("hold-strict", "with -o hold-model -o hold-fix: the build fails on every endpoint left below the "
++                           "guard band (before: only below 0 model slack, and below the guard band on ICAPE2 pins)");
+     specific.add_options()("hold-fix-search", po::value<std::string>()->implicit_value(""),
+                            "[N]: under -o hold-model -o hold-fix, before the lower aims a bounded exact search for a "
+                            "loop-free detour over free wires (N expansions per aim, default 20000)");
+@@ -1544,6 +1548,7 @@ void XilinxImpl::configurePlacerStatic(PlacerStaticCfg &cfg)
+ 
+ void XilinxImpl::preRoute()
+ {
++    nonfatal_before_route = had_nonfatal_error;
+     lut_a6_perm = ctx->args.options.count("lut-a6-perm");
+ 
+ 
+@@ -2255,6 +2260,18 @@ void XilinxImpl::postRoute()
+ {
+     // Insert feedthrough buffers on hold-violating arcs and reroute, before
+     // routing is finalised and FASM is written.  No-op unless -o hold-fix.
++
++
++    const bool warn = hold_model_on && hold_warn_mode;
++    const bool flag_at_entry = had_nonfatal_error;
++    const IdString allow_fail_key = ctx->id("timing/allowFail");
++    const bool had_allow_fail = ctx->settings.count(allow_fail_key) != 0;
++    const Property allow_fail_was = had_allow_fail ? ctx->settings.at(allow_fail_key) : Property();
++    if (warn) {
++        hold_model_hook.route_min = parked_hold_hook.route_min;
++        hold_model_hook.adjust = parked_hold_hook.adjust;
++        ctx->settings[allow_fail_key] = true;
++    }
+     if (hold_model_on) {
+ 
+ 
+@@ -2263,6 +2280,15 @@ void XilinxImpl::postRoute()
+                         true );
+     }
+     fixup_hold();
++    if (hold_model_on)
++        check_clock_crossings();
++    if (warn) {
++        if (had_allow_fail)
++            ctx->settings[allow_fail_key] = allow_fail_was;
++        else
++            ctx->settings.erase(allow_fail_key);
++        had_nonfatal_error = flag_at_entry;
++    }
+     const ArchArgs &args = ctx->args;
+ 
+     if (args.options.count("hold-report")) {
+diff --git a/himbaechel/uarch/xilinx/xilinx.h b/himbaechel/uarch/xilinx/xilinx.h
+index 35898ded..8b75ed66 100644
+--- a/himbaechel/uarch/xilinx/xilinx.h
++++ b/himbaechel/uarch/xilinx/xilinx.h
+@@ -24,6 +24,7 @@
+ #include "himbaechel_api.h"
+ #include "log.h"
+ #include "nextpnr.h"
++#include "timing.h"
+ #include "util.h"
+ 
+ #include "himbaechel_helpers.h"
+@@ -408,6 +409,30 @@ struct XilinxImpl : HimbaechelAPI
+ 
+ 
+     bool hold_model_on = false, di2_timed = false;
++
++
++    delay_t lutram_clk_o = 370;
++    bool clocked_lut_output(const CellInfo *cell, IdString port) const;
++
++
++    bool hold_warn_mode = false;
++    HoldModelHook parked_hold_hook;
++
++
++    bool nonfatal_before_route = false;
++
++
++
++    bool hold_partitioned(std::string &why) const;
++
++
++    std::shared_ptr<pool<std::pair<IdString, IdString>>> hold_clock_flagged;
++
++    std::shared_ptr<pool<std::pair<IdString, IdString>>> hold_clock_modelled;
++
++
++
++    void check_clock_crossings();
+     std::string hold_sink_class(const CellInfo *cell, IdString port) const;
+     bool clock_rates_measured() const;
+     bool is_global_clock_bel(BelId bel) const;

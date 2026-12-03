@@ -1,0 +1,119 @@
+{
+ "classes": [
+  [
+   "single",
+   "^(NN|SS|EE|WW|NE|NW|SE|SW|NL|NR|SL|SR|EL|ER|WL|WR)1BEG"
+  ],
+  [
+   "double",
+   "^(NN|SS|EE|WW|NE|NW|SE|SW)2BEG"
+  ],
+  [
+   "quad",
+   "^(NN|SS|EE|WW|NE|NW|SE|SW)4BEG"
+  ],
+  [
+   "hex",
+   "^(NN|SS|EE|WW|NE|NW|SE|SW)6BEG"
+  ],
+  [
+   "long",
+   "^(LH|LV|LVB)(_L)?\\d+$"
+  ],
+  [
+   "bounce",
+   "^(BYP_ALT|FAN_ALT|BYP_BOUNCE|FAN_BOUNCE|GFAN)"
+  ],
+  [
+   "imux",
+   "^IMUX(_L)?\\d+$"
+  ],
+  [
+   "byp",
+   "^BYP(_L)?\\d+$"
+  ],
+  [
+   "ctrl",
+   "^(FAN(_L)?\\d+|CTRL(_L)?\\d+)$"
+  ],
+  [
+   "hard_out",
+   "^(BRAM|DSP|INT_INTERFACE|IO_INT_INTERFACE|BRAM_INT_INTERFACE)_.*LOGIC_OUTS"
+  ],
+  [
+   "bram_in",
+   "^BRAM_"
+  ],
+  [
+   "out_q",
+   "^CLBL[LM]_LOGIC_OUTS[0-7]$"
+  ],
+  [
+   "out_mux",
+   "^CLBL[LM]_LOGIC_OUTS(1[6-9]|2[0-3])$"
+  ],
+  [
+   "clb_ce",
+   "^CLBL[LM]_(L|LL|M)_CE$"
+  ]
+ ],
+ "pip_add": {
+  "single": [
+   0,
+   15
+  ],
+  "double": [
+   0,
+   25
+  ],
+  "quad": [
+   0,
+   43
+  ],
+  "hex": [
+   0,
+   40
+  ],
+  "long": [
+   0,
+   47
+  ],
+  "bounce": [
+   0,
+   0
+  ],
+  "imux": [
+   0,
+   74
+  ],
+  "byp": [
+   0,
+   -44
+  ],
+  "ctrl": [
+   0,
+   110
+  ],
+  "hard_out": [
+   0,
+   10
+  ],
+  "bram_in": [
+   0,
+   -31
+  ],
+  "out_q": [
+   0,
+   13
+  ],
+  "out_mux": [
+   0,
+   146
+  ],
+  "clb_ce": [
+   0,
+   121
+  ]
+ },
+ "note": "fitted by flow/tmr_fit.py on rrt2:rv_soc_p5_ua_dxy_s1_full_exact, rrt2:bram_p5_cb2_cdi_s1_full_exact, exact:rv_big_p5_ua_dxy_s1_full_exact, exact:rv_mul_p5_ua_dxy_dq_s1_full_exact; release adds {'bounce': 5, 'bram_in': -44, 'byp': 98, 'clb_site_out': -56, 'ctrl': 280, 'double': 30, 'hard_out': -10, 'hex': 26, 'imux': 413, 'long': 30, 'quad': 26, 'single': 22}; guard 15 ps on imux / byp / ctrl (one per routed arc); the release class clb_site_out (-56 ps, clamped to 0 on every pip it matched but the LUT route-through pips) is dropped"
+}

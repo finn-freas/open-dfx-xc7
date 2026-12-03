@@ -1,0 +1,28 @@
+diff --git a/himbaechel/uarch/xilinx/xilinx.cc b/himbaechel/uarch/xilinx/xilinx.cc
+index 3c845d7f..8baacbcf 100644
+--- a/himbaechel/uarch/xilinx/xilinx.cc
++++ b/himbaechel/uarch/xilinx/xilinx.cc
+@@ -445,11 +445,22 @@ bool XilinxImpl::is_routethru_closed_to_net(PipId pip, const NetInfo *net) const
+     if (pblock_site_tiles.empty())
+         return false;
+     const auto &pip_data = chip_pip_info(ctx->chip_info, pip);
+-    if (pip_data.flags != PIP_LUT_ROUTETHRU)
++
++
++
++
++    bool a6_for_another_input = false;
++    if (pip_data.flags == PIP_LUT_PERMUTATION) {
++        const auto &extra_data = *reinterpret_cast<const XlnxPipExtraDataPOD *>(pip_data.extra_data.get());
++        a6_for_another_input = ((extra_data.pip_config >> 4) & 0xF) == 5 && (extra_data.pip_config & 0xF) != 5;
++    }
++    if (pip_data.flags != PIP_LUT_ROUTETHRU && !a6_for_another_input)
+         return false;
+     auto owner = pblock_site_tiles.find(pip.tile);
+     if (owner == pblock_site_tiles.end())
+         return false;
++    if (a6_for_another_input && net != nullptr && partition_pin_wires.count(net->name))
++        return false;
+     const bool driver_is_a_member =
+             net != nullptr && net->driver.cell != nullptr && net->driver.cell->region == owner->second;
+     if (!driver_is_a_member)

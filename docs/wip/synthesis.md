@@ -73,7 +73,8 @@
   build/qor/synx/equiv/bram/x1_cal_syn2_*/seq.log). flow/synth_timing_equiv.py now maps SRL16E/SRLC32E/IBUF/OBUF to
   their cells_sim models (expose -evert did not cut them from a JSON netlist) and runs setundef -zero before aigmap.
   Negative controls (flow/equiv_negctl.py, one LUT INIT bit flipped): 7 of 8 flips found NOT EQUIVALENT; the
-  remaining flip (k=0) proved equivalent, i.e. that bit is not observable. The structural check alone leaves 37 of 1103
+  remaining flip (k=0) was reported equivalent by the old check, but that was wrong: per docs/wip/equiv-check-fix.md the
+  strict check finds bram_k0 NOT equivalent (cycle 1), so 8 of 8 flips are detected. The structural check alone leaves 37 of 1103
   cells unproven (lfsr[59], y[35:0]); the random-input simulation (flow/netlist_randsim.py) is not sensitive on bram
   (broken netlists also pass) and is not used as evidence.
 - QoR suite quick set, open flow with the preset (`qor_suite.py open --quick --variant x1calsyn2 --synth <script>`,

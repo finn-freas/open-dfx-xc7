@@ -22,6 +22,7 @@ build/qor_suite/scoreboard_NAME.md (with a column against base). Example:
 """
 import argparse
 import collections
+import hashlib
 import json
 import math
 import os
@@ -59,6 +60,12 @@ CONFIG = {
     "nextpnr": ROOT / "toolchain" / "openxc7" / "bin" / "nextpnr-xilinx",
     "max_nextpnr": os.environ.get("OFX_MAX_NEXTPNR", "2"),
     "release": None,
+    "ofx_build": False,
+    "ofx_root": ROOT,
+    "ofx_python": sys.executable,
+    "xr_out": Path("/mnt/c/Users/finnf/open-dfx-xc7-vivado/build/qor_suite_xr"),
+    "xr_src": Path("/mnt/c/Users/finnf/open-dfx-xc7-vivado/designs/exact"),
+    "breadth": None,
     "mem_gb": 4,
     "dry_run": True,
     "sweep_runs": 3,
@@ -500,6 +507,9 @@ def release_args(name, xdc):
     from ofx import defaults
     pre = Path(CONFIG["release"])
     opts = dict(defaults.CONFIG["defaults"])
+    opts["synth_depth"] = False
+    opts["crit_bel_repair"] = False
+    opts["crit_reroute"] = False
     synth, _ = defaults.synth_script(opts, xdc, pre / defaults.CONFIG["plugins"])
     fabric = "xc7a100t" if part_of(name).startswith(("xc7a75t", "xc7a100t")) else "xc7a50t"
     placer, _ = defaults.placer_args(opts)
@@ -510,7 +520,87 @@ def release_args(name, xdc):
     return args + [f"--nextpnr-arg={x}" for x in defaults.nextpnr_args(opts) + (placer or [])]
 
 
+def open_one_ofx(name, period, seed, label, dry):
+    """--ofx: the open run is `ofx build --run` of this tree with its defaults (the default stack of the install the
+    tree's toolchain links to), naming a (ofx's --rtl-root). nextpnr's timing failure is not a failed build: ok = the
+    FASM exists and nextpnr's only errors are the Max frequency ones. The impl dir is linked as d/impl."""
+    s = ddir(name) / "src"
+    d = run_dir(name, period, seed, label)
+    res_f = d / "result.json"
+    if res_f.exists():
+        return json.loads(res_f.read_text())
+    say(dry, f"open (ofx build) {name} {period} ns seed {seed} [{label}] -> {d}")
+    if dry:
+        return None
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "constraints.xdc").write_text(xdc_text(name, period))
+    files = (s / "files.txt").read_text().split()
+    top = (s / "top.txt").read_text().strip()
+    p = d / "proj"
+    p.mkdir(exist_ok=True)
+    part = part_of(name)
+    target = 'board = "arty-a7-35t"' if part == "xc7a35tcsg324-1" else f'part = "{part}"'
+    t = ["[project]", f'name = "{name}_s{seed}"', f'top = "{top}"', target,
+         "sources = [" + ",".join(json.dumps(str(s / f)) for f in files) + "]",
+         f"constraints = [{json.dumps(str(d / 'constraints.xdc'))}]", f"seed = {seed}", "seeds = 1"]
+    t += ["", "[clocks]", f"clk = {period}"]
+    (p / "ofx.toml").write_text("\n".join(t) + "\n")
+    wl = d / "npwait.log"
+    if wl.exists():
+        wl.unlink()
+    env = dict(os.environ, OFX_MAX_NEXTPNR=CONFIG["max_nextpnr"], OFX_NPWAIT_LOG=str(wl))
+    mem_wait()
+    load0 = loadavg()
+    t0 = time.time()
+    orr = Path(CONFIG["ofx_root"])
+    r = subprocess.run(["/usr/bin/time", "-v", CONFIG["ofx_python"], str(orr / "bin" / "ofx"), "-p", str(p), "build", "--run"],
+                       cwd=str(orr), env=env, capture_output=True, text=True)
+    if "is not an ofx release install" in r.stdout + r.stderr:
+        sys.exit(f"{orr}: its toolchain is not an ofx release install: the run would not be the default stack")
+    wall = time.time() - t0
+    load1 = loadavg()
+    waited = sum(float(x) for x in re.findall(r"waited (\d+)", wl.read_text())) if wl.exists() else None
+    (d / "build.log").write_text(r.stdout + r.stderr)
+    impl = p / "build" / "impl"
+    if not (d / "impl").exists():
+        (d / "impl").symlink_to(impl)
+    st = parse_stage_times(r.stdout)
+    npl = (impl / "nextpnr.log").read_text(errors="replace") if (impl / "nextpnr.log").exists() else ""
+    nm = nextpnr_metrics(npl)
+    errs = [l for l in npl.splitlines() if l.startswith("ERROR")]
+    ok = (impl / f"{top}.fasm").exists() and (impl / f"{top}_routed.json").exists() and \
+        all("Max frequency" in l for l in errs)
+    rss = re.search(r"Maximum resident set size \(kbytes\): (\d+)", r.stderr)
+    sa = (impl / "synth_auto.txt").read_text().split() if (impl / "synth_auto.txt").exists() else []
+    res = {"design": name, "period": period, "seed": seed, "label": label, "ok": ok, "ofx_rc": r.returncode,
+           "wall_s": wall, "stage_s": {"synth": st.get("yosys"), "place": (st["nextpnr"] - nm["route_s_log"]) if "nextpnr" in st else None,
+                                       "route": nm["route_s_log"] if "nextpnr" in st else None,
+                                       "bitstream": (st.get("fasm2frames") or 0) + (st.get("xc7frames2bit") or 0)},
+           "peak_rss_gb": int(rss.group(1)) / 1048576 if rss else None, "fmax_nextpnr": nm["fmax_nextpnr"],
+           "util_nextpnr": nm["util_nextpnr"], "extra": ["ofx build defaults"], "queue_wait_s": waited,
+           "cpu_s": time_v_cpu(r.stderr), "loadavg": [load0, load1], "nextpnr_bin": "ofx build", "nproc": os.cpu_count(),
+           "synth_auto": sa[1] if len(sa) > 1 else None,
+           "fasm_sha256": hashlib.sha256((impl / f"{top}.fasm").read_bytes()).hexdigest() if ok else None}
+    if (impl / f"{top}.json").exists():
+        res["cells"] = stat_cells(impl / f"{top}.json")
+    if ok:
+        res["place_metrics"] = open_place_metrics(impl / f"{top}_routed.json", part)
+        pw = subprocess.run([CONFIG["ofx_python"], str(orr / "bin" / "ofx"), "power", "--build", str(impl), "--json",
+                             str(d / "power.json"), "--xdc", str(d / "constraints.xdc")], capture_output=True, text=True,
+                            cwd=str(orr))
+        if pw.returncode == 0 and (d / "power.json").exists():
+            est = json.loads((d / "power.json").read_text())["estimate"]
+            res["power_w"] = est.get("total") or est.get("total_w")
+            res["power_detail"] = est
+        else:
+            res["power_w"] = None
+    res_f.write_text(json.dumps(res, indent=1) + "\n")
+    return res
+
+
 def open_one(name, period, seed, label, extra, dry):
+    if CONFIG["ofx_build"]:
+        return open_one_ofx(name, period, seed, label, dry)
     s = ddir(name) / "src"
     d = run_dir(name, period, seed, label)
     res_f = d / "result.json"
@@ -672,7 +762,9 @@ def exact_export(name, rd, top, pd):
     is nextpnr's physical netlist (its feed-through LUT1s and split CARRY4s are cells), LUTRAM macros are placed sub-cell
     by sub-cell, LUT pins are locked as nextpnr used them. Vivado then only routes (and places what place_cell refuses,
     counted as missed). The older 'placed' mode (placement_rows) imposed only cells of the yosys netlist and let Vivado
-    choose LUT pins and LUTRAM sites: 7-21 % optimistic on rv_soc against this import (packing agent, 2026-11-08)."""
+    choose LUT pins and LUTRAM sites: 7-21 % optimistic on rv_soc against this import (packing agent, 2026-11-08).
+    vivado/qor_suite.tcl places these exports in the OLD place_cell order (no xf order, no LUT-RAM macros beyond
+    RAM32M): suite numbers are old-mode and NOT comparable with xf / xr exact imports (docs/wip/exact-import-fix.md)."""
     import device
     import xroute
     tmp = CONFIG["out"] / "exact" / pd.name
@@ -828,6 +920,81 @@ def cmd_vivado(names, a, dry):
             (out / "budget_hit.txt").unlink()
 
 
+def xr_name(name, label, rdir):
+    return f"qs_{label}_{name}_{rdir}_exact"
+
+
+def cmd_xr(names, a, dry):
+    """xr exact import (docs/wip/exact-import-fix.md: flow/exact_src.py --mode xr, vivado/build_rte.tcl through
+    flow/rte_dump_vivado.sh and vivado_slot.sh) of every ok open run of the label: Vivado's timer on our placement.
+    Sources CONFIG["xr_src"]/qs_<label>_<design>_<p..>_s<seed>_exact, results CONFIG["xr_out"]/<same name>."""
+    import exact_src
+    import qor_bench
+    todo = []
+    for name in names:
+        for r in open_runs(name, a.label):
+            if not r["ok"] or r["seed"] not in seeds_of(a):
+                continue
+            xn = xr_name(name, a.label, r["dir"])
+            if (CONFIG["xr_out"] / xn / "status.txt").exists():
+                continue
+            todo.append(xn)
+            if (CONFIG["xr_src"] / xn / "netlist.edf").exists():
+                continue
+            say(dry, f"xr export {name} {r['dir']} -> {xn}")
+            if dry:
+                continue
+            d = ddir(name) / "open" / a.label / r["dir"]
+            impl = (d / "impl").resolve()
+            top = (ddir(name) / "src" / "top.txt").read_text().strip()
+            xdc = impl.parent / "stage" / f"{top}.xdc"
+            (impl / "status.json").write_text(json.dumps({"cmd": ["--json", str(impl / f"{top}.json"), f"xdc={xdc}"],
+                                                          "note": "qor_suite xr shim for flow/exact_src.py"}) + "\n")
+            qor_bench.CONFIG["designs"][name] = {"src": str(ddir(name) / "src"), "top": top}
+            exact_src.CONFIG["tmp"] = CONFIG["out"] / "exact_xr"
+            exact_src.CONFIG["win_src"] = CONFIG["xr_src"]
+            argv = sys.argv
+            sys.argv = ["exact_src.py", name, a.label, str(r["seed"]), "--period", f"{r['period']:g}", "--mode", "xr",
+                        "--name", xn, "--from", str(impl), "--run"]
+            try:
+                exact_src.main()
+            finally:
+                sys.argv = argv
+    say(dry, f"xr import of {len(todo)} sources -> {CONFIG['xr_out']}")
+    if dry or not todo or os.environ.get("QOR_XR_EXPORT_ONLY") == "1":
+        return
+    env = dict(os.environ, SRC=str(CONFIG["xr_src"]), RTE_OUT=str(CONFIG["xr_out"]), RTE_ROUTE_DUMP="0", RTE_ANY_SLOT="0",
+               RTE_NET_DELAYS="0")
+    env["WSLENV"] = "RTE_NET_DELAYS" + (":" + os.environ["WSLENV"] if os.environ.get("WSLENV") else "")
+    subprocess.run(["bash", str(ROOT / "flow" / "rte_dump_vivado.sh"), "--run"] + todo, env=env, cwd=str(ROOT))
+
+
+def rel_out():
+    try:
+        return str(Path(CONFIG["out"]).relative_to(ROOT))
+    except ValueError:
+        return str(CONFIG["out"])
+
+
+def xr_results(name, label):
+    """xr imports of the label's open runs: Fmax = 1000 / (period - wns_noicap); only results flow/exact_mode.py calls
+    xr count (valid: no refused / moved / unlisted / missing cell)."""
+    import exact_mode
+    out = []
+    for r in open_runs(name, label):
+        d = CONFIG["xr_out"] / xr_name(name, label, r["dir"])
+        if not (d / "slack.txt").exists():
+            continue
+        m, lutram = exact_mode.mode(d)[:2]
+        sl = (d / "slack.txt").read_bytes().decode("utf-8", "replace")
+        w = re.search(r"^wns_noicap (\S+)", sl, re.M)
+        va = re.search(r"SUMMARY checked (\d+)", (d / "verify_all.txt").read_bytes().decode("utf-8", "replace")) \
+            if (d / "verify_all.txt").exists() else None
+        out.append({"seed": r["seed"], "mode": m, "checked": int(va.group(1)) if va else None, "lutram_placed": lutram,
+                    "fmax": 1000.0 / (r["period"] - float(w.group(1))) if w and m == "xr" else None})
+    return out
+
+
 
 def vivado_results(name, mode="free"):
     """mode: free, or placed_<label> (Vivado timer on that label's placements)."""
@@ -915,6 +1082,16 @@ def summarize(name, label):
                        "power_dynamic_w": num(v0.get("power_dynamic")), "threads": v0.get("threads"),
                        "place": viv_place_metrics(v0["dir"], part_of(name)), "period": num(v0["period"]), "runs": len(vok)}
     s["vivado_runs"], s["vivado_ok"] = len(vr), len(vok)
+    xs = xr_results(name, label)
+    if xs or CONFIG["ofx_build"]:
+        valid = [x for x in xs if x["fmax"]]
+        s["xr"] = {"runs": len(xs), "valid": len(valid), "fmax_runs": sorted(round(x["fmax"], 1) for x in valid),
+                   "lutram_placed": max([x.get("lutram_placed") or 0 for x in valid] or [0])}
+        if valid:
+            best = max(valid, key=lambda x: x["fmax"])
+            s["open_vivado_timer_fmax"] = best["fmax"]
+            s["placed"] = {"runs": len(valid), "fmax_runs": s["xr"]["fmax_runs"], "placed": best["checked"], "missed": 0}
+        return s
     xr = [r for r in vivado_results(name, f"placedx_{label}") if r.get("rc") == "0" and num(r.get("wns")) is not None]
     if xr:
         fx = {r["dir"].parent.name: 1000.0 / (num(r["period"]) - num(r["wns"])) for r in xr}
@@ -986,6 +1163,9 @@ def machine():
 def open_failure(name, label):
     for f in sorted((ddir(name) / "open" / label).glob("*/build.log")):
         t = f.read_text(errors="replace")
+        m = re.search(r"^ofx: (.*(?:missing|not found|failed).*)$", t, re.M)
+        if m and "nextpnr failed" not in t:
+            return f"ofx: {m.group(1).strip()[:140]}"
         for log in ("yosys", "nextpnr", "fasm2frames", "xc7frames2bit"):
             if f"{log} failed" in t:
                 lf = f.parent / "impl" / f"{log}.log"
@@ -1014,7 +1194,7 @@ def cmd_report(names, a, dry):
     L = []
     L.append("# Artix-7 QoR scoreboard: open flow vs Vivado 2025.2\n")
     L.append(f"Generated by `python3 flow/qor_suite.py report{' --label ' + a.label if a.label != 'base' else ''}` "
-             f"({time.strftime('%Y-%m-%d %H:%M')}). Raw data: `build/qor_suite/scoreboard_{a.label}.json`.\n")
+             f"({time.strftime('%Y-%m-%d %H:%M')}). Raw data: `{rel_out()}/scoreboard_{a.label}.json`.\n")
     L.append("## Method\n")
     L.append(f"- Machine: {mc['cpu']}, {mc['threads_wsl']} hardware threads; the open flow runs in WSL2 with "
              f"{mc['mem_gb_wsl']} GB, Vivado 2025.2 on Windows on the same CPU. Vivado runs with its default thread count "
@@ -1031,11 +1211,30 @@ def cmd_report(names, a, dry):
     L.append("- Vivado alone: `synth_design`, `opt_design`, `place_design`, `route_design`, `write_bitstream`, default "
              "strategies. Fmax sweep: run at the design's start period, then at the achieved period (period - WNS), up to "
              f"{CONFIG['sweep_runs']} runs; Fmax = max over runs of 1000 / (period - WNS), Vivado's timer.")
-    L.append(f"- Open flow runs: {CONFIG['sweep_runs']} seeds at the design's start period (the same number of runs as "
-             "Vivado's sweep). A period sweep does not work for nextpnr-xilinx: its placer and router weight paths by "
+    nseed = max([r["open_runs"] for r in rows] or [0])
+    L.append((f"- Open flow runs (this report): {nseed} seed{'s' if nseed != 1 else ''} per design at the design's start "
+              f"period (earlier reports: {CONFIG['sweep_runs']} seeds, the same number of runs as Vivado's sweep), so "
+              "g Fmax compares one open-flow seed with Vivado's best of up to "
+              f"{CONFIG['sweep_runs']} runs. " if CONFIG["ofx_build"] and nseed < CONFIG["sweep_runs"] else
+              f"- Open flow runs: {CONFIG['sweep_runs']} seeds at the design's start period (the same number of runs as "
+              "Vivado's sweep). ") + "A period sweep does not work for nextpnr-xilinx: its placer and router weight paths by "
              "criticality relative to the worst slack, so the target period does not change the result (aes at 6 ns and "
              "at 11.08 ns gave bit-identical FASM, 2026-11-08); seeds are the only knob that changes the result.")
-    L.append("- Open flow: `flow/build_openxc7.py` (the plain `ofx build` flow: yosys `synth_xilinx -flatten -abc9`, "
+    if CONFIG["ofx_build"]:
+        L.append("- Open flow (this report): `ofx build --run` of the repository at the time of the run with its defaults "
+                 "(the default stack of the installed release: synthesis mapping chosen by synth_depth = \"auto\", "
+                 "dsp_pipeline, placer and router options), naming a (ofx's `--rtl-root`). \"ours, Vivado timer\" is the "
+                 "xr exact import (docs/wip/exact-import-fix.md): nextpnr's physical netlist exported by flow/xroute.py, "
+                 "every cell and LUT-RAM sub-cell fixed at nextpnr's BEL, LUT pins locked, Vivado only routes and times; a "
+                 "seed counts only when flow/exact_mode.py calls its import xr (0 refused, moved, unlisted or missing "
+                 "cells). Fmax = 1000 / (period - WNS without ICAPE2 paths), best over the valid seeds. The older "
+                 "placed / placedx imports (vivado/qor_suite.tcl, old place order) are not used. Build time: `ofx build` "
+                 "stops after routing when nextpnr misses the period (no bitstream, \"bitstream 0\" below), while "
+                 "Vivado's total includes write_bitstream (10-15 s), so g build time favours the open flow by that stage "
+                 "on those designs. The Vivado-alone runs are the earlier reports' (same sources and periods); they were "
+                 "not re-run.")
+    L.append("- Open flow" + (" (method of earlier reports)" if CONFIG["ofx_build"] else "")
+             + ": `flow/build_openxc7.py` (the plain `ofx build` flow: yosys `synth_xilinx -flatten -abc9`, "
              "nextpnr-xilinx, fasm2frames, xc7frames2bit). "
              "\"ours, Vivado timer\" (placed mode, exact import) is Vivado's timer on the open flow's implementation: "
              "nextpnr's physical netlist (its feed-through LUT1s and split CARRY4s included) exported by flow/xroute.py, "
@@ -1103,11 +1302,57 @@ def cmd_report(names, a, dry):
                  f"{pv.get('int_pips_peak', '-')} / {po.get('int_pips_peak', '-')} | {pv.get('int_pips_p99', '-')} / {po.get('int_pips_p99', '-')} | "
                  f"{fmt((v.get('stage_s') or {}).get('place'), 1)} / {fmt((o.get('stage_s') or {}).get('place'), 1)} | "
                  f"{r['vivado_ok']}/{r['vivado_runs']} / {r['open_ok']}/{r['open_runs']} |")
+    lr = [f"{r['design']} ({r['xr']['lutram_placed']})" for r in rows if (r.get("xr") or {}).get("lutram_placed")]
+    if lr:
+        L.append(f"\nxr imports in which Vivado placed LUT-RAM macro cells itself (flow/exact_mode.py still calls them xr; "
+                 f"cells): {', '.join(lr)}.")
+    nov = [r["design"] for r in rows if not r.get("vivado")]
+    if nov:
+        bva = []
+        if CONFIG["breadth"]:
+            bva = [b["design"] for b in json.loads(Path(CONFIG["breadth"]).read_text())["designs"]
+                   if b.get("vivado_alone") and b["design"] in nov]
+        L.append(f"\nNo Vivado-alone reference (`vivado --modes free`) for: {', '.join(nov)}."
+                 + (f" Of these, {', '.join(bva)} have one Vivado-alone run at the breadth set's frozen period (table "
+                    "below); it is not the suite's period sweep, so their verdicts stay incomplete." if bva else "") + "\n")
+    if CONFIG["breadth"]:
+        bj = json.loads(Path(CONFIG["breadth"]).read_text())
+        L.append("\n## Breadth set: exact-import baseline at the frozen periods\n")
+        L.append(f"Source: {bj['source']}. `ofx build` defaults of master {bj['rev']}, 3 seeds x 2 namings (a = ofx's "
+                 "--rtl-root, b = absolute source paths), xr import; Fmax = 1000 / (period - wns_noicap) (eth: WNS of "
+                 "main_crg_clkout0 at the 10 ns PLL period). MDE = smallest Fmax effect a 3 x 2 paired verdict resolves at "
+                 "t = 2 (1.155 x sd of the 6 points). Vivado alone: one default run at the frozen period where the "
+                 "breadth set has one (marked f), else the scoreboard's sweep above (marked s). The ratio is our mean "
+                 "Fmax over Vivado alone; our side is the xr import (our placement, Vivado's routing), so it overstates "
+                 "the shipped bitstream by the routing gap. A ratio marked (not comparable) sets two constraint sets "
+                 "against each other (the breadth JSON's vivado_alone.comparable).\n")
+        L.append("| design | frozen period ns | valid xr | mean Fmax MHz | min / max | sd seeds % | sd namings % | MDE % | mapping | Vivado alone Fmax | ours / Vivado alone |")
+        L.append("|---|---|---|---|---|---|---|---|---|---|---|")
+        for b in bj["designs"]:
+            va = b.get("vivado_alone")
+            if va:
+                vf, src = va["fmax"], "f"
+            else:
+                v = summarize(b["design"], a.label).get("vivado") if b["design"] in DESIGNS else None
+                vf, src = (v or {}).get("fmax"), "s"
+            ratio = (f"{b['mean'] / vf:.3f}" + ("" if (va or {}).get("comparable", True) else " (not comparable)")
+                     if vf and b.get("mean") else "-")
+            L.append(f"| {b['design']} | {b['period']:g} | {b['n_valid']} / {b['n']} | {fmt(b.get('mean'), 1)} | "
+                     f"{fmt(b.get('min'), 1)} / {fmt(b.get('max'), 1)} | {fmt(b.get('sd_seed_pct'))} | "
+                     f"{fmt(b.get('sd_naming_pct'))} | {fmt(b.get('mde_pct'))} | {b.get('mapping', '-')} | "
+                     f"{fmt(vf, 1) + ' ' + src if vf else '-'} | {ratio} |")
+        notes = [f"{b['design']}: {b['vivado_alone']['note']}." for b in bj["designs"]
+                 if (b.get("vivado_alone") or {}).get("note")]
+        if notes:
+            L.append("\n" + " ".join(notes))
     L.append("\n## Running it, and quick runs of a variant\n")
     L.append("- Full scoreboard: `python3 flow/qor_suite.py open --run` (3 seeds per design), `vivado --modes free --run` "
              "(Vivado alone), `vivado --modes placed --run` (Vivado timer on every open run), `report --run`. Finished runs "
              "are cached and skipped. nextpnr runs only through ofx/npwait.sh with OFX_MAX_NEXTPNR=2; every Vivado "
              "invocation (one per design) takes a slot with vivado/vivado_slot.sh `vivado_acquire` and releases it after.")
+    L.append("- This report's open flow and Vivado timer: `python3 flow/qor_suite.py wrap --run`, `open --ofx --run`, "
+             "`xr --ofx --run` (exact import of every ok seed), `report --ofx [--breadth build/impbreadth/BASELINE.json] "
+             "--run`.")
     L.append(f"- Quick mode (`--quick`): designs {', '.join(CONFIG['quick'])}, seed 1, start period, one Vivado run. "
              "Variant runs keep their results apart from base under a name (`--variant NAME`, same as `--label`):")
     L.append("")
@@ -1151,7 +1396,10 @@ def cmd_report(names, a, dry):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("step", choices=["fetch", "wrap", "probe", "open", "vivado", "report", "all"])
+    ap.add_argument("step", choices=["fetch", "wrap", "probe", "open", "vivado", "xr", "report", "all"])
+    ap.add_argument("--ofx", action="store_true", help="open runs = `ofx build --run` with the defaults; Vivado timer on "
+                                                       "our placement = the xr exact import (step xr)")
+    ap.add_argument("--breadth", help="BASELINE.json of build/impbreadth (round-4 baseline): adds the breadth section")
     ap.add_argument("designs", nargs="*")
     ap.add_argument("--quick", action="store_true", help="QUICK subset, one seed, fixed period, no sweep, no xtime")
     ap.add_argument("--no-sweep", action="store_true")
@@ -1171,6 +1419,8 @@ def main():
     dry = CONFIG["dry_run"] and not a.run
     if a.variant:
         a.label = a.variant
+    CONFIG["ofx_build"] = a.ofx
+    CONFIG["breadth"] = a.breadth
     if a.release:
         if a.label == "base":
             sys.exit("--release needs --variant NAME (base results are the reference flow)")
@@ -1196,6 +1446,8 @@ def main():
             cmd_open(names, a, dry)
         elif st == "vivado":
             cmd_vivado(names, a, dry)
+        elif st == "xr":
+            cmd_xr(names, a, dry)
         elif st == "report":
             cmd_report(names, a, dry)
 

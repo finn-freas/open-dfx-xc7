@@ -13,3 +13,4 @@ clk = 10.0
 top = "isqrt"
 sources = ["c/isqrt.c"]
 testbench = "c/tb.c"
+clock_ns = 7.0

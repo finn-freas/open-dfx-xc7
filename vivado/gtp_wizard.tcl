@@ -38,6 +38,7 @@ set want {
     CONFIG.gt0_val_comma_preset K28.5
     CONFIG.gt0_val_port_loopback true
     CONFIG.gt0_val_port_rxbyteisaligned true
+    CONFIG.gt0_usesharedlogic 1
 }
 set fh [open $out/set_log.txt w]
 foreach {k v} $want {

@@ -1,0 +1,1 @@
+&syn2; &dc2; &dch -f -r; &ps; &if -W 700   -t -v; &mfs

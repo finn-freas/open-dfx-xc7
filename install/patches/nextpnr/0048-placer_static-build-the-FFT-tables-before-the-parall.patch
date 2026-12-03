@@ -1,0 +1,43 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Finn Freas <finn.freas@gmail.com>
+Date: Thu, 19 Nov 2026 16:00:00 -0500
+Subject: [PATCH] placer_static: build the FFT tables before the parallel
+ run_fft (run-to-run nondeterminism)
+
+update_gradients runs compute_density + run_fft for every cell group in
+parallel, and every group passes the same Ooura work area (ip) and
+cos/sin table (w) to ddct2d / ddsct2d / ddcst2d. The tables are built
+lazily inside the first transform: makewt() stores ip[0] and makect()
+stores ip[1] before they fill the table, so a group that enters ddct2d
+while another group is still filling it skips the init and transforms
+with a partly written table. That can only happen in the first
+update_gradients call (initialise()), and it changes the initial density
+penalty and the first step length, and from there the placement, in
+about 1 % of runs under load (hft_tick).
+
+prepare_density_bins now builds the tables once, on one thread, with one
+ddct2d on a zero m x m scratch array. These are the tables the first
+transform would have built (they do not depend on the data), so a run
+that did not hit the race is unchanged, and every later transform only
+reads them.
+---
+ common/place/placer_static.cc | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/common/place/placer_static.cc b/common/place/placer_static.cc
+index 72c8fea2..cf73ce50 100644
+--- a/common/place/placer_static.cc
++++ b/common/place/placer_static.cc
+@@ -789,6 +789,12 @@ class StaticPlacer
+         cs_table_fft.resize(m * 3 / 2, 0);
+         work_area_fft.resize(std::round(std::sqrt(m)) + 2, 0);
+         work_area_fft.at(0) = 0;
++
++
++
++
++        FFTArray init_tables(m, m);
++        ddct2d(m, m, -1, init_tables.data(), nullptr, work_area_fft.data(), cs_table_fft.data());
+     }
+ 
+     template <typename TFunc> void iter_slithers(RealPair pos, StaticRect rect, TFunc func)

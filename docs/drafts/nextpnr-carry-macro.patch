@@ -1,0 +1,980 @@
+diff --git a/common/place/placer_static.cc b/common/place/placer_static.cc
+index 72c8fea2..7bba262a 100644
+--- a/common/place/placer_static.cc
++++ b/common/place/placer_static.cc
+@@ -1010,7 +1010,8 @@ class StaticPlacer
+ 
+     std::vector<std::pair<CellInfo *, RealPair>> gathered_wirelen_grad;
+ 
+-    float wirelen_grad(CellInfo *cell, Axis axis, bool ref, float *weight_sum = nullptr)
++    float wirelen_grad(CellInfo *cell, Axis axis, bool ref, float *weight_sum = nullptr,
++                       const NetInfo *only_net = nullptr)
+     {
+         float gradient = 0;
+         if (cell->udata == -1)
+@@ -1020,6 +1021,8 @@ class StaticPlacer
+             NetInfo *ni = port.second.net;
+             if (!ni)
+                 continue;
++            if (only_net && ni != only_net)
++                continue;
+             auto &nd = nets.at(ni->udata);
+             if (nd.skip)
+                 continue;
+@@ -1153,6 +1156,15 @@ class StaticPlacer
+                 }
+             }
+         }
++        if (!hifo_arcs.empty()) {
++
++            for (auto &a : hifo_arcs) {
++                RealPair pd = cell_loc(a.drv, ref), ps = cell_loc(a.usr, ref);
++                RealPair g(a.w * std::tanh(wl_coeff.x * (pd.x - ps.x)), a.w * std::tanh(wl_coeff.y * (pd.y - ps.y)));
++                (ref ? mcells.at(a.drv->udata).ref_wl_grad : mcells.at(a.drv->udata).wl_grad) += RealPair(-g.x, -g.y);
++                (ref ? mcells.at(a.usr->udata).ref_wl_grad : mcells.at(a.usr->udata).wl_grad) += g;
++            }
++        }
+         if (init_penalty) {
+             // set initial density penalty
+             double wirelen_sum = 0, force_sum = 0;
+@@ -1460,6 +1472,128 @@ class StaticPlacer
+         float w;
+     };
+     std::vector<TimingArc> timing_arcs;
++    std::vector<TimingArc> hifo_arcs;
++
++    void update_hifo_arcs()
++    {
++        hifo_arcs.clear();
++        for (auto &net : nets) {
++            NetInfo *ni = net.ni;
++            if (net.skip || ni->driver.cell == nullptr || ni->driver.cell->udata == -1 ||
++                int(ni->users.entries()) < cfg.hifo_fanout)
++                continue;
++            for (auto usr : ni->users) {
++                if (usr.cell->udata == -1 || usr.cell == ni->driver.cell)
++                    continue;
++                float c = tmg.get_criticality(CellPortKey(usr));
++                if (c < cfg.hifo_min_crit)
++                    continue;
++                hifo_arcs.push_back(
++                        {ni->driver.cell, usr.cell, cfg.hifo_weight * float(std::pow(double(c), double(cfg.hifo_exp)))});
++            }
++        }
++        const int out_arcs = int(hifo_arcs.size());
++        if (cfg.hifo_cone > 0) {
++            dict<IdString, float> wmax;
++            std::vector<CellInfo *> drivers;
++            for (int i = 0; i < out_arcs; i++) {
++                auto &a = hifo_arcs.at(i);
++                if (!wmax.count(a.drv->name)) {
++                    wmax[a.drv->name] = 0;
++                    drivers.push_back(a.drv);
++                }
++                wmax[a.drv->name] = std::max(wmax[a.drv->name], a.w);
++            }
++            for (CellInfo *drv : drivers) {
++                const float w = cfg.hifo_cone_scale * wmax.at(drv->name);
++                dict<IdString, char> seen;
++                seen[drv->name] = 1;
++                std::vector<std::pair<CellInfo *, int>> work{{drv, 1}};
++                int added = 0;
++                for (size_t wi = 0; wi < work.size() && added < 64; wi++) {
++                    CellInfo *c = work[wi].first;
++                    const int level = work[wi].second;
++                    for (auto &port : c->ports) {
++                        NetInfo *ni = port.second.net;
++                        if (port.second.type != PORT_IN || ni == nullptr || nets.at(ni->udata).skip ||
++                            ni->driver.cell == nullptr || ni->driver.cell->udata == -1 ||
++                            int(ni->users.entries()) > 64)
++                            continue;
++                        CellInfo *d = ni->driver.cell;
++                        if (d == c || seen.count(d->name))
++                            continue;
++                        seen[d->name] = 1;
++                        if (d->cluster != ClusterId() && d->cluster == c->cluster) {
++                            work.emplace_back(d, level);
++                            continue;
++                        }
++                        hifo_arcs.push_back({d, c, w});
++                        added++;
++                        if (level < cfg.hifo_cone)
++                            work.emplace_back(d, level + 1);
++                    }
++                }
++            }
++        }
++        log_info("   hifo arcs: %d + %d on the input cones\n", out_arcs, int(hifo_arcs.size()) - out_arcs);
++    }
++
++    void dump_hifo()
++    {
++        std::ofstream df(cfg.hifo_log);
++        df << "driver\tfanout\tx\ty\tn05\tn08\tmaxcrit\tcx\tcy\tccx\tccy\tqnet_fx\tqnet_fy\town_fx\town_fy\t"
++              "cluster_n\tcluster_fx\tcluster_fy\tdens_fx\tdens_fy\thifo_fx\thifo_fy\tpins\n";
++        for (auto &net : nets) {
++            NetInfo *ni = net.ni;
++            CellInfo *drv = ni->driver.cell;
++            if (net.skip || drv == nullptr || drv->udata == -1 || int(ni->users.entries()) < cfg.hifo_log_fanout)
++                continue;
++            auto &mc = mcells.at(drv->udata);
++            RealPair loc = cell_loc(drv, true);
++            int n05 = 0, n08 = 0, n = 0;
++            float maxc = 0;
++            double cx = 0, cy = 0, ccx = 0, ccy = 0, cw = 0;
++            for (auto usr : ni->users) {
++                float c = cfg.timing_driven ? tmg.get_criticality(CellPortKey(usr)) : 0;
++                RealPair ul = cell_loc(usr.cell, true);
++                n05 += c >= 0.5f;
++                n08 += c >= 0.8f;
++                maxc = std::max(maxc, c);
++                cx += ul.x;
++                cy += ul.y;
++                ccx += double(c) * c * ul.x;
++                ccy += double(c) * c * ul.y;
++                cw += double(c) * c;
++                n++;
++            }
++            RealPair q(wirelen_grad(drv, Axis::X, true, nullptr, ni), wirelen_grad(drv, Axis::Y, true, nullptr, ni));
++            RealPair own(wirelen_grad(drv, Axis::X, true), wirelen_grad(drv, Axis::Y, true));
++            RealPair cl(0, 0);
++            int cln = 0;
++            if (drv->cluster != ClusterId()) {
++                for (auto &cell : ctx->cells) {
++                    CellInfo *ci = cell.second.get();
++                    if (ci == drv || ci->cluster != drv->cluster || ci->udata == -1)
++                        continue;
++                    cl += RealPair(wirelen_grad(ci, Axis::X, true), wirelen_grad(ci, Axis::Y, true));
++                    cln++;
++                }
++            }
++            RealPair hf(0, 0);
++            for (auto &a : hifo_arcs) {
++                if (a.drv != drv)
++                    continue;
++                RealPair ps = cell_loc(a.usr, true);
++                hf += RealPair(-a.w * std::tanh(wl_coeff.x * (loc.x - ps.x)), -a.w * std::tanh(wl_coeff.y * (loc.y - ps.y)));
++            }
++            RealPair dens = mc.ref_dens_grad * (-dens_penalty.at(mc.group));
++            df << drv->name.str(ctx) << '\t' << n << '\t' << loc.x << '\t' << loc.y << '\t' << n05 << '\t' << n08
++               << '\t' << maxc << '\t' << cx / std::max(n, 1) << '\t' << cy / std::max(n, 1) << '\t'
++               << (cw > 0 ? ccx / cw : 0) << '\t' << (cw > 0 ? ccy / cw : 0) << '\t' << q.x << '\t' << q.y << '\t'
++               << own.x << '\t' << own.y << '\t' << cln << '\t' << cl.x << '\t' << cl.y << '\t' << dens.x << '\t'
++               << dens.y << '\t' << hf.x << '\t' << hf.y << '\t' << mc.pin_count << '\n';
++        }
++    }
+     int arc_updates = 0;
+     bool arcs_active = false;
+ 
+@@ -1480,6 +1614,8 @@ class StaticPlacer
+             }
+         }
+         tmg.run(false);
++        if (cfg.hifo_fanout > 0)
++            update_hifo_arcs();
+         if (cfg.arc_ratio > 0) {
+             float max_logic_overlap = 0;
+             for (auto &g : groups)
+@@ -2011,6 +2147,8 @@ class StaticPlacer
+                     }
+                     if (logic_overlap < cfg.logic_overlap_stop ||
+                         (logic_overlap < 2 * cfg.logic_overlap_stop && iter > (best_overlap_iter + 50))) {
++                        if (!cfg.hifo_log.empty())
++                            dump_hifo();
+                         legalise_step(false);
+                         break;
+                     }
+diff --git a/common/place/placer_static.h b/common/place/placer_static.h
+index e8c17547..f9cc895e 100644
+--- a/common/place/placer_static.h
++++ b/common/place/placer_static.h
+@@ -91,6 +91,21 @@ struct PlacerStaticCfg
+     // Preconditioner from the cell's summed net (timing) weights instead of its pin count (Mai et al. TCAD 2024).
+     bool weighted_precond = false;
+     float arc_ratio = 0.0f, arc_exp = 8.0f, arc_min_crit = 0.5f, arc_start_overlap = 0.3f;
++
++
++
++
++    int hifo_fanout = 0;
++    float hifo_weight = 5.0f, hifo_min_crit = 0.5f, hifo_exp = 2.0f;
++
++
++
++    int hifo_cone = 0;
++    float hifo_cone_scale = 1.0f;
++
++
++    std::string hifo_log;
++    int hifo_log_fanout = 13;
+     // groups of cells that should be placed together.
+     // groups < logic_groups are logic like LUTs and FFs, further groups for BRAM/DSP/misc
+     std::vector<StaticCellGroupCfg> cell_groups;
+diff --git a/himbaechel/uarch/xilinx/sa_refine.cc b/himbaechel/uarch/xilinx/sa_refine.cc
+index 0601770d..a6147049 100755
+--- a/himbaechel/uarch/xilinx/sa_refine.cc
++++ b/himbaechel/uarch/xilinx/sa_refine.cc
+@@ -902,6 +902,683 @@ struct SARefine
+         move_slice(ci);
+     }
+ 
++
++
++
++
++
++
++
++
++
++    int crp_rounds = 0, crp_cells = 200, crp_r = 2, crp_wl = 30, crp_try = 3, crp_gain = 20;
++    double crp_win = 0.3, crp_time = 300;
++    long crp_eval = 0, crp_sta = 0;
++    int crp_dbg = 0;
++    int crp_chain = 0;
++
++
++    bool chain_shift_target(CellInfo *root, const std::vector<SK> &src, int dx, int dy, int ds,
++                            std::vector<std::pair<CellInfo *, BelId>> &target)
++    {
++        std::vector<SK> dst;
++        for (auto &k : src) {
++            SK t{k.x + dx, k.y + dy, k.s + ds};
++            if (t.x < 0 || t.y < 0 || t.x > max_x || t.y > max_y || t.s < 0 || t.s > 1 || !tile_slice[t.x][t.y][t.s])
++                return false;
++            if (std::find(src.begin(), src.end(), t) != src.end())
++                return false;
++            dst.push_back(t);
++        }
++        auto shifted = [&](BelId b) {
++            Loc l = ctx->getBelLocation(b);
++            int i = slice_index(src, b);
++            if (i < 0)
++                return BelId();
++            return ctx->getBelByLocation(Loc(dst[i].x, dst[i].y, (dst[i].s << 6) | (l.z & 0x3F)));
++        };
++        BelId nb = shifted(root->bel);
++        std::vector<std::pair<CellInfo *, BelId>> plc;
++        if (nb == BelId() || !ctx->getClusterPlacement(root->cluster, nb, plc))
++            return false;
++        for (auto &p : plc)
++            if (p.first->bel == BelId() || p.second != shifted(p.first->bel))
++                return false;
++        if (!group_cells(dst, gb_cells))
++            return false;
++        target.clear();
++        for (auto &e : ga_cells) {
++            const SK &t = dst[std::get<1>(e)];
++            target.emplace_back(std::get<0>(e), ctx->getBelByLocation(Loc(t.x, t.y, (t.s << 6) | std::get<2>(e))));
++        }
++        for (auto &e : gb_cells) {
++            const SK &t = src[std::get<1>(e)];
++            target.emplace_back(std::get<0>(e), ctx->getBelByLocation(Loc(t.x, t.y, (t.s << 6) | std::get<2>(e))));
++        }
++        return true;
++    }
++
++    static bool slack_ok(delay_t sl) { return sl > -1000000000 && sl < 1000000000; }
++
++    delay_t cell_slack(const CellInfo *c)
++    {
++        delay_t m = std::numeric_limits<delay_t>::max() / 4;
++        for (auto &port : c->ports) {
++            NetInfo *ni = port.second.net;
++            if (ni == nullptr || !net_tm[ni->udata])
++                continue;
++            if (port.second.type == PORT_IN) {
++                delay_t sl = tmg.get_setup_slack(CellPortKey(c->name, port.first));
++                if (slack_ok(sl))
++                    m = std::min(m, sl);
++            } else if (port.second.type == PORT_OUT) {
++                for (auto &usr : ni->users) {
++                    if (!usr.cell || usr.cell->bel == BelId())
++                        continue;
++                    delay_t sl = tmg.get_setup_slack(CellPortKey(usr));
++                    if (slack_ok(sl))
++                        m = std::min(m, sl);
++                }
++            }
++        }
++        return m;
++    }
++
++    dict<std::pair<int, int>, delay_t> crp_new;
++    std::vector<std::pair<delay_t, delay_t>> crp_in, crp_out;
++
++
++
++    void crp_estimate(delay_t &before, delay_t &after)
++    {
++        const delay_t inf = std::numeric_limits<delay_t>::max() / 4;
++        crp_new.clear();
++        for (auto &a : arc_changes)
++            crp_new[std::make_pair(a.net, a.idx)] = a.d;
++        before = after = inf;
++        for (auto &o : mv_old) {
++            CellInfo *c = o.first;
++            crp_in.clear();
++            crp_out.clear();
++            for (auto &port : c->ports) {
++                NetInfo *ni = port.second.net;
++                if (ni == nullptr || !net_tm[ni->udata])
++                    continue;
++                int n = ni->udata;
++                auto add = [&](const PortRef &usr, int i, std::vector<std::pair<delay_t, delay_t>> &v) {
++                    if (!usr.cell || usr.cell->bel == BelId())
++                        return;
++                    delay_t sl = tmg.get_setup_slack(CellPortKey(usr));
++                    if (!slack_ok(sl))
++                        return;
++                    auto f = crp_new.find(std::make_pair(n, i));
++                    v.emplace_back(sl, f == crp_new.end() ? delay_t(0) : delay_t(f->second - arc_d[n][i]));
++                };
++                if (port.second.type == PORT_IN)
++                    add(ni->users.at(port.second.user_idx), port.second.user_idx.idx(), crp_in);
++                else if (port.second.type == PORT_OUT)
++                    for (auto ue : ni->users.enumerate())
++                        add(ue.value, ue.index.idx(), crp_out);
++            }
++            const bool comb = (c->type == id_SLICE_LUTX && !c->attrs.count(id_X_LUT_AS_DRAM) &&
++                               !c->attrs.count(id_X_LUT_AS_SRL)) ||
++                              c->type.in(id_CARRY4, id_SELMUX2_1);
++            for (auto &e : crp_in)
++                before = std::min(before, e.first);
++            for (auto &e : crp_out)
++                before = std::min(before, e.first);
++            if (comb && !crp_in.empty() && !crp_out.empty()) {
++                for (auto &i : crp_in)
++                    for (auto &oo : crp_out)
++                        after = std::min<delay_t>(after, std::max(i.first, oo.first) - i.second - oo.second);
++            } else {
++                for (auto &e : crp_in)
++                    after = std::min<delay_t>(after, e.first - e.second);
++                for (auto &e : crp_out)
++                    after = std::min<delay_t>(after, e.first - e.second);
++            }
++        }
++    }
++
++    struct CrpCand
++    {
++        delay_t gain;
++        double dwl;
++        std::vector<std::pair<CellInfo *, BelId>> target;
++    };
++
++    void crp_consider(const std::vector<std::pair<CellInfo *, BelId>> &target, std::vector<CrpCand> &cands,
++                      int wl_cap = -1, bool by_cost = false)
++    {
++        if (wl_cap < 0)
++            wl_cap = crp_wl;
++        if (by_cost) {
++            if (!rebind(target))
++                return;
++            double dwl, dt;
++            delta(dwl, dt);
++            undo();
++            crp_eval++;
++            if (dt < 0 && dwl <= wl_cap)
++                cands.push_back({delay_t(std::min(-dt, 1e9)), dwl, target});
++            return;
++        }
++        if (!rebind(target))
++            return;
++        double dwl, dt;
++        delta(dwl, dt);
++        delay_t b, a;
++        crp_estimate(b, a);
++        undo();
++        crp_eval++;
++        if (a - b >= crp_gain && dwl <= wl_cap)
++            cands.push_back({delay_t(a - b), dwl, target});
++    }
++
++
++
++
++
++    int crp_group = 0, crp_gmax = 24, crp_gn = 100, crp_gleft = 0, crp_gwl = 100;
++    long crp_gtry = 0, crp_gacc = 0;
++    std::vector<int> gmark;
++    int gstamp = 0;
++
++
++    std::vector<int> gxs, gys, gxr, gyr;
++    void g_init()
++    {
++        if (!gxs.empty())
++            return;
++        gxr.assign(max_x + 1, -1);
++        gyr.assign(max_y + 1, -1);
++        std::vector<char> hx(max_x + 1, 0), hy(max_y + 1, 0);
++        for (int x = 0; x <= max_x; x++)
++            for (int y = 0; y <= max_y; y++)
++                if (tile_slice[x][y][0] || tile_slice[x][y][1])
++                    hx[x] = hy[y] = 1;
++        for (int x = 0; x <= max_x; x++)
++            if (hx[x]) {
++                gxr[x] = int(gxs.size());
++                gxs.push_back(x);
++            }
++        for (int y = 0; y <= max_y; y++)
++            if (hy[y]) {
++                gyr[y] = int(gys.size());
++                gys.push_back(y);
++            }
++    }
++    static int g_rank(const std::vector<int> &v, double p)
++    {
++        int best = 0;
++        for (int i = 1; i < int(v.size()); i++)
++            if (std::abs(v[i] - p) < std::abs(v[best] - p))
++                best = i;
++        return best;
++    }
++
++    bool chain_member(const CellInfo *c) const
++    {
++        if (c->type == id_CARRY4)
++            return true;
++        if (c->cluster == ClusterId())
++            return false;
++        const CellInfo *root = ctx->getClusterRootCell(c->cluster);
++        return root != nullptr && root->type == id_CARRY4;
++    }
++
++    bool crp_group_move(CellInfo *ci, delay_t limit)
++    {
++        if (ci->bel == BelId() || chain_member(ci))
++            return false;
++        const delay_t s0 = cell_slack(ci);
++        if (s0 > limit)
++            return false;
++        if (gmark.size() != cells.size())
++            gmark.assign(cells.size(), 0);
++        ++gstamp;
++        std::vector<std::pair<CellInfo *, int>> work{{ci, 0}};
++        gmark[ci->udata] = gstamp;
++        auto eligible = [&](CellInfo *o) {
++            return o != nullptr && o->bel != BelId() && !fixed(o) && slice_type(o->type) && tile_slice_of(o->bel) &&
++                   !chain_member(o);
++        };
++        for (size_t wi = 0; wi < work.size() && work.size() < 48; wi++) {
++            CellInfo *c = work[wi].first;
++            const int depth = work[wi].second;
++            if (depth >= crp_group)
++                continue;
++            for (auto &port : c->ports) {
++                NetInfo *ni = port.second.net;
++                if (ni == nullptr || !net_tm[ni->udata])
++                    continue;
++                auto visit = [&](CellInfo *o, delay_t sl) {
++                    if (!slack_ok(sl) || sl > limit || !eligible(o) || gmark[o->udata] == gstamp)
++                        return;
++                    gmark[o->udata] = gstamp;
++                    work.emplace_back(o, depth + 1);
++                };
++                if (port.second.type == PORT_IN)
++                    visit(ni->driver.cell, tmg.get_setup_slack(CellPortKey(c->name, port.first)));
++                else if (port.second.type == PORT_OUT)
++                    for (auto &usr : ni->users)
++                        if (usr.cell && usr.cell->bel != BelId())
++                            visit(usr.cell, tmg.get_setup_slack(CellPortKey(usr)));
++            }
++        }
++        if (work.size() < 2)
++            return false;
++        std::vector<SK> src;
++        std::vector<std::tuple<CellInfo *, int, int>> one;
++        for (auto &w : work) {
++            Loc l = ctx->getBelLocation(w.first->bel);
++            SK k{l.x, l.y, l.z >> 6};
++            if (std::find(src.begin(), src.end(), k) != src.end())
++                continue;
++            if (int(src.size()) >= crp_gmax)
++                break;
++            if (!group_cells({k}, one))
++                continue;
++            src.push_back(k);
++        }
++        if (src.size() < 2 || slice_index(src, ci->bel) < 0 || !group_cells(src, ga_cells))
++            return false;
++        crp_gtry++;
++        double gx = 0, gy = 0, ex = 0, ey = 0;
++        int en = 0;
++        for (auto &k : src) {
++            gx += k.x;
++            gy += k.y;
++        }
++        gx /= double(src.size());
++        gy /= double(src.size());
++        for (auto &e : ga_cells) {
++            CellInfo *c = std::get<0>(e);
++            for (auto &port : c->ports) {
++                NetInfo *ni = port.second.net;
++                if (ni == nullptr || !net_tm[ni->udata])
++                    continue;
++                auto ext = [&](CellInfo *o, delay_t sl) {
++                    if (o == nullptr || o->bel == BelId() || !slack_ok(sl) || sl > limit || slice_index(src, o->bel) >= 0)
++                        return;
++                    Loc l = ctx->getBelLocation(o->bel);
++                    ex += l.x;
++                    ey += l.y;
++                    en++;
++                };
++                if (port.second.type == PORT_IN)
++                    ext(ni->driver.cell, tmg.get_setup_slack(CellPortKey(c->name, port.first)));
++                else if (port.second.type == PORT_OUT)
++                    for (auto &usr : ni->users)
++                        if (usr.cell && usr.cell->bel != BelId())
++                            ext(usr.cell, tmg.get_setup_slack(CellPortKey(usr)));
++            }
++        }
++        pool<std::pair<int, int>> seen_o;
++        std::vector<std::pair<int, int>> offs;
++        auto add = [&](int dx, int dy) {
++            if ((dx != 0 || dy != 0) && seen_o.insert(std::make_pair(dx, dy)).second)
++                offs.emplace_back(dx, dy);
++        };
++        for (int dx = -crp_r; dx <= crp_r; dx++)
++            for (int dy = -crp_r; dy <= crp_r; dy++)
++                add(dx, dy);
++        g_init();
++        if (en > 0) {
++            const double tx = g_rank(gxs, ex / en) - g_rank(gxs, gx), ty = g_rank(gys, ey / en) - g_rank(gys, gy);
++            for (double f : {1.0, 0.75, 0.5, 0.25}) {
++                const int bx = int(std::lround(f * tx)), by = int(std::lround(f * ty));
++                for (int dx = -1; dx <= 1; dx++)
++                    for (int dy = -1; dy <= 1; dy++)
++                        add(bx + dx, by + dy);
++            }
++        }
++        std::vector<CrpCand> cands;
++        std::vector<std::pair<CellInfo *, BelId>> target;
++        std::vector<SK> dst;
++        int n_shape = 0, n_free = 0;
++        const long ev0 = crp_eval;
++        for (auto &o : offs) {
++            dst.clear();
++            bool ok = true;
++            for (auto &k : src) {
++                const int rx = gxr[k.x] + o.first, ry = gyr[k.y] + o.second;
++                if (gxr[k.x] < 0 || gyr[k.y] < 0 || rx < 0 || ry < 0 || rx >= int(gxs.size()) || ry >= int(gys.size())) {
++                    ok = false;
++                    break;
++                }
++                SK t{gxs[rx], gys[ry], k.s};
++                if (!tile_slice[t.x][t.y][t.s]) {
++                    ok = false;
++                    break;
++                }
++                dst.push_back(t);
++            }
++            n_shape += ok;
++            if (!ok)
++                continue;
++
++            std::vector<SK> dnew, vac;
++            for (auto &t : dst)
++                if (std::find(src.begin(), src.end(), t) == src.end())
++                    dnew.push_back(t);
++            for (auto &k : src)
++                if (std::find(dst.begin(), dst.end(), k) == dst.end())
++                    vac.push_back(k);
++            if (dnew.empty() || dnew.size() != vac.size() || !group_cells(dnew, gb_cells))
++                continue;
++            bool whole = true;
++            for (auto &e : gb_cells) {
++                CellInfo *c = std::get<0>(e);
++                if (c->cluster == ClusterId())
++                    continue;
++                CellInfo *root = ctx->getClusterRootCell(c->cluster);
++                const int si = std::get<1>(e);
++                if (slice_index(dnew, root->bel) != si)
++                    whole = false;
++                for (auto *ch : root->constr_children) {
++                    if (slice_index(dnew, ch->bel) != si)
++                        whole = false;
++                    for (auto *gch : ch->constr_children)
++                        if (slice_index(dnew, gch->bel) != si)
++                            whole = false;
++                }
++            }
++            if (!whole)
++                continue;
++            n_free++;
++            target.clear();
++            for (auto &e : ga_cells) {
++                const SK &t = dst[std::get<1>(e)];
++                target.emplace_back(std::get<0>(e), ctx->getBelByLocation(Loc(t.x, t.y, (t.s << 6) | std::get<2>(e))));
++            }
++            for (auto &e : gb_cells) {
++                const SK &t = vac[std::get<1>(e)];
++                target.emplace_back(std::get<0>(e), ctx->getBelByLocation(Loc(t.x, t.y, (t.s << 6) | std::get<2>(e))));
++            }
++            crp_consider(target, cands, crp_gwl, true);
++        }
++        std::stable_sort(cands.begin(), cands.end(), [](const CrpCand &a, const CrpCand &b) {
++            return a.gain != b.gain ? a.gain > b.gain : a.dwl < b.dwl;
++        });
++        const delay_t ws_b = worst_slack;
++        const double q_b = slack_q(0.005);
++        if (crp_dbg)
++            log_info("    crp group %s at %s: slack %.3f ns, %d cells, %d slices, %d outside neighbours, %d offsets "
++                     "(%d fit the grid, %d swappable, %d legal), %d candidates, best gain %d ps (wl %+.0f)\n",
++                     ci->name.c_str(ctx), ctx->nameOfBel(ci->bel), ctx->getDelayNS(s0), int(work.size()),
++                     int(src.size()), en, int(offs.size()), n_shape, n_free, int(crp_eval - ev0), int(cands.size()),
++                     cands.empty() ? 0 : int(cands[0].gain), cands.empty() ? 0.0 : cands[0].dwl);
++        for (int k = 0; k < std::min<int>(crp_try, int(cands.size())); k++) {
++            if (!rebind(cands[k].target))
++                continue;
++            auto orig = mv_old;
++            analyse();
++            crp_sta++;
++            if (crp_dbg)
++                log_info("      group try %d: worst %.3f -> %.3f, 0.5%% %.3f -> %.3f, cell %.3f -> %.3f ns\n", k,
++                         ctx->getDelayNS(ws_b), ctx->getDelayNS(worst_slack), q_b, slack_q(0.005),
++                         ctx->getDelayNS(s0), ctx->getDelayNS(cell_slack(ci)));
++            if (worst_slack >= ws_b && slack_q(0.005) >= q_b - 1e-9 && cell_slack(ci) > s0) {
++                crp_gacc++;
++                return true;
++            }
++            if (!rebind(orig))
++                log_error("critical-cell re-placement: cannot restore a rejected group move\n");
++            analyse();
++            crp_sta++;
++        }
++        return false;
++    }
++
++    bool crp_cell(CellInfo *ci, delay_t limit)
++    {
++        if (ci->bel == BelId())
++            return false;
++        const delay_t s0 = cell_slack(ci);
++        if (s0 > limit)
++            return false;
++        std::vector<CellInfo *> mem{ci};
++        CellInfo *root = nullptr;
++        int unit = 0;
++        if (single_movable(ci)) {
++            unit = 1;
++        } else if (ci->cluster != ClusterId()) {
++            root = ctx->getClusterRootCell(ci->cluster);
++            if (cluster_movable(root)) {
++                unit = 2;
++                mem.assign(1, root);
++                for (auto *ch : root->constr_children)
++                    mem.push_back(ch);
++            }
++        }
++        Loc cur = ctx->getBelLocation(ci->bel);
++        pool<std::pair<int, int>> seen_t;
++        std::vector<std::pair<int, int>> tl;
++        auto around = [&](int cx, int cy, int r) {
++            for (int x = cx - r; x <= cx + r; x++)
++                for (int y = cy - r; y <= cy + r; y++) {
++                    if (x < 0 || y < 0 || x > max_x || y > max_y || (!tile_slice[x][y][0] && !tile_slice[x][y][1]))
++                        continue;
++                    if (seen_t.insert(std::make_pair(x, y)).second)
++                        tl.emplace_back(x, y);
++                }
++        };
++        around(cur.x, cur.y, crp_r);
++        int cx, cy;
++        if (centroid(mem, cx, cy))
++            around(cx, cy, crp_r);
++        std::vector<std::pair<delay_t, CellInfo *>> nb;
++        for (auto &port : ci->ports) {
++            NetInfo *ni = port.second.net;
++            if (ni == nullptr || !net_tm[ni->udata])
++                continue;
++            if (port.second.type == PORT_IN) {
++                delay_t sl = tmg.get_setup_slack(CellPortKey(ci->name, port.first));
++                if (slack_ok(sl) && ni->driver.cell->bel != BelId())
++                    nb.emplace_back(sl, ni->driver.cell);
++            } else if (port.second.type == PORT_OUT) {
++                for (auto &usr : ni->users) {
++                    if (!usr.cell || usr.cell->bel == BelId())
++                        continue;
++                    delay_t sl = tmg.get_setup_slack(CellPortKey(usr));
++                    if (slack_ok(sl))
++                        nb.emplace_back(sl, usr.cell);
++                }
++            }
++        }
++        std::stable_sort(nb.begin(), nb.end(),
++                         [](const std::pair<delay_t, CellInfo *> &a, const std::pair<delay_t, CellInfo *> &b) {
++                             return a.first < b.first;
++                         });
++        double sx = 0, sy = 0;
++        int sn = 0;
++        const delay_t win = ctx->getDelayFromNS(crp_win);
++        for (size_t i = 0; i < nb.size(); i++) {
++            Loc l = ctx->getBelLocation(nb[i].second->bel);
++            if (i < 3)
++                around(l.x, l.y, 1);
++            if (nb[i].first <= s0 + win) {
++                sx += l.x;
++                sy += l.y;
++                sn++;
++            }
++        }
++        if (sn > 0)
++            around(int(std::lround(sx / sn)), int(std::lround(sy / sn)), crp_r);
++
++        std::vector<CrpCand> cands;
++        std::vector<std::pair<CellInfo *, BelId>> target;
++        const int sl0 = (cur.z >> 6) & 1;
++        std::vector<std::pair<CellInfo *, int>> src_cells;
++        const bool slice_ok = slice_cells(cur.x, cur.y, sl0, src_cells) && !src_cells.empty();
++        std::vector<SK> chain_src;
++        if (unit == 0 && crp_chain && root != nullptr && root->type == id_CARRY4) {
++            std::vector<CellInfo *> cm;
++            collect(root, cm);
++            bool ok = true;
++            for (auto *c : cm) {
++                if (c->bel == BelId() || fixed(c)) {
++                    ok = false;
++                    break;
++                }
++                Loc l = ctx->getBelLocation(c->bel);
++                SK k{l.x, l.y, l.z >> 6};
++                if (std::find(chain_src.begin(), chain_src.end(), k) == chain_src.end())
++                    chain_src.push_back(k);
++            }
++            if (ok && group_cells(chain_src, ga_cells))
++                unit = 3;
++        }
++        for (auto &t : tl) {
++            const int tx = t.first, ty = t.second;
++            if (unit == 3) {
++                for (int ds = -sl0; ds <= 1 - sl0; ds++) {
++                    const int dx = tx - cur.x, dy = ty - cur.y;
++                    if (dx == 0 && dy == 0 && ds == 0)
++                        continue;
++                    if (chain_shift_target(root, chain_src, dx, dy, ds, target))
++                        crp_consider(target, cands);
++                }
++                continue;
++            }
++            if (unit == 1) {
++                auto &cand = ci->type == id_SLICE_LUTX ? tile_luts[tx][ty] : tile_ffs[tx][ty];
++                for (BelId b : cand) {
++                    if (b == ci->bel)
++                        continue;
++                    CellInfo *other = ctx->getBoundBelCell(b);
++                    target.assign(1, std::make_pair(ci, b));
++                    if (other != nullptr) {
++                        if (!single_movable(other) || other->type != ci->type)
++                            continue;
++                        target.emplace_back(other, ci->bel);
++                    }
++                    crp_consider(target, cands);
++                }
++            } else if (unit == 2) {
++                for (BelId b : tile_luts[tx][ty]) {
++                    if (b == root->bel)
++                        continue;
++                    target.clear();
++                    if (!ctx->getClusterPlacement(root->cluster, b, target) || target.size() != mem.size())
++                        continue;
++                    bool is_free = true;
++                    for (auto &p : target) {
++                        CellInfo *o = p.second == BelId() ? nullptr : ctx->getBoundBelCell(p.second);
++                        if (p.second == BelId() || (o != nullptr && std::find(mem.begin(), mem.end(), o) == mem.end()))
++                            is_free = false;
++                    }
++                    if (is_free)
++                        crp_consider(target, cands);
++                }
++            }
++            if (slice_ok)
++                for (int s1 = 0; s1 < 2; s1++) {
++                    if (!tile_slice[tx][ty][s1] || (tx == cur.x && ty == cur.y && s1 == sl0))
++                        continue;
++                    if (!slice_cells(tx, ty, s1, sb_cells))
++                        continue;
++                    target.clear();
++                    for (auto &e : src_cells)
++                        target.emplace_back(e.first, ctx->getBelByLocation(Loc(tx, ty, (s1 << 6) | e.second)));
++                    for (auto &e : sb_cells)
++                        target.emplace_back(e.first, ctx->getBelByLocation(Loc(cur.x, cur.y, (sl0 << 6) | e.second)));
++                    crp_consider(target, cands);
++                }
++        }
++        std::stable_sort(cands.begin(), cands.end(), [](const CrpCand &a, const CrpCand &b) {
++            return a.gain != b.gain ? a.gain > b.gain : a.dwl < b.dwl;
++        });
++        const delay_t ws_b = worst_slack;
++        const double q_b = slack_q(0.005);
++        if (crp_dbg)
++            log_info("    crp %s at %s: slack %.3f ns, unit %d, slice %d, %d tiles, %d candidates, best gain %d ps "
++                     "(wl %+.0f)\n",
++                     ci->name.c_str(ctx), ctx->nameOfBel(ci->bel), ctx->getDelayNS(s0), unit, int(slice_ok),
++                     int(tl.size()), int(cands.size()), cands.empty() ? 0 : int(cands[0].gain),
++                     cands.empty() ? 0.0 : cands[0].dwl);
++        for (int k = 0; k < std::min<int>(crp_try, int(cands.size())); k++) {
++            if (!rebind(cands[k].target))
++                continue;
++            auto orig = mv_old;
++            analyse();
++            crp_sta++;
++            if (crp_dbg)
++                log_info("      try %d: worst %.3f -> %.3f, 0.5%% %.3f -> %.3f, cell %.3f -> %.3f ns\n", k,
++                         ctx->getDelayNS(ws_b), ctx->getDelayNS(worst_slack), q_b, slack_q(0.005),
++                         ctx->getDelayNS(s0), ctx->getDelayNS(cell_slack(ci)));
++            if (worst_slack >= ws_b && slack_q(0.005) >= q_b - 1e-9 && cell_slack(ci) > s0)
++                return true;
++            if (!rebind(orig))
++                log_error("critical-cell re-placement: cannot restore a rejected move\n");
++            analyse();
++            crp_sta++;
++        }
++        return false;
++    }
++
++    void crit_replace()
++    {
++        auto t_start = std::chrono::steady_clock::now();
++        analyse();
++        const delay_t ws0 = worst_slack;
++        const double q0 = slack_q(0.005);
++        int total = 0;
++        for (int round = 1; round <= crp_rounds; round++) {
++            delay_t ref = worst_slack;
++            if (!slacks.empty()) {
++                size_t k = std::min(slacks.size() - 1, size_t(double(quant) * slacks.size()));
++                std::nth_element(slacks.begin(), slacks.begin() + k, slacks.end());
++                ref = slacks[k];
++            }
++            const delay_t limit = ref + ctx->getDelayFromNS(crp_win);
++            std::vector<std::pair<delay_t, CellInfo *>> order;
++            for (auto *c : movable_cells) {
++                if (c->bel == BelId())
++                    continue;
++                delay_t sl = cell_slack(c);
++                if (sl <= limit)
++                    order.emplace_back(sl, c);
++            }
++            std::stable_sort(order.begin(), order.end(),
++                             [](const std::pair<delay_t, CellInfo *> &a, const std::pair<delay_t, CellInfo *> &b) {
++                                 return a.first < b.first;
++                             });
++            const int n_crit = int(order.size());
++            if (int(order.size()) > crp_cells)
++                order.resize(crp_cells);
++            int acc = 0;
++            double secs = 0;
++            crp_gleft = crp_gn;
++            for (auto &e : order) {
++                secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
++                if (secs > crp_time)
++                    break;
++                bool moved = false;
++                if (crp_group > 0 && crp_gleft > 0) {
++                    crp_gleft--;
++                    moved = crp_group_move(e.second, limit);
++                }
++                if (!moved)
++                    moved = crp_cell(e.second, limit);
++                acc += moved;
++            }
++            total += acc;
++            log_info("  critical-cell re-placement round %d: %d cells within %.2f ns of the quantile slack %.3f ns "
++                     "(%d tried), %d moved; model slack worst/0.5%% %.3f/%.3f ns, %.1f s\n",
++                     round, n_crit, crp_win, ctx->getDelayNS(ref), int(order.size()), acc,
++                     ctx->getDelayNS(worst_slack), slack_q(0.005), secs);
++            if (acc == 0 || secs > crp_time)
++                break;
++        }
++        if (crp_group > 0)
++            log_info("critical-cell re-placement: %ld of %ld group moves kept\n", crp_gacc, crp_gtry);
++        log_info("critical-cell re-placement done: %d moves kept, %ld candidates scored, %ld timing analyses; model "
++                 "slack worst %.3f -> %.3f ns, 0.5%% %.3f -> %.3f ns\n",
++                 total, crp_eval, crp_sta, ctx->getDelayNS(ws0), ctx->getDelayNS(worst_slack), q0, slack_q(0.005));
++    }
++
+     double total_hpwl()
+     {
+         double h = 0;
+@@ -975,6 +1652,34 @@ struct SARefine
+                 kinds = int(x);
+             else if (k == "greedy")
+                 greedy_end = int(x);
++            else if (k == "crp")
++                crp_rounds = int(x);
++            else if (k == "crpn")
++                crp_cells = int(x);
++            else if (k == "crpwin")
++                crp_win = x;
++            else if (k == "crpr")
++                crp_r = std::max(0, int(x));
++            else if (k == "crpwl")
++                crp_wl = int(x);
++            else if (k == "crptry")
++                crp_try = std::max(1, int(x));
++            else if (k == "crpgain")
++                crp_gain = int(x);
++            else if (k == "crptime")
++                crp_time = x;
++            else if (k == "crpdbg")
++                crp_dbg = int(x);
++            else if (k == "crpchain")
++                crp_chain = int(x);
++            else if (k == "crpg")
++                crp_group = int(x);
++            else if (k == "crpgn")
++                crp_gn = int(x);
++            else if (k == "crpgmax")
++                crp_gmax = std::max(2, int(x));
++            else if (k == "crpgwl")
++                crp_gwl = int(x);
+             else
+                 log_error("-o sa-refine: unknown key '%s'\n", k.c_str());
+         }
+@@ -1072,6 +1777,8 @@ struct SARefine
+             if (temp < temp0 * 1e-3 || quiet >= 5 || secs > time_limit)
+                 temp = 0;
+         }
++        if (crp_rounds > 0)
++            crit_replace();
+         double hpwl1 = total_hpwl();
+         if (!dump_file.empty()) {
+             // model setup slack of every flip-flop / block RAM / DSP data endpoint, for flow/sa_endpoints.py
+diff --git a/himbaechel/uarch/xilinx/xilinx.cc b/himbaechel/uarch/xilinx/xilinx.cc
+index 3c845d7f..93c7d2ce 100644
+--- a/himbaechel/uarch/xilinx/xilinx.cc
++++ b/himbaechel/uarch/xilinx/xilinx.cc
+@@ -128,6 +128,13 @@ po::options_description XilinxImpl::getUArchOptions()
+                            "and input-pin limits keep a slice from filling up)");
+     specific.add_options()("static-grad-y", po::value<float>(),
+                            "static placer: weight of the vertical wirelength gradient (default 1); >1 flattens the placement");
++    specific.add_options()("hifo-pull", po::value<std::string>(),
++                           "static placer: FANOUT[,WEIGHT[,MINCRIT[,EXP]]]: nets with at least FANOUT users pull their "
++                           "driver and each sink with criticality >= MINCRIT (default 0.5) together by a 2-pin term of "
++                           "weight WEIGHT * crit^EXP (defaults 5, 2); off unless given");
++    specific.add_options()("hifo-log", po::value<std::string>(),
++                           "static placer: write the forces on the drivers of nets with 13 or more users at the end "
++                           "of the global placement to this file (diagnostic)");
+     specific.add_options()("static-hpwl-y", po::value<int>(),
+                            "static placer: wirelength weight of a vertical tile step (default 1)");
+     specific.add_options()("static-delay", po::value<std::string>(),
+@@ -1339,6 +1346,17 @@ void XilinxImpl::configurePlacerStatic(PlacerStaticCfg &cfg)
+                                : 1;
+     if (ctx->args.options.count("static-grad-y"))
+         cfg.grad_scale_y = ctx->args.options.at("static-grad-y").as<float>();
++    if (ctx->args.options.count("hifo-pull")) {
++        std::string s = ctx->args.options.at("hifo-pull").as<std::string>();
++        if (sscanf(s.c_str(), "%d,%f,%f,%f,%d,%f", &cfg.hifo_fanout, &cfg.hifo_weight, &cfg.hifo_min_crit,
++                   &cfg.hifo_exp, &cfg.hifo_cone, &cfg.hifo_cone_scale) < 1)
++            log_error("-o hifo-pull expects FANOUT[,WEIGHT[,MINCRIT[,EXP]]], got '%s'\n", s.c_str());
++        log_info("Static placer: nets with >= %d users pull driver and critical sinks (crit >= %.2f) together, "
++                 "weight %.2f * crit^%.1f.\n",
++                 cfg.hifo_fanout, cfg.hifo_weight, cfg.hifo_min_crit, cfg.hifo_exp);
++    }
++    if (ctx->args.options.count("hifo-log"))
++        cfg.hifo_log = ctx->args.options.at("hifo-log").as<std::string>();
+ 
+     cfg.glbBufTypes.insert(id_PSEUDO_GND);
+     cfg.glbBufTypes.insert(id_PSEUDO_VCC);

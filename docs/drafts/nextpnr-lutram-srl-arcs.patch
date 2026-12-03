@@ -1,0 +1,279 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Finn Freas <finn.freas@gmail.com>
+Date: Wed, 11 Nov 2026 04:31:49 -0500
+Subject: [PATCH] xilinx: timing arcs of LUT-RAM and shift-register LUTs
+
+Every LUT-RAM / SRL cell used the plain LUT timing variant: no clock-to-out
+on O6 / O5 / MC31 (paths from the write clock through the RAM, SRL outputs
+and SRL cascades untimed), no arc on DI2 (SRL16E D, the 6LUT half of a
+RAM32 pair), generic setup / hold guesses on DI1, WA1-WA8 and WE, and the
+rising edge for an inverted write clock.
+
+gen: --lutram-timing FILE adds one cell timing variant per configuration
+(SRL16, SRL32, RAM32, RAM64), LUT position (A-D, X = worst of the four)
+and write-clock edge, SLICE_LUTX_<kind>_<pos>[_N], with the clock-to-out,
+setup and hold arcs of the file and the LUT read arcs of the cell-timing
+input. Without the option the output is unchanged.
+
+uarch: a LUT-RAM / SRL cell takes the variant of the primitive it was
+packed from, its LUT position (cluster slot before placement, BEL before
+routing) and IS_WCLK_INVERTED, when the chipdb has it.
+-o lutram-timing-dump=FILE writes every such ports
+---
+ himbaechel/uarch/xilinx/gen/xilinx_gen.py |  34 ++++++
+ himbaechel/uarch/xilinx/xilinx.cc         | 122 ++++++++++++++++++++++
+ himbaechel/uarch/xilinx/xilinx.h          |   4 +
+ 3 files changed, 160 insertions(+)
+
+diff --git a/himbaechel/uarch/xilinx/gen/xilinx_gen.py b/himbaechel/uarch/xilinx/gen/xilinx_gen.py
+index 6a6d89aa..82b8ab46 100644
+--- a/himbaechel/uarch/xilinx/gen/xilinx_gen.py
++++ b/himbaechel/uarch/xilinx/gen/xilinx_gen.py
+@@ -11,6 +11,7 @@ import re
+ 
+ CELL_CAL = {}
+ ROUTE_CAL = {}
++LUTRAM_CAL = {}
+ 
+ def route_wire_class(wire_name):
+     for cls, pat in ROUTE_CAL.get("classes", []):
+@@ -595,6 +596,9 @@ def main():
+                         "1-5 (only for a nextpnr with -o lut-a6-perm); off by default", action="store_true")
+     parser.add_argument("--lut-pin-delay", help="A1,A2,A3,A4,A5,A6: extra ps on every LUT input permutation pip "
+                         "from physical pin Aj; off by default", type=str, default=None)
++    parser.add_argument("--lutram-timing", help="JSON file with the timing arcs of the LUT-RAM and shift-register LUT "
++                        "configurations per LUT position (variants: kind -> position -> comb / clk_q / setup_hold "
++                        "arcs in ps, as measured in Vivado); off by default", type=str, default=None)
+     args = parser.parse_args()
+     LUT_A6_PERM = args.lut_a6_perm
+     if args.lut_pin_delay:
+@@ -607,6 +611,9 @@ def main():
+     if args.cell_timing:
+         with open(args.cell_timing) as f:
+             CELL_CAL.update(json.load(f))
++    if args.lutram_timing:
++        with open(args.lutram_timing) as f:
++            LUTRAM_CAL.update(json.load(f))
+ 
+     # Init database paths
+     metadata_root = args.metadata
+@@ -723,6 +730,33 @@ def main():
+         lut.add_setup_hold("CLK", f"WA{i}", ClockEdge.RISING, TimingValue(100, 500), TimingValue(100, 200))
+     lut.add_setup_hold("CLK", "WE", ClockEdge.RISING, TimingValue(100, 600), TimingValue(100, 100))
+     lut.add_setup_hold("CLK", "DI1", ClockEdge.RISING, TimingValue(100, 100), TimingValue(100, 100))
++
++
++
++
++
++
++    def add_lutram_variants():
++        def timing_value(lo, hi):
++            tv = TimingValue(lo)
++            tv.fast_max, tv.slow_min, tv.slow_max = hi, lo, hi
++            return tv
++        for kind, by_pos in sorted(LUTRAM_CAL.get("variants", {}).items()):
++            for pos, arcs in sorted(by_pos.items()):
++                for edge, suffix in ((ClockEdge.RISING, ""), (ClockEdge.FALLING, "_N")):
++                    var = ch.timing.add_cell_variant("DEFAULT", f"SLICE_LUTX_{kind}_{pos}{suffix}")
++                    comb = {(frm, to): timing_value(lo, hi) for frm, to, lo, hi in arcs.get("comb", [])}
++                    for i in range(1, 6 + 1):
++                        comb.setdefault((f"A{i}", "O6"), cal_value("lut", f"A{i}_O6", lut_delay or TimingValue(100, 125)))
++                        if i <= 5:
++                            comb.setdefault((f"A{i}", "O5"), cal_value("lut", f"A{i}_O5", lut_delay or TimingValue(120, 150)))
++                    for (frm, to), delay in sorted(comb.items()):
++                        var.add_comb_arc(frm, to, delay)
++                    for clk, to, lo, hi in arcs.get("clk_q", []):
++                        var.add_clock_out(clk, to, edge, timing_value(lo, hi))
++                    for pin, clk, slo, shi, hlo, hhi in arcs.get("setup_hold", []):
++                        var.add_setup_hold(clk, pin, edge, timing_value(slo, shi), timing_value(hlo, hhi))
++    add_lutram_variants()
+     ff = ch.timing.add_cell_variant("DEFAULT", "SLICE_FFX")
+     ff.add_setup_hold("CK", "CE", ClockEdge.RISING, cal_value("ff", "CE_setup", TimingValue(100, 100)), TimingValue(0, 0))
+     ff.add_setup_hold("CK", "SR", ClockEdge.RISING, cal_value("ff", "SR_setup", TimingValue(100, 100)), TimingValue(0, 0))
+diff --git a/himbaechel/uarch/xilinx/xilinx.cc b/himbaechel/uarch/xilinx/xilinx.cc
+index 8baacbcf..fdd40032 100644
+--- a/himbaechel/uarch/xilinx/xilinx.cc
++++ b/himbaechel/uarch/xilinx/xilinx.cc
+@@ -27,6 +27,7 @@
+ #include "util.h"
+ 
+ #include "placer_heap.h"
++#include "timing.h"
+ #include "timing_opt.h"
+ #include "placer_static.h"
+ #include "router2.h"
+@@ -86,6 +87,9 @@ po::options_description XilinxImpl::getUArchOptions()
+                            "an x5FF to its xFF where the tile stays legal (their outputs then avoid the slower xMUX pin)");
+     specific.add_options()("lut-a6-perm", "with a chipdb that has the A6 LUT permutation pips: let the router put "
+                            "an input of a LUT that sits alone on the 6LUT on the A6 pin (off: those pips are unused)");
++    specific.add_options()("lutram-timing-dump", po::value<std::string>(),
++                           "diagnostic: write the timing class and arcs of every port of every LUT-RAM / SRL cell "
++                           "to this file (before routing)");
+     specific.add_options()("carry-di-bypass", po::value<std::string>()->implicit_value(""),
+                            "feed a carry DI that no LUT of its own position drives through the slice X pin "
+                            "(AX..DX), as Vivado does, instead of a feed-through LUT; the S LUT may then be a LUT6");
+@@ -1502,6 +1506,9 @@ void XilinxImpl::configurePlacerStatic(PlacerStaticCfg &cfg)
+ void XilinxImpl::preRoute()
+ {
+     lut_a6_perm = ctx->args.options.count("lut-a6-perm");
++    assign_lutram_timing();
++    if (ctx->args.options.count("lutram-timing-dump"))
++        dump_lutram_timing(ctx->args.options.at("lutram-timing-dump").as<std::string>(), false);
+     if (!cell_tags_set) {
+         // We loaded a pre-placed design. Need to set tags and update bel-cell map
+         assign_cell_tags();
+@@ -2049,6 +2056,8 @@ void XilinxImpl::apply_prerouted()
+ 
+ void XilinxImpl::postRoute()
+ {
++    if (ctx->args.options.count("lutram-timing-dump"))
++        dump_lutram_timing(ctx->args.options.at("lutram-timing-dump").as<std::string>() + ".routed", true);
+     // Insert feedthrough buffers on hold-violating arcs and reroute, before
+     // routing is finalised and FASM is written.  No-op unless -o hold-fix.
+     fixup_hold();
+@@ -2209,6 +2218,118 @@ const char *bram_write_mode_code(const CellInfo *ci, IdString param)
+ }
+ } // namespace
+ 
++
++
++
++
++
++
++void XilinxImpl::assign_lutram_timing()
++{
++    if (ctx->speed_grade == nullptr)
++        return;
++
++
++
++    dict<std::string, int> variants;
++    for (int i = 0; i < ctx->speed_grade->cell_types.ssize(); i++) {
++        const std::string name = IdString(ctx->speed_grade->cell_types[i].type_variant).str(ctx);
++        if (name.rfind("SLICE_LUTX_", 0) == 0)
++            variants[name] = i;
++    }
++    if (variants.empty())
++        return;
++    for (auto &cell : ctx->cells) {
++        CellInfo *ci = cell.second.get();
++        if (ci->type != id_SLICE_LUTX || !(ci->attrs.count(id_X_LUT_AS_SRL) || ci->attrs.count(id_X_LUT_AS_DRAM)))
++            continue;
++        const std::string orig = str_or_default(ci->attrs, id_X_ORIG_TYPE);
++        const char *kind = orig == "SRL16E"    ? "SRL16"
++                           : orig == "SRLC32E" ? "SRL32"
++                           : orig == "RAMD32"  ? "RAM32"
++                           : orig == "RAMD64E" ? "RAM64"
++                                               : nullptr;
++        if (kind == nullptr)
++            continue;
++        int z = -1;
++        if (ci->bel != BelId())
++            z = ctx->getBelLocation(ci->bel).z;
++        else if (ci->constr_abs_z)
++            z = ci->constr_z;
++        const char pos = z >= 0 ? "ABCD"[(z >> 4) & 3] : 'X';
++        const bool wclk_inv = bool_or_default(ci->params, id_IS_WCLK_INVERTED, false);
++        auto found = variants.find(stringf("SLICE_LUTX_%s_%c%s", kind, pos, wclk_inv ? "_N" : ""));
++        if (found != variants.end())
++            ci->timing_index = found->second;
++    }
++}
++
++
++
++
++
++
++void XilinxImpl::dump_lutram_timing(const std::string &filename, bool with_slack) const
++{
++    std::unique_ptr<TimingAnalyser> tmg;
++    if (with_slack) {
++        tmg = std::make_unique<TimingAnalyser>(ctx);
++        tmg->setup();
++    }
++    FILE *f = fopen(filename.c_str(), "w");
++    if (f == nullptr)
++        log_error("lutram-timing-dump: cannot write '%s'\n", filename.c_str());
++    static const char *class_names[] = {"CLOCK_INPUT", "GEN_CLOCK",    "REGISTER_INPUT", "REGISTER_OUTPUT",
++                                        "COMB_INPUT",  "COMB_OUTPUT",  "STARTPOINT",     "ENDPOINT",
++                                        "IGNORE"};
++    for (auto &cell : ctx->cells) {
++        const CellInfo *ci = cell.second.get();
++        if (ci->type != id_SLICE_LUTX || !(ci->attrs.count(id_X_LUT_AS_SRL) || ci->attrs.count(id_X_LUT_AS_DRAM)))
++            continue;
++        const std::string variant =
++                ci->timing_index == -1
++                        ? std::string("-")
++                        : IdString(ctx->speed_grade->cell_types[ci->timing_index].type_variant).str(ctx);
++        const std::string bel = ci->bel == BelId() ? std::string("-") : ctx->getBelName(ci->bel).str(ctx);
++        for (auto &port : ci->ports) {
++            if (port.second.net == nullptr || port.second.net->name.in(ctx->id("$PACKER_GND_NET"),
++                                                                        ctx->id("$PACKER_VCC_NET")))
++                continue;
++            int clocks = 0;
++            const TimingPortClass cls = ctx->getPortTimingClass(ci, port.first, clocks);
++            std::string arcs;
++            for (int i = 0; i < clocks; i++) {
++                const TimingClockingInfo info = ctx->getPortClockingInfo(ci, port.first, i);
++                const char *edge = info.edge == RISING_EDGE ? "posedge" : "negedge";
++                if (port.second.type == PORT_IN)
++                    arcs += stringf(" setup(%s %s)=%.3f hold=%.3f", edge, info.clock_port.c_str(ctx),
++                                    ctx->getDelayNS(info.setup.max_delay), ctx->getDelayNS(info.hold.max_delay));
++                else
++                    arcs += stringf(" clk_q(%s %s)=%.3f", edge, info.clock_port.c_str(ctx),
++                                    ctx->getDelayNS(info.clockToQ.maxDelay()));
++            }
++            for (auto &other : ci->ports) {
++                if (other.second.net == nullptr || other.second.type == port.second.type)
++                    continue;
++                DelayQuad d;
++                const bool is_input = port.second.type == PORT_IN;
++                if (ctx->getCellDelay(ci, is_input ? port.first : other.first, is_input ? other.first : port.first, d))
++                    arcs += stringf(" comb(%s %s)=%.3f", is_input ? "->" : "<-", other.first.c_str(ctx),
++                                    ctx->getDelayNS(d.maxDelay()));
++            }
++            if (tmg) {
++                const float slack = tmg->get_setup_slack(CellPortKey(ci->name, port.first));
++                arcs += slack > 1e8f ? std::string(" slack=-") : stringf(" slack=%.3f", ctx->getDelayNS(slack));
++            }
++            fprintf(f, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", ci->name.c_str(ctx),
++                    str_or_default(ci->attrs, id_X_ORIG_TYPE).c_str(), bel.c_str(), variant.c_str(), port.first.c_str(ctx),
++                    port.second.type == PORT_IN ? "in" : "out", class_names[int(cls)], arcs.c_str());
++        }
++    }
++    fclose(f);
++    log_info("Wrote the LUT-RAM / SRL port timing to %s\n", filename.c_str());
++}
++
+ void XilinxImpl::assign_cell_tags()
+ {
+     cell_tags.resize(ctx->cells.size());
+@@ -2296,6 +2417,7 @@ void XilinxImpl::assign_cell_tags()
+             ci->timing_index = ctx->get_cell_timing_idx(variant);
+         }
+     }
++    assign_lutram_timing();
+ }
+ 
+ void XilinxImpl::index_control_sets()
+diff --git a/himbaechel/uarch/xilinx/xilinx.h b/himbaechel/uarch/xilinx/xilinx.h
+index ff413c06..69c9d6c6 100644
+--- a/himbaechel/uarch/xilinx/xilinx.h
++++ b/himbaechel/uarch/xilinx/xilinx.h
+@@ -427,6 +427,10 @@ struct XilinxImpl : HimbaechelAPI
+     // primitive; lookups happen per cell on the placer's hot path.
+     dict<IdString, IdString> primitive_bucket_for_bel_type;
+     void assign_cell_tags();
++
++    void assign_lutram_timing();
++
++    void dump_lutram_timing(const std::string &filename, bool with_slack) const;
+     void index_control_sets();
+ };
+ 
+-- 
+2.53.0
+

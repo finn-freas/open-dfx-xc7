@@ -2,6 +2,9 @@
 slack.txt, Fmax = 1000 / (period - WNS)). usage: dt_table.py [--control ua_dxy] [--seeds 1,2,3] VARIANT..."""
 import argparse, math
 from pathlib import Path
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import exact_mode
 
 X = Path("/mnt/c/Users/finnf/open-dfx-xc7-vivado/build/exact")
 DES = ("rv_soc", "bram", "rv_big", "rv_mul")
@@ -11,6 +14,7 @@ VREF = {"rv_soc": 148.8, "bram": 164.1, "rv_big": 110.9, "rv_mul": 159.2}
 def fmax(d, v, s):
     vv = f"{v}_dq" if d == "rv_mul" else v
     f = X / f"{d}_p5_{vv}_s{s}_exact" / "slack.txt"
+    exact_mode.seen(f.parent)
     if not f.exists():
         return None
     kv = dict(l.split(None, 1) for l in f.read_text().splitlines() if " " in l)

@@ -27,8 +27,8 @@ case "${1:-}" in
     [ "${2:-2}" = 3 ] && { LOCK=vivado.lock3; SPIN=5; SPINS=6; MEM=5000; }
     [ "${2:-2}" = 1 ] && [ "${SA_FAST:-0}" = 1 ] && { SPIN=0.5; SPINS=60; }
     source "$ROOT/vivado/vivado_slot.sh"
+    source "$ROOT/flow/tcl_stage.sh"
     mkdir -p "$OUT"
-    cp "$ROOT/vivado/build_rte.tcl" "$OUT/build_rte.tcl"
     export RTE_ROUTE_DUMP=0
     export WSLENV="${WSLENV:+$WSLENV:}RTE_ROUTE_DUMP"
     trap 'exit 143' INT TERM
@@ -42,7 +42,8 @@ case "${1:-}" in
       name="$1_p5_$2_s$3_exact"
       [ -f "$OUT/$name/status.txt" ] && continue
       [ -d "$OTHER/$name" ] && { echo "$(date +%T) $name: timed by another agent in $OTHER, skipped"; continue; }
-      python3 "$ROOT/flow/exact_src.py" "$1" "$2" "$3" --run > "$Q/src_$name.log" 2>&1
+      python3 "$ROOT/flow/exact_src.py" "$1" "$2" "$3" --run > "$Q/src_$name.log" 2>&1 \
+        || { rc=$?; echo "$(date +%T) $name: exact_src.py failed rc $rc (see $Q/src_$name.log)"; continue; }
       [ -f "$SRC/$name/netlist.edf" ] || { echo "$(date +%T) $name: no exact source (see $Q/src_$name.log)"; continue; }
       got=$HELD
       while [ $got = 0 ]; do
@@ -59,8 +60,9 @@ case "${1:-}" in
       trap '_viv_rmdir "$VIV_HELD"' EXIT
       echo "$(date +%T) $name on $VIV_HELD"
       log="$OUT/vivado_$name.log"
+      T=$(tcl_run_dir "$OUT" "$name") && tcl_stage "$T" "$ROOT/vivado/build_rte.tcl" "$ROOT/vivado/mux_group.tcl" || { echo "tcl_stage failed for $name"; vivado_release; continue; }
       (cd /mnt/c/Users/finnf && exec cmd.exe /c "$(wslpath -w "$VIVADO_BAT")" -mode batch -nojournal -log "$(wslpath -m "$log")" \
-        -source "$(wslpath -m "$OUT/build_rte.tcl")" -tclargs "$(wslpath -m "$SRC")" "$(wslpath -m "$OUT")" "$name" \
+        -source "$(wslpath -m "$T/build_rte.tcl")" -tclargs "$(wslpath -m "$SRC")" "$(wslpath -m "$OUT")" "$name" \
         > "$OUT/stdout_$name.txt" 2>&1 < /dev/null) &
       cpid=$!
       t0=$(date +%s); done_at=""

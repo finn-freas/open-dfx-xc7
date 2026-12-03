@@ -1,0 +1,107 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Finn Freas <finn.freas@gmail.com>
+Date: Thu, 19 Nov 2026 16:30:00 -0500
+Subject: [PATCH] xilinx: sa-refine: time and crptime no longer stop the run
+ (wall-clock independent results)
+
+-o sa-refine stopped the annealing once it had run for time seconds
+(default 900) and the critical-cell re-placement once it had run for
+crptime seconds (default 300). A run that reached either limit got a
+result that depends on the machine and its load. Both loops are already
+bounded by counts: the annealing by temps (default 300) and its cooling
+and quiet-temperature stops, the re-placement by crp rounds of at most
+crpn cells. So the two wall-clock tests are removed; when the old limit
+is passed, one warning line is logged and the run goes on.
+
+The keys time= and crptime= are still accepted and set when the warning
+is logged. A run that did not reach a limit is unchanged; no measured
+run did (2082 bench logs: SA at most 260 s, crp at most 145 s).
+---
+ himbaechel/uarch/xilinx/sa_refine.cc | 24 +++++++++++++++++++-----
+ himbaechel/uarch/xilinx/xilinx.cc    |  3 ++-
+ 2 files changed, 21 insertions(+), 6 deletions(-)
+
+diff --git a/himbaechel/uarch/xilinx/sa_refine.cc b/himbaechel/uarch/xilinx/sa_refine.cc
+index f2a06c5b..8cb79aeb 100755
+--- a/himbaechel/uarch/xilinx/sa_refine.cc
++++ b/himbaechel/uarch/xilinx/sa_refine.cc
+@@ -79,6 +79,7 @@ struct SARefine
+     double p_crit = 0.3, p_cent = 0.3, p_slice = 0.3;
+     int max_temps = 300;
+     double time_limit = 900;
++    bool time_warned = false;
+     float crit_min = 0.5f;
+     int greedy_end = 2;
+     int kinds = 31;
+@@ -903,7 +904,7 @@ struct SARefine
+     }
+ 
+ 
+-
++
+ 
+ 
+ 
+@@ -913,6 +914,7 @@ struct SARefine
+ 
+     int crp_rounds = 0, crp_cells = 200, crp_r = 2, crp_wl = 30, crp_try = 3, crp_gain = 20;
+     double crp_win = 0.3, crp_time = 300;
++    bool crp_time_warned = false;
+     long crp_eval = 0, crp_sta = 0;
+ 
+     static bool slack_ok(delay_t sl) { return sl > -1000000000 && sl < 1000000000; }
+@@ -1201,8 +1203,13 @@ struct SARefine
+             double secs = 0;
+             for (auto &e : order) {
+                 secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
+-                if (secs > crp_time)
+-                    break;
++                if (secs > crp_time && !crp_time_warned) {
++
++                    log_warning("critical-cell re-placement: %.0f s, past the old crptime limit of %.0f s; not "
++                                "stopped (rounds and crpn bound the pass)\n",
++                                secs, crp_time);
++                    crp_time_warned = true;
++                }
+                 acc += crp_cell(e.second, limit);
+             }
+             total += acc;
+@@ -1210,7 +1217,7 @@ struct SARefine
+                      "(%d tried), %d moved; model slack worst/0.5%% %.3f/%.3f ns, %.1f s\n",
+                      round, n_crit, crp_win, ctx->getDelayNS(ref), int(order.size()), acc,
+                      ctx->getDelayNS(worst_slack), slack_q(0.005), secs);
+-            if (acc == 0 || secs > crp_time)
++            if (acc == 0)
+                 break;
+         }
+         log_info("critical-cell re-placement done: %d moves kept, %ld candidates scored, %ld timing analyses; model "
+@@ -1401,7 +1408,14 @@ struct SARefine
+             else
+                 temp *= 0.8;
+             quiet = (c_after > 0.999) ? quiet + 1 : 0;
+-            if (temp < temp0 * 1e-3 || quiet >= 5 || secs > time_limit)
++            if (secs > time_limit && !time_warned) {
++
++                log_warning("SA refinement: %.0f s, past the old time limit of %.0f s; not stopped (temps and the "
++                            "cooling bound the annealing)\n",
++                            secs, time_limit);
++                time_warned = true;
++            }
++            if (temp < temp0 * 1e-3 || quiet >= 5)
+                 temp = 0;
+         }
+         if (crp_rounds > 0)
+diff --git a/himbaechel/uarch/xilinx/xilinx.cc b/himbaechel/uarch/xilinx/xilinx.cc
+index 019e7d27..ee2b617e 100644
+--- a/himbaechel/uarch/xilinx/xilinx.cc
++++ b/himbaechel/uarch/xilinx/xilinx.cc
+@@ -102,7 +102,8 @@ po::options_description XilinxImpl::getUArchOptions()
+                            "timing-driven simulated-annealing refinement after legalisation (VPR style), "
+                            "key=value:... (lambda, exp, t0, rlim, inner, quant, alpha, beta, pcrit, pcent, pslice, "
+                            "temps, time, critmin, greedy; crp=ROUNDS: critical-cell re-placement after the "
+-                           "annealing, with crpn, crpwin, crpr, crpwl, crptry, crpgain, crptime)");
++                           "annealing, with crpn, crpwin, crpr, crpwl, crptry, crpgain, crptime; time and crptime "
++                           "(s) only log a warning when passed, they do not stop the run)");
+     specific.add_options()("preplaced", po::value<std::string>(),
+                            "before placing, pin the cells named in this file to the bels they had in a reference "
+                            "build (scripts/routing_dump.py from that build's --write JSON), packer-made cells included");

@@ -30,10 +30,13 @@ CONFIG = {
     "series": ["nextpnr", "yosys", "openfpgaloader"],
     "series_cache": [Path.home() / "ofx-test" / "cache" / "src", Path.home() / "ofx-rel01" / "cache" / "src"],
     "nextpnr_stock": ROOT / "toolchain" / "openxc7" / "bin" / "nextpnr-xilinx",
-    "max_nextpnr": "2",
+    "max_nextpnr": os.environ.get("OFX_MAX_NEXTPNR", "6"),
     "min_free_mb": 4000,
     "never_publish": ["BRIEF.md"],
+    "e2e_prefix": os.environ.get("OFX_E2E_PREFIX", ""),
 }
+if CONFIG["e2e_prefix"]:
+    CONFIG["nextpnr_stock"] = Path(CONFIG["e2e_prefix"]) / "bin" / "nextpnr-xilinx"
 
 EXT_LANG = {
     ".py": "py", ".sh": "sh", ".bash": "sh",
@@ -1807,6 +1810,9 @@ def prepare_work(src_tree, work):
     if work.exists():
         shutil.rmtree(work)
     shutil.copytree(src_tree, work, symlinks=True)
+    if CONFIG["e2e_prefix"]:
+        subprocess.run(["bash", str(work / "install" / "link_repo.sh"), "--run", "--prefix", CONFIG["e2e_prefix"],
+                        "--repo", str(work)], check=True, stdout=subprocess.DEVNULL)
 
     def link_missing(src, dst):
         if not dst.exists() and not dst.is_symlink():
@@ -1849,6 +1855,8 @@ def e2e_build(work, log):
         r = subprocess.run([sys.executable, str(work / "bin" / "ofx"), "dfx", "build", "--run"], cwd=str(ex), env=env,
                            stdout=lf, stderr=subprocess.STDOUT)
         d = ex / "build" / "dfx" / "router"
+        if not d.exists() and (ex / "build" / "dfx" / "release").exists():
+            d = ex / "build" / "dfx" / "release"
         outs["rv_pr"] = {"frames": [d / b / "rv_soc.frames" for b in ("xor_a", "xor_n", "andn_n")] +
                          sorted((d / "partials").glob("*.bin")), "rc": r.returncode}
     return outs

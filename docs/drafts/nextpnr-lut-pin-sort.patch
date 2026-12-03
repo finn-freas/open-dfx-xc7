@@ -1,0 +1,531 @@
+From ce37d3c041458eee5d39ed354017f234bf8c445b Mon Sep 17 00:00:00 2001
+From: Finn Freas <finn.freas@gmail.com>
+Date: Tue, 10 Nov 2026 16:20:00 -0500
+Subject: [PATCH 1/2] xilinx: -o lut-pin-sort, LUT inputs ordered by slack
+ after routing
+
+The router permutes LUT inputs through the LUT_PERMUTATION pips, but the
+result is not ordered by criticality: an input with slack to spare often
+holds A5 or A6 while a critical one of the same LUT enters through A1.
+
+-o lut-pin-sort=ROUNDS[,MODE] runs after router2: a setup timing analysis,
+then for every letter position the inputs take the physical pins in the
+order of their slack (A6 where the A6 permutation is legal, then A5 .. A1).
+The chosen pins close every other permutation pip of those inputs
+(is_pip_unavail), the nets are ripped up and router2 runs again.
+
+MODE bit 0: single-input LUTs too; bit 1: 5LUT + 6LUT pairs too (their
+shared inputs); bit 2: rip up every net for the second route instead of
+only the nets of the reordered LUTs. LUT RAM / SRL positions and LUTs with
+constant inputs are left alone. Off unless asked for.
+---
+ himbaechel/uarch/xilinx/xilinx.cc | 160 ++++++++++++++++++++++++++++++
+ himbaechel/uarch/xilinx/xilinx.h  |   5 +
+ 2 files changed, 165 insertions(+)
+
+diff --git a/himbaechel/uarch/xilinx/xilinx.cc b/himbaechel/uarch/xilinx/xilinx.cc
+index 3c845d7f..99772069 100644
+--- a/himbaechel/uarch/xilinx/xilinx.cc
++++ b/himbaechel/uarch/xilinx/xilinx.cc
+@@ -33,6 +33,7 @@
+ 
+ #include "xilinx.h"
+ #include <fstream>
++#include "timing.h"
+ #include <boost/algorithm/string.hpp>
+ 
+ #include "himbaechel_helpers.h"
+@@ -84,6 +85,10 @@ po::options_description XilinxImpl::getUArchOptions()
+                            "detour, larger ones by a feedthrough LUT; optional value sets the max passes (default 8)");
+     specific.add_options()("lut6-first", "after placement, move a LUT alone on a 5LUT to its 6LUT and a flip-flop alone on "
+                            "an x5FF to its xFF where the tile stays legal (their outputs then avoid the slower xMUX pin)");
++    specific.add_options()("lut-pin-sort", po::value<std::string>()->implicit_value("1"),
++                           "after routing, give the inputs of every LUT that is alone on its letter the "
++                           "physical pins in the order of their setup slack (most critical on A6/A5, then "
++                           "A4 .. A1) and reroute the nets whose pin changed; value = ROUNDS[,MODE]: MODE bit 0 single-input LUTs too, bit 1 5LUT + 6LUT pairs too, bit 2 rip up every net for the second route");
+     specific.add_options()("lut-a6-perm", "with a chipdb that has the A6 LUT permutation pips: let the router put "
+                            "an input of a LUT that sits alone on the 6LUT on the A6 pin (off: those pips are unused)");
+     specific.add_options()("carry-di-bypass", po::value<std::string>()->implicit_value(""),
+@@ -618,6 +623,14 @@ if (cell.second->type.in(id_BUFR, id_BUFR_BUFR)) {
+                 return true;
+         }
+     } else if (pip_type == PIP_LUT_PERMUTATION) {
++        if (!lut_pin_force.empty()) {
++            auto forced = lut_pin_force.find(std::make_pair(int(pip.tile), int((extra_data.pip_config >> 8) & 0xF)));
++            if (forced != lut_pin_force.end()) {
++                int want = forced->second[extra_data.pip_config & 0xF];
++                if (want >= 0 && want != ((extra_data.pip_config >> 4) & 0xF))
++                    return true;
++            }
++        }
+         const bool a6_for_another_input = ((extra_data.pip_config >> 4) & 0xF) == 5 && (extra_data.pip_config & 0xF) != 5;
+         if (a6_for_another_input) {
+             // Only in a chipdb built with the A6 permutation pips: a logical input 1-5 of a LUT that sits alone on
+@@ -2036,8 +2049,155 @@ void XilinxImpl::apply_prerouted()
+              bound_nets, pruned, missing, collided);
+ }
+ 
++void XilinxImpl::lut_pin_sort()
++{
++    const std::string ps_opt = ctx->args.options.at("lut-pin-sort").as<std::string>();
++    const int rounds = std::max(1, std::atoi(ps_opt.c_str()));
++    const auto ps_comma = ps_opt.find(',');
++    const int ps_mode = ps_comma == std::string::npos ? 0 : std::atoi(ps_opt.c_str() + ps_comma + 1);
++    const IdString ports[6] = {id_A1, id_A2, id_A3, id_A4, id_A5, id_A6};
++    Router2Cfg rcfg(ctx);
++    configureRouter2(rcfg);
++    for (int round = 0; round < rounds; round++) {
++        TimingAnalyser tmg(ctx);
++        tmg.setup_only = true;
++        tmg.setup();
++        tmg.run();
++
++        dict<std::pair<int, int>, std::array<int, 6>> cur;
++        for (auto &net : ctx->nets) {
++            for (auto &wire : net.second->wires) {
++                PipId pip = wire.second.pip;
++                if (pip == PipId())
++                    continue;
++                auto &pd = chip_pip_info(ctx->chip_info, pip);
++                if (pd.flags != PIP_LUT_PERMUTATION)
++                    continue;
++                const auto &ed = *reinterpret_cast<const XlnxPipExtraDataPOD *>(pd.extra_data.get());
++                auto key = std::make_pair(int(pip.tile), int((ed.pip_config >> 8) & 0xF));
++                if (!cur.count(key))
++                    cur[key] = {-1, -1, -1, -1, -1, -1};
++                cur[key][ed.pip_config & 0xF] = (ed.pip_config >> 4) & 0xF;
++            }
++        }
++        pool<IdString> ripup;
++        int n_luts = 0, n_changed = 0, n_moved = 0;
++        for (size_t ti = 0; ti < tile_status.size(); ti++) {
++            auto &ts = tile_status.at(ti);
++            if (!ts.lts)
++                continue;
++            for (int z = 0; z < 8; z++) {
++                CellInfo *l6 = ts.lts->cells[(z << 4) | BEL_6LUT], *l5 = ts.lts->cells[(z << 4) | BEL_5LUT];
++                if (l6 == nullptr && l5 == nullptr)
++                    continue;
++                const bool pair = l6 != nullptr && l5 != nullptr;
++                if (pair && !(ps_mode & 2))
++                    continue;
++                CellInfo *lut = l6 ? l6 : l5;
++                bool plain = true;
++                for (CellInfo *lc : {l6, l5}) {
++                    if (lc == nullptr)
++                        continue;
++                    auto tags = get_tags(lc);
++                    if (lc->type != id_SLICE_LUTX || (tags && (tags->lut.is_memory || tags->lut.is_srl)))
++                        plain = false;
++                }
++                if (!plain)
++                    continue;
++                auto key = std::make_pair(int(ti), z);
++                if (!cur.count(key))
++                    continue;
++                auto &c = cur.at(key);
++
++                std::vector<std::pair<float, int>> ins;
++                bool ok = true;
++                const bool uses_a6 = pair || lut->getPort(id_A6) != nullptr;
++                std::array<NetInfo *, 6> in_net = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
++                for (int i = 0; i < 5; i++) {
++                    NetInfo *ni = l6 ? l6->getPort(ports[i]) : nullptr;
++                    if (ni == nullptr && l5 != nullptr)
++                        ni = l5->getPort(ports[i]);
++                    in_net[i] = ni;
++                    if (ni == nullptr)
++                        continue;
++                    if (c[i] < 0) {
++                        ok = false;
++                        break;
++                    }
++                    float sl = 1e9f;
++                    for (CellInfo *lc : {l6, l5}) {
++                        if (lc == nullptr || lc->getPort(ports[i]) == nullptr)
++                            continue;
++                        try {
++                            sl = std::min(sl, ctx->getDelayNS(tmg.get_setup_slack(CellPortKey(lc->name, ports[i]))));
++                        } catch (...) {
++                        }
++                    }
++                    ins.emplace_back(sl, i);
++                }
++                if (!ok || ins.size() < ((ps_mode & 1) ? 1u : 2u))
++                    continue;
++                n_luts++;
++                std::vector<int> pins;
++                if (l6 != nullptr && !uses_a6 && lut_a6_perm)
++                    pins.push_back(5);
++                for (int ph : {4, 3, 2, 1, 0})
++                    pins.push_back(ph);
++                std::stable_sort(ins.begin(), ins.end());
++                std::array<int, 6> want = {-1, -1, -1, -1, -1, -1};
++                bool changed = false;
++                for (size_t k = 0; k < ins.size(); k++) {
++                    want[ins[k].second] = pins.at(k);
++                    changed |= pins.at(k) != c[ins[k].second];
++                }
++                if (uses_a6 && !pair)
++                    want[5] = 5;
++                lut_pin_force[key] = want;
++                if (!changed)
++                    continue;
++                n_changed++;
++                for (auto &in : ins)
++                    if (want[in.second] != c[in.second]) {
++                        n_moved++;
++                        ripup.insert(in_net[in.second]->name);
++                    }
++
++                for (auto &in : ins)
++                    ripup.insert(in_net[in.second]->name);
++            }
++        }
++        log_info("lut-pin-sort round %d: %d single LUTs, %d reordered (%d inputs moved), %d nets rerouted\n", round + 1,
++                 n_luts, n_changed, n_moved, int(ripup.size()));
++        if (ripup.empty())
++            break;
++        if (ps_mode & 4) {
++
++            for (auto &net : ctx->nets) {
++                bool weak = !net.second->wires.empty();
++                for (auto &w : net.second->wires)
++                    weak &= w.second.strength <= STRENGTH_STRONG;
++                if (weak)
++                    ripup.insert(net.first);
++            }
++            log_info("lut-pin-sort: full second route, %d nets\n", int(ripup.size()));
++        }
++        for (IdString nn : ripup) {
++            NetInfo *net = ctx->nets.at(nn).get();
++            std::vector<WireId> wires;
++            for (auto &w : net->wires)
++                wires.push_back(w.first);
++            for (WireId w : wires)
++                ctx->unbindWire(w);
++        }
++        router2(ctx, rcfg);
++    }
++    lut_pin_force.clear();
++}
++
+ void XilinxImpl::postRoute()
+ {
++    if (ctx->args.options.count("lut-pin-sort"))
++        lut_pin_sort();
+     // Insert feedthrough buffers on hold-violating arcs and reroute, before
+     // routing is finalised and FASM is written.  No-op unless -o hold-fix.
+     fixup_hold();
+diff --git a/himbaechel/uarch/xilinx/xilinx.h b/himbaechel/uarch/xilinx/xilinx.h
+index 347989d6..3d6a5a40 100644
+--- a/himbaechel/uarch/xilinx/xilinx.h
++++ b/himbaechel/uarch/xilinx/xilinx.h
+@@ -175,6 +175,11 @@ struct XilinxImpl : HimbaechelAPI
+     // BUFR, so those wires are a buffer's output rather than general routing.
+     // Cached: is_pip_unavail is on the router's hot path.
+     void lut6_first();
++
++
++    void lut_pin_sort();
++
++    dict<std::pair<int, int>, std::array<int, 6>> lut_pin_force;
+     // -o lut-a6-perm (read in preRoute)
+     bool lut_a6_perm = false;
+     mutable bool design_has_bufr = false;
+-- 
+2.53.0
+
+
+From 276e615bf29221305a258a34be1bf42b2c905b4e Mon Sep 17 00:00:00 2001
+From: Finn Freas <finn.freas@gmail.com>
+Date: Tue, 10 Nov 2026 18:00:00 -0500
+Subject: [PATCH 2/2] xilinx: lut-pin-sort, untimed inputs last, slack margin,
+ keep-first-route guard
+
+An input without setup slack in our timer (a LUT that only feeds carry DI
+inputs, which have no arcs here) reported a sentinel and sorted first, onto
+the fastest pin. It now counts as slack to spare.
+
+lut-pin-sort=ROUNDS[,MODE[,MARGIN_PS]]: with MARGIN_PS only positions with
+an input within that margin of the worst LUT-input slack are reordered.
+MODE bit 3 goes back to the first route when the worst LUT-input slack got
+worse; bit 4 forces no pin (a second route alone, for comparison); bit 5
+gives an untimed input the worst slack of the carry cells its LUT drives.
+---
+ himbaechel/uarch/xilinx/xilinx.cc | 182 +++++++++++++++++++++++++-----
+ 1 file changed, 153 insertions(+), 29 deletions(-)
+
+diff --git a/himbaechel/uarch/xilinx/xilinx.cc b/himbaechel/uarch/xilinx/xilinx.cc
+index 99772069..22749c88 100644
+--- a/himbaechel/uarch/xilinx/xilinx.cc
++++ b/himbaechel/uarch/xilinx/xilinx.cc
+@@ -88,7 +88,7 @@ po::options_description XilinxImpl::getUArchOptions()
+     specific.add_options()("lut-pin-sort", po::value<std::string>()->implicit_value("1"),
+                            "after routing, give the inputs of every LUT that is alone on its letter the "
+                            "physical pins in the order of their setup slack (most critical on A6/A5, then "
+-                           "A4 .. A1) and reroute the nets whose pin changed; value = ROUNDS[,MODE]: MODE bit 0 single-input LUTs too, bit 1 5LUT + 6LUT pairs too, bit 2 rip up every net for the second route");
++                           "A4 .. A1) and reroute the nets whose pin changed; value = ROUNDS[,MODE[,MARGIN_PS]]: MODE bit 0 single-input LUTs too, bit 1 5LUT + 6LUT pairs too, bit 2 rip up every net for the second route, bit 3 go back to the first route if the worst LUT-input slack got worse; MARGIN_PS: only positions with an input within that margin of the worst slack are reordered");
+     specific.add_options()("lut-a6-perm", "with a chipdb that has the A6 LUT permutation pips: let the router put "
+                            "an input of a LUT that sits alone on the 6LUT on the A6 pin (off: those pips are unused)");
+     specific.add_options()("carry-di-bypass", po::value<std::string>()->implicit_value(""),
+@@ -2051,13 +2051,45 @@ void XilinxImpl::apply_prerouted()
+ 
+ void XilinxImpl::lut_pin_sort()
+ {
++
+     const std::string ps_opt = ctx->args.options.at("lut-pin-sort").as<std::string>();
+     const int rounds = std::max(1, std::atoi(ps_opt.c_str()));
+     const auto ps_comma = ps_opt.find(',');
+     const int ps_mode = ps_comma == std::string::npos ? 0 : std::atoi(ps_opt.c_str() + ps_comma + 1);
++    const auto ps_comma2 = ps_comma == std::string::npos ? std::string::npos : ps_opt.find(',', ps_comma + 1);
++
++    const float ps_margin = ps_comma2 == std::string::npos ? -1.0f : float(std::atof(ps_opt.c_str() + ps_comma2 + 1)) / 1000.0f;
+     const IdString ports[6] = {id_A1, id_A2, id_A3, id_A4, id_A5, id_A6};
+     Router2Cfg rcfg(ctx);
+     configureRouter2(rcfg);
++    struct Cand
++    {
++        std::pair<int, int> key;
++        std::array<int, 6> want;
++        std::array<NetInfo *, 6> in_net;
++        std::vector<int> ins;
++        float min_slack;
++        bool changed;
++        int moved;
++    };
++
++    auto worst_lut_slack = [&](TimingAnalyser &tmg) {
++        float w = 1e9f;
++        for (auto &cell : ctx->cells) {
++            CellInfo *ci = cell.second.get();
++            for (auto &port : ci->ports) {
++                if (port.second.type != PORT_IN || port.second.net == nullptr)
++                    continue;
++                try {
++                    float sl = ctx->getDelayNS(tmg.get_setup_slack(CellPortKey(ci->name, port.first)));
++                    if (sl > -1e5f && sl < 1e5f)
++                        w = std::min(w, sl);
++                } catch (...) {
++                }
++            }
++        }
++        return w;
++    };
+     for (int round = 0; round < rounds; round++) {
+         TimingAnalyser tmg(ctx);
+         tmg.setup_only = true;
+@@ -2080,8 +2112,7 @@ void XilinxImpl::lut_pin_sort()
+                 cur[key][ed.pip_config & 0xF] = (ed.pip_config >> 4) & 0xF;
+             }
+         }
+-        pool<IdString> ripup;
+-        int n_luts = 0, n_changed = 0, n_moved = 0;
++        std::vector<Cand> cands;
+         for (size_t ti = 0; ti < tile_status.size(); ti++) {
+             auto &ts = tile_status.at(ti);
+             if (!ts.lts)
+@@ -2104,20 +2135,21 @@ void XilinxImpl::lut_pin_sort()
+                 }
+                 if (!plain)
+                     continue;
+-                auto key = std::make_pair(int(ti), z);
+-                if (!cur.count(key))
++                Cand cd;
++                cd.key = std::make_pair(int(ti), z);
++                if (!cur.count(cd.key))
+                     continue;
+-                auto &c = cur.at(key);
++                auto &c = cur.at(cd.key);
+                 // logical inputs with a routed permutation pip; logical A6 keeps physical A6
+                 std::vector<std::pair<float, int>> ins;
+                 bool ok = true;
+                 const bool uses_a6 = pair || lut->getPort(id_A6) != nullptr;
+-                std::array<NetInfo *, 6> in_net = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
++                cd.in_net = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+                 for (int i = 0; i < 5; i++) {
+                     NetInfo *ni = l6 ? l6->getPort(ports[i]) : nullptr;
+                     if (ni == nullptr && l5 != nullptr)
+                         ni = l5->getPort(ports[i]);
+-                    in_net[i] = ni;
++                    cd.in_net[i] = ni;
+                     if (ni == nullptr)
+                         continue;
+                     if (c[i] < 0) {
+@@ -2128,46 +2160,91 @@ void XilinxImpl::lut_pin_sort()
+                     for (CellInfo *lc : {l6, l5}) {
+                         if (lc == nullptr || lc->getPort(ports[i]) == nullptr)
+                             continue;
++                        float s1 = 1e9f;
+                         try {
+-                            sl = std::min(sl, ctx->getDelayNS(tmg.get_setup_slack(CellPortKey(lc->name, ports[i]))));
++                            s1 = ctx->getDelayNS(tmg.get_setup_slack(CellPortKey(lc->name, ports[i])));
+                         } catch (...) {
+                         }
++                        if (s1 > -1e5f && s1 < 1e5f) {
++                            sl = std::min(sl, s1);
++                        } else if (ps_mode & 32) {
++
++
++                            for (auto &op : lc->ports) {
++                                if (op.second.type != PORT_OUT || op.second.net == nullptr)
++                                    continue;
++                                for (auto &usr : op.second.net->users) {
++                                    if (usr.cell == nullptr || usr.cell->type != id_CARRY4)
++                                        continue;
++                                    for (auto &cp : usr.cell->ports) {
++                                        if (cp.second.type != PORT_IN || cp.second.net == nullptr)
++                                            continue;
++                                        try {
++                                            float s2 = ctx->getDelayNS(
++                                                    tmg.get_setup_slack(CellPortKey(usr.cell->name, cp.first)));
++                                            if (s2 > -1e5f && s2 < 1e5f)
++                                                sl = std::min(sl, s2);
++                                        } catch (...) {
++                                        }
++                                    }
++                                }
++                            }
++                        }
++
+                     }
+                     ins.emplace_back(sl, i);
+                 }
+                 if (!ok || ins.size() < ((ps_mode & 1) ? 1u : 2u))
+                     continue;
+-                n_luts++;
+                 std::vector<int> pins; // fastest first
+                 if (l6 != nullptr && !uses_a6 && lut_a6_perm)
+                     pins.push_back(5);
+                 for (int ph : {4, 3, 2, 1, 0})
+                     pins.push_back(ph);
+                 std::stable_sort(ins.begin(), ins.end());
+-                std::array<int, 6> want = {-1, -1, -1, -1, -1, -1};
+-                bool changed = false;
++                cd.want = {-1, -1, -1, -1, -1, -1};
++                cd.changed = false;
++                cd.moved = 0;
++                cd.min_slack = ins.front().first;
+                 for (size_t k = 0; k < ins.size(); k++) {
+-                    want[ins[k].second] = pins.at(k);
+-                    changed |= pins.at(k) != c[ins[k].second];
++                    cd.want[ins[k].second] = pins.at(k);
++                    cd.ins.push_back(ins[k].second);
++                    if (pins.at(k) != c[ins[k].second]) {
++                        cd.changed = true;
++                        cd.moved++;
++                    }
+                 }
+                 if (uses_a6 && !pair)
+-                    want[5] = 5;
+-                lut_pin_force[key] = want;
+-                if (!changed)
+-                    continue;
+-                n_changed++;
+-                for (auto &in : ins)
+-                    if (want[in.second] != c[in.second]) {
+-                        n_moved++;
+-                        ripup.insert(in_net[in.second]->name);
+-                    }
+-                // an input that keeps its pin may still sit on a pin another input now needs: rip those as well
+-                for (auto &in : ins)
+-                    ripup.insert(in_net[in.second]->name);
++                    cd.want[5] = 5;
++                cands.push_back(cd);
++            }
++        }
++        const float worst0 = worst_lut_slack(tmg);
++        pool<IdString> ripup;
++        int n_luts = 0, n_changed = 0, n_moved = 0, n_out = 0;
++        for (auto &cd : cands) {
++            if (ps_margin >= 0 && cd.min_slack > worst0 + ps_margin) {
++                n_out++;
++                continue;
++            }
++            n_luts++;
++            if (ps_mode & 16) {
++
++                ripup.insert(cd.in_net[cd.ins.front()]->name);
++                continue;
+             }
++            lut_pin_force[cd.key] = cd.want;
++            if (!cd.changed)
++                continue;
++            n_changed++;
++            n_moved += cd.moved;
++
++            for (int i : cd.ins)
++                ripup.insert(cd.in_net[i]->name);
+         }
+-        log_info("lut-pin-sort round %d: %d single LUTs, %d reordered (%d inputs moved), %d nets rerouted\n", round + 1,
+-                 n_luts, n_changed, n_moved, int(ripup.size()));
++        log_info("lut-pin-sort round %d: %d LUT positions (%d outside the %.3f ns margin of worst slack %.3f ns), %d "
++                 "reordered (%d inputs moved), %d nets rerouted\n",
++                 round + 1, n_luts, n_out, ps_margin, worst0, n_changed, n_moved, int(ripup.size()));
+         if (ripup.empty())
+             break;
+         if (ps_mode & 4) {
+@@ -2181,6 +2258,21 @@ void XilinxImpl::lut_pin_sort()
+             }
+             log_info("lut-pin-sort: full second route, %d nets\n", int(ripup.size()));
+         }
++
++        struct Saved
++        {
++            WireId wire;
++            PipId pip;
++            PlaceStrength strength;
++        };
++        dict<IdString, std::vector<Saved>> saved;
++        if (ps_mode & 8) {
++            for (auto &net : ctx->nets) {
++                auto &v = saved[net.first];
++                for (auto &w : net.second->wires)
++                    v.push_back(Saved{w.first, w.second.pip, w.second.strength});
++            }
++        }
+         for (IdString nn : ripup) {
+             NetInfo *net = ctx->nets.at(nn).get();
+             std::vector<WireId> wires;
+@@ -2190,6 +2282,38 @@ void XilinxImpl::lut_pin_sort()
+                 ctx->unbindWire(w);
+         }
+         router2(ctx, rcfg);
++        if (ps_mode & 8) {
++            TimingAnalyser tmg2(ctx);
++            tmg2.setup_only = true;
++            tmg2.setup();
++            tmg2.run();
++            const float worst1 = worst_lut_slack(tmg2);
++            const bool worse = worst1 < worst0 - 0.001f;
++            log_info("lut-pin-sort: worst slack %.3f -> %.3f ns, second route %s\n", worst0, worst1,
++                     worse ? "dropped (first route restored)" : "kept");
++            if (worse) {
++                lut_pin_force.clear();
++                for (auto &net : ctx->nets) {
++                    std::vector<WireId> wires;
++                    for (auto &w : net.second->wires)
++                        wires.push_back(w.first);
++                    for (WireId w : wires)
++                        ctx->unbindWire(w);
++                }
++                for (auto &net : ctx->nets) {
++                    NetInfo *ni = net.second.get();
++                    for (auto &s : saved.at(net.first)) {
++                        if (s.pip == PipId())
++                            ctx->bindWire(s.wire, ni, s.strength);
++                        else
++                            ctx->bindPip(s.pip, ni, s.strength);
++                    }
++                }
++
++                timing_analysis(ctx, true, true, false, true, true);
++                break;
++            }
++        }
+     }
+     lut_pin_force.clear();
+ }
+-- 
+2.53.0
+

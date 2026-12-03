@@ -1,0 +1,1 @@
+&scorr; &sweep; &syn2; &dc2; &dch -f -r; &ps; &if -W 450   -v; &mfs

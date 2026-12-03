@@ -26,33 +26,43 @@ compared with Vivado synthesis, and is yosys-slang the practical fix?
 
 | group | tests | yosys read_verilog -sv | yosys-slang | Vivado 2025.2 synth_design -rtl |
 |---|---|---|---|---|
-| generic | 139 | 72/139 | 139/139 | pending |
-| sanity.sv | 1 | 1/1 | 1/1 | pending |
-| chapter-5 | 46 | 35/46 | 46/46 | pending |
-| chapter-6 | 71 | 27/71 | 58/71 | pending |
-| chapter-7 | 73 | 31/73 | 72/73 | pending |
-| chapter-8 | 9 | 2/9 | 8/9 | pending |
-| chapter-9 | 19 | 14/19 | 18/19 | pending |
-| chapter-10 | 10 | 7/10 | 8/10 | pending |
-| chapter-11 | 84 | 62/84 | 84/84 | pending |
-| chapter-12 | 25 | 11/25 | 20/25 | pending |
-| chapter-13 | 11 | 3/11 | 11/11 | pending |
-| chapter-15 | 2 | 0/2 | 2/2 | pending |
-| chapter-16 | 16 | 3/16 | 16/16 | pending |
-| chapter-18 | 46 | 8/46 | 46/46 | pending |
-| chapter-20 | 32 | 10/32 | 32/32 | pending |
-| chapter-21 | 11 | 0/11 | 11/11 | pending |
-| chapter-22 | 6 | 4/6 | 6/6 | pending |
-| chapter-23 | 3 | 2/3 | 3/3 | pending |
-| chapter-25 | 1 | 0/1 | 1/1 | pending |
-| chapter-26 | 2 | 0/2 | 2/2 | pending |
-| core: ariane/cva6 | 5 | 0/5 | 3/5 | pending |
-| core: black-parrot | 6 | 0/6 | 0/6 | pending |
-| core: fx68k | 1 | 0/1 | 1/1 | pending |
-| core: rsd | 1 | 0/1 | 1/1 | pending |
-| core: scr1 | 1 | 0/1 | 0/1 | pending |
-| core: tnoc | 1 | 0/1 | 1/1 | pending |
-| **total** | 622 | **292/622 (47 %)** | **590/622 (95 %)** | pending |
+| generic | 139 | 72/139 | 139/139 | 138/139 |
+| sanity.sv | 1 | 1/1 | 1/1 | 1/1 |
+| chapter-5 | 46 | 35/46 | 46/46 | 42/46 |
+| chapter-6 | 71 | 27/71 | 58/71 | 47/71 |
+| chapter-7 | 73 | 31/73 | 72/73 | 42/73 |
+| chapter-8 | 9 | 2/9 | 8/9 | 7/9 |
+| chapter-9 | 19 | 14/19 | 18/19 | 19/19 |
+| chapter-10 | 10 | 7/10 | 8/10 | 8/10 |
+| chapter-11 | 84 | 62/84 | 84/84 | 81/84 |
+| chapter-12 | 25 | 11/25 | 20/25 | 18/25 |
+| chapter-13 | 11 | 3/11 | 11/11 | 11/11 |
+| chapter-15 | 2 | 0/2 | 2/2 | 0/2 |
+| chapter-16 | 16 | 3/16 | 16/16 | 16/16 |
+| chapter-18 | 46 | 8/46 | 46/46 | 8/46 |
+| chapter-20 | 32 | 10/32 | 32/32 | 31/32 |
+| chapter-21 | 11 | 0/11 | 11/11 | 7/11 |
+| chapter-22 | 6 | 4/6 | 6/6 | 6/6 |
+| chapter-23 | 3 | 2/3 | 3/3 | 3/3 |
+| chapter-25 | 1 | 0/1 | 1/1 | 1/1 |
+| chapter-26 | 2 | 0/2 | 2/2 | 2/2 |
+| core:ariane | 5 | 0/5 | 3/5 | 4/5 |
+| core:black-parrot | 6 | 0/6 | 0/6 | 0/6 |
+| core:fx68k | 1 | 0/1 | 1/1 | 1/1 |
+| core:rsd | 1 | 0/1 | 1/1 | 1/1 |
+| core:scr1 | 1 | 0/1 | 0/1 | 0/1 |
+| core:tnoc | 1 | 0/1 | 1/1 | 1/1 |
+| **total** | 622 | **292/622 (47 %)** | **590/622 (95 %)** | **495/622 (80 %)** |
+
+Vivado column (2026-11-15): the 2026-11-07 run of vivado/svtests_elab.tcl (Vivado 2025.2, `synth_design -rtl`,
+xc7a35tcsg324-1, logs C:/Users/finnf/open-dfx-xc7-vivado/svtests/vivado_*.log, 622 SVT_END lines, 473 rc 0) ingested
+with `svtests_run.py vivado-ingest`; pass = sv-tests rule (rc 0 for normal tests, rc != 0 for should-fail tests),
+hence 495. 49 of the 622 tests contain no module at all (44 class-only tests in chapter-18, 5 directive-only tests
+in chapter-22): Vivado stops with "Top module not set" (rc 1; counted as a pass for the 13 should-fail ones among them), the yosys
+flows elaborate an empty design. Without those 49: built-in 281/573, yosys-slang 541/573, Vivado 482/573.
+Re-run 2026-11-15 on the same toolchain: built-in and yosys-slang counts unchanged test for test (scr1 with
+yosys-slang: timeout at 3600 s instead of the assertion); docs/wip/sv-frontend.md has the `ofx build` auto column and
+the lists of tests one tool reads and the other does not.
 
 ### What the built-in parser fails on (330 tests; first error per test, grouped)
 - 102 syntax errors at an identifier (`unexpected TOK_ID`; constructs the grammar does not know, e.g. 10.6.2

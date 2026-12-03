@@ -9,6 +9,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import place_bench as pb
 import place_shape as ps
 import place_compare as pc
+import exact_mode
 
 R = Path.home() / "open-dfx-xc7"
 DIAG = R / "build/qor/place/diag"
@@ -30,6 +31,7 @@ def exact_dir(name):
 def exact_result(name, period):
     """Vivado timer on the exact import (flow/exact_src.py, vivado/build_rte.tcl fixed mode): WNS from slack.txt."""
     st = exact_dir(name) / "status.txt"
+    exact_mode.seen(exact_dir(name))
     if not st.exists():
         return None
     if not st.read_text().startswith("rc 0"):

@@ -1,0 +1,1125 @@
+diff --git a/docs/ofx.md b/docs/ofx.md
+index 803bd0d..92304bf 100644
+--- a/docs/ofx.md
++++ b/docs/ofx.md
+@@ -96,6 +96,9 @@ rms = { xor = "rm/rm_core_xor.v", andn = "rm/rm_core_andn.v" }
+ | `part` | full part, e.g. `xc7a100tcsg324-1`; overrides the board's part |
+ | `sources` | Verilog/SystemVerilog (`.v`, `.sv`) and VHDL (`.vhd`, `.vhdl`) files of the static design, relative to `ofx.toml` (VHDL: see the VHDL section) |
+ | `vhdl_std`, `vhdl_units`, `vhdl_generics` | VHDL options (see the VHDL section) |
++| `frontend` | SystemVerilog front end of `ofx build`: `"auto"` (default) synthesizes with yosys' built-in parser (`read_verilog -sv`) and, only when that run fails while reading or elaborating the sources, synthesizes again with the yosys-slang plugin (`read_slang -DYOSYS --ignore-timing --single-unit --ignore-assertions`: the macros and delay handling of the built-in parser, assertions dropped as Vivado synthesis drops them); a design the built-in parser reads gets exactly the netlist it got before. The build prints one `frontend:` line saying which front end read the design and why, and keeps the choice in `build/impl/frontend.json` (the failed built-in run's log in `yosys_builtin.log`). `"builtin"` / `"slang"` force one front end, as does `ofx build --frontend ...` (the command line wins). docs/sv-frontend.md |
++| `slang_args` | extra `read_slang` options (yosys-slang only), e.g. `["--allow-use-before-declare"]` |
++| `include_dirs`, `defines` | include directories (relative to `ofx.toml`) and macros (`NAME` or `NAME=VALUE`) for either front end |
+ | `constraints` | XDC files, concatenated in order |
+ | `seed` | nextpnr seed (default 1) |
+ | `seeds` | `"auto"` (default) or `"auto:N"`: place and route `seed` alone, and only when it misses timing (worst clock below its target) or fails, also seeds `seed`+1 .. `seed`+N-1 (N default 3) and keep the best; a number N: always place and route seeds `seed` .. `seed`+N-1; `1`: one seed, no `seeds/` directory. The seeds run in parallel (up to `OFX_SEED_JOBS`, default 4, at once) and the one with the best routed Fmax (worst clock relative to its target) is kept; the runs are in `build/impl/seeds/`, the choice in `seeds.json`. Best of 3 raised Vivado-timed Fmax by 2.8 % on average over rv_soc / bram / rv_big / rv_mul (exact placement import, every 3-of-6-seed subset), best of 4 by 3.7 %; each extra seed costs one more nextpnr run |
+diff --git a/flow/build_openxc7.py b/flow/build_openxc7.py
+index beb6b35..87fd74a 100644
+--- a/flow/build_openxc7.py
++++ b/flow/build_openxc7.py
+@@ -1,4 +1,5 @@
+ import argparse
++import hashlib
+ import json
+ import os
+ import re
+@@ -27,6 +28,17 @@ CONFIG = {
+     "fmax_re": r"Max frequency for clock '([^']+)': ([\d.]+) MHz \((?:PASS|FAIL) at ([\d.]+) MHz\)",
+     # files of the losing seeds that are deleted (logs, report.json and seeds.json stay)
+     "drop": (".fasm", "_routed.json", "delay_matrix.txt"),
++
++    "slang_plugin": os.environ.get("OFX_SLANG_PLUGIN") or "slang",
++
++
++    "frontend_steps": ("Verilog-2005 frontend", "AST frontend", "HIERARCHY pass"),
++
++
++
++
++    "auto_slang_args": ["-DYOSYS", "--ignore-timing", "--single-unit", "--ignore-assertions"],
++    "names": {"builtin": "yosys read_verilog -sv", "slang": "yosys-slang"},
+ }
+ 
+ ROOT = CONFIG["root"]
+@@ -42,19 +54,22 @@ def tool(name):
+     sys.exit(f"missing tool {name}")
+ 
+ 
+-def stage(name, out, cmd, log, dry, cwd=None):
++def stage(name, out, cmd, log, dry, cwd=None, fatal=True):
+     if out.exists():
+         print(f"[skip] {name}: {out.name} exists")
+-        return
++        return True
+     print(f"[{'dry' if dry else 'run'}] {name}: {' '.join(cmd)}" + (f" (in {cwd})" if cwd else ""))
+     if dry:
+-        return
++        return True
+     t0 = time.time()
+     with open(log, "w") as f:
+         r = subprocess.run(cmd, stdout=f, stderr=subprocess.STDOUT, cwd=cwd)
+     print(f"        {time.time() - t0:.1f}s, log {log.name}")
+     if r.returncode != 0 or not out.exists():
++        if not fatal:
++            return False
+         sys.exit(f"{name} failed, see {log}")
++    return True
+ 
+ 
+ def seed_score(log):
+@@ -151,6 +166,97 @@ def best_of_seeds(a, npnr, js, xdc, top, out, extra, dm_key, dry):
+     print(f"        {time.time() - t0:.1f}s, kept seed {best}")
+ 
+ 
++def first_error(text):
++    for line in text.splitlines():
++        if "ERROR" in line or "error:" in line:
++            return line.strip()[:200]
++    return text.strip().splitlines()[-1][:200] if text.strip() else "no output"
++
++
++def failed_in_frontend(text):
++    """Whether a failed yosys run stopped while reading or elaborating the sources: the last step yosys announced
++    before the error is one of CONFIG["frontend_steps"] (or none was announced)."""
++    step = None
++    for line in text.splitlines():
++        m = re.match(r"\d+(?:\.\d+)*\. Executing (.+)", line)
++        if m:
++            step = m.group(1)
++        elif "ERROR" in line:
++            break
++    return step is None or step.startswith(CONFIG["frontend_steps"])
++
++
++def read_cmd(fe, slang_args, rtl, top, a):
++    """The yosys commands that read the sources; --incdir / --define go to either front end (none given: the
++    commands are the ones before those options existed)."""
++    if fe == "slang":
++        opts = [x for d in a.incdir for x in ("-I", d)] + [x for d in a.define for x in ("-D", d)]
++        sargs = " ".join(["-DSYNTHESIS", "--top", top] + opts + slang_args)
++        return f"plugin -i {CONFIG['slang_plugin']}; read_slang {sargs} {' '.join(rtl)}"
++    opts = "".join(f" -I{d}" for d in a.incdir) + "".join(f" -D{d}" for d in a.define)
++    return f"read_verilog -sv{opts} {' '.join(rtl)}"
++
++
++def sources_digest(rtl, cwd):
++    h = hashlib.sha256()
++    for f in rtl:
++        p = Path(cwd or ".") / f
++        h.update(f.encode() + b"\0" + (p.read_bytes() if p.exists() else b"") + b"\0")
++    return h.hexdigest()[:16]
++
++
++def yosys_stage(a, rtl, top, synth, js, out, cwd, dry):
++    """The yosys stage with the front end of --frontend; returns (frontend, read_slang arguments, why). auto: the
++    stage runs exactly as with --frontend builtin (same command, same netlist); only when that run fails while reading
++    or elaborating the sources (failed_in_frontend) does it run again with yosys-slang, the built-in run's log kept as
++    yosys_builtin.log. The choice is recorded in frontend.json; a later run on the same sources goes to yosys-slang
++    directly."""
++    log, rec = out / "yosys.log", out / "frontend.json"
++    if a.frontend != "auto":
++        fe, sargs = a.frontend or "builtin", (list(a.slang_arg) if a.frontend == "slang" else [])
++        if a.frontend:
++            print(f"frontend: {CONFIG['names'][fe]} (--frontend {a.frontend})", flush=True)
++        stage("yosys", js, [tool("yosys"), "-p", f"{read_cmd(fe, sargs, rtl, top, a)}; {synth}; write_json {js}"], log,
++              dry, cwd=cwd)
++        return fe, sargs, "--frontend " + a.frontend if a.frontend else "default"
++    if dry:
++        print(f"[dry] frontend auto: {CONFIG['names']['builtin']}; {CONFIG['names']['slang']} if it fails to read "
++              f"the design")
++        stage("yosys", js, [tool("yosys"), "-p", f"{read_cmd('builtin', [], rtl, top, a)}; {synth}; write_json {js}"],
++              log, dry, cwd=cwd)
++        return "builtin", [], "auto (dry run)"
++    old = json.loads(rec.read_text()) if rec.exists() else None
++    if js.exists():
++        old = old or {"frontend": "builtin", "slang_args": [], "why": "auto: netlist of an earlier run"}
++        print(f"[skip] yosys: {js.name} exists")
++        print(f"frontend: {CONFIG['names'][old['frontend']]} ({old['why']})", flush=True)
++        return old["frontend"], old["slang_args"], old["why"]
++    digest = sources_digest(rtl, cwd) + "".join(f" I{d}" for d in a.incdir) + "".join(f" D{d}" for d in a.define)
++    slang_args = CONFIG["auto_slang_args"] + list(a.slang_arg)
++    if old and old.get("sources") == digest and old["frontend"] == "slang":
++        why = old["why"]
++    else:
++        ys = f"{read_cmd('builtin', [], rtl, top, a)}; {synth}; write_json {js}"
++        if stage("yosys", js, [tool("yosys"), "-p", ys], log, dry, cwd=cwd, fatal=False):
++            why = "auto: the built-in parser reads the design"
++            rec.write_text(json.dumps({"frontend": "builtin", "slang_args": [], "why": why, "sources": digest},
++                                      indent=1) + "\n")
++            print(f"frontend: {CONFIG['names']['builtin']} ({why})", flush=True)
++            return "builtin", [], why
++        text = log.read_text(errors="replace")
++        if not failed_in_frontend(text):
++            sys.exit(f"yosys failed after reading the design (not a front-end failure), see {log}")
++        js.unlink(missing_ok=True)
++        log.replace(out / "yosys_builtin.log")
++        why = f"auto: the built-in parser fails: {first_error(text)} (yosys_builtin.log)"
++    rec.write_text(json.dumps({"frontend": "slang", "slang_args": slang_args, "why": why, "sources": digest},
++                              indent=1) + "\n")
++    print(f"frontend: {CONFIG['names']['slang']} ({why})", flush=True)
++    stage("yosys", js, [tool("yosys"), "-p", f"{read_cmd('slang', slang_args, rtl, top, a)}; {synth}; write_json {js}"],
++          log, dry, cwd=cwd)
++    return "slang", slang_args, why
++
++
+ def versions():
+     info = json.loads((ROOT / "toolchain" / "openxc7-BUILD-INFO.json").read_text())
+     ys = subprocess.run([tool("yosys"), "-V"], capture_output=True, text=True).stdout.strip()
+@@ -195,11 +301,14 @@ def main():
+     ap.add_argument("--synth", help="yosys synthesis commands instead of 'synth_xilinx -flatten -abc9 -arch xc7 -top TOP' "
+                                      "({top} is replaced)")
+     ap.add_argument("--db-root", help="prjxray-db root (with the family directories) for fasm2frames and xc7frames2bit")
+-    ap.add_argument("--frontend", choices=["builtin", "slang"], default="builtin",
+-                    help="SystemVerilog front end: yosys read_verilog -sv (builtin) or the yosys-slang plugin shipped "
+-                         "with oss-cad-suite (slang: plugin -i slang; read_slang); docs/sv-frontend.md")
++    ap.add_argument("--frontend", choices=["builtin", "slang", "auto"],
++                    help="SystemVerilog front end: yosys read_verilog -sv (builtin, the default) or the yosys-slang "
++                         "plugin shipped with oss-cad-suite (slang: plugin -i slang; read_slang); auto: builtin when "
++                         "it reads the design, else slang (what ofx build uses); docs/sv-frontend.md")
+     ap.add_argument("--slang-arg", action="append", default=[],
+                     help="extra read_slang option, e.g. --slang-arg=--ignore-initial")
++    ap.add_argument("--incdir", action="append", default=[], help="include directory for either front end")
++    ap.add_argument("--define", action="append", default=[], help="macro (NAME or NAME=VALUE) for either front end")
+     ap.add_argument("--run", action="store_true")
+     a = ap.parse_args()
+     dry = CONFIG["dry_run"] and not a.run
+@@ -223,16 +332,12 @@ def main():
+         extra += ["--chipdb", str(Path(a.chipdb).resolve())]
+     js, rjs, fasm, frames, bit = (out / f"{top}{e}" for e in (".json", "_routed.json", ".fasm", ".frames", ".bit"))
+     synth = a.synth.replace("{top}", top) if a.synth else f"synth_xilinx -flatten -abc9 -arch xc7 -top {top}"
+-    if a.frontend == "slang":
+-        sargs = " ".join(["-DSYNTHESIS", "--top", top] + a.slang_arg)
+-        ys = f"plugin -i slang; read_slang {sargs} {' '.join(rtl)}; {synth}; write_json {js}"
+-    else:
+-        ys = f"read_verilog -sv {' '.join(rtl)}; {synth}; write_json {js}"
+     db = Path(a.db_root).resolve() if a.db_root else DB
+     if a.json:
++        fe, slang_args, fe_why = "builtin", [], "--json"
+         stage("copy-json", js, ["cp", a.json, str(js)], out / "copy.log", dry)
+     else:
+-        stage("yosys", js, [tool("yosys"), "-p", ys], out / "yosys.log", dry, cwd=ycwd)
++        fe, slang_args, fe_why = yosys_stage(a, rtl, top, synth, js, out, ycwd, dry)
+     if not dry and js.exists() and not fasm.exists() and os.environ.get("OFX_GT_DEFAULTS") != "0":
+         # GTPE2_*/PCIE_2_1 parameters the design leaves out get their UNISIM defaults (docs/gtp.md); the JSON is
+         # left untouched when it has no such cell.
+@@ -288,9 +393,11 @@ def main():
+             v["synth"] = synth
+         if a.db_root:
+             v["prjxray_db_root"] = str(db)
+-        if a.frontend != "builtin":
+-            v["frontend"] = a.frontend
+-            v["slang_args"] = a.slang_arg
++        if fe != "builtin":
++            v["frontend"] = fe
++            v["slang_args"] = slang_args
++            if a.frontend == "auto":
++                v["frontend_why"] = fe_why
+         (out / "versions.json").write_text(json.dumps(v, indent=2) + "\n")
+         print(f"bitstream: {bit}")
+ 
+diff --git a/flow/frontend_identity.py b/flow/frontend_identity.py
+new file mode 100644
+index 0000000..5c7ab16
+--- /dev/null
++++ b/flow/frontend_identity.py
+@@ -0,0 +1,231 @@
++"""Netlist identity of `ofx build`'s synthesis before and after a change to the front-end selection
++(docs/sv-frontend.md, `[project] frontend`). The tracked files of the base revision are exported to one directory and
++each project's synthesis is run with that revision's `ofx build` (the build_openxc7.py command `ofx build` prints, run
++up to yosys); then the same directory is refilled with the new revision and everything is run again. Same paths on
++both sides (yosys names cells after paths), so the yosys JSON of both must be byte-identical; when ofx's release
++defaults re-synthesize (synth_depth "auto"), the second netlist is compared as well.
++
++  frontend_identity.py --base REV --new REV [--toolchain prefix|repo] [--examples NAME ...] [--bench NAME ...]
++                       [--out DIR] [--run]
++
++--toolchain prefix: the export is linked to the installed release prefix (OFX_PREFIX, default ~/ofx-test/prefix;
++install/link_repo.sh), so `ofx build` uses the release defaults; repo: linked to this checkout's toolchain/ (the
++plain openXC7 flow, every installed part). --examples: flat projects under examples/ (default: all without [dfx]);
++--bench: the QoR bench designs as ofx projects on the Arty A7-35T preset (rv_soc rv_mul rv_big bram at 5 ns,
++hft_tick at 4 ns).
++"""
++import argparse
++import json
++import os
++import re
++import shlex
++import shutil
++import subprocess
++import sys
++import tomllib
++from pathlib import Path
++
++ROOT = Path(__file__).resolve().parent.parent
++CONFIG = {
++    "out": ROOT / "build" / "frontend_identity",
++    "prefix": Path(os.environ.get("OFX_PREFIX", str(Path.home() / "ofx-test" / "prefix"))),
++    "toolchain_extra": ("bambu", "venv", "fasm2bels", "litex", "rapidwright", "zynq", "dl"),
++    "board": "arty-a7-35t",
++    "bench": {
++        "rv_soc": ("designs/gap/qor_rv_soc", "qor_rv_soc", 5.0),
++        "rv_mul": ("designs/gap/qor_rv_mul", "qor_rv_mul", 5.0),
++        "rv_big": ("designs/qor/qor_rv_big", "qor_rv_big", 5.0),
++        "bram": ("designs/qor/qor_bram", "qor_bram", 5.0),
++        "hft_tick": ("designs/hft/hft_tick", "hft_tick", 4.0),
++    },
++    "dry_run": True,
++}
++
++
++def sh(cmd, **kw):
++    return subprocess.run([str(c) for c in cmd], text=True, capture_output=True, errors="replace", **kw)
++
++
++def export(rev, dst, toolchain):
++    """dst = the tracked files of REV, toolchain/ linked to the prefix or to this checkout's toolchain."""
++    if dst.exists():
++        shutil.rmtree(dst)
++    dst.mkdir(parents=True)
++    arc = subprocess.run(["git", "-C", str(ROOT), "archive", rev], capture_output=True, check=True).stdout
++    subprocess.run(["tar", "-x", "-C", str(dst)], input=arc, check=True)
++    main_tc = ROOT / "toolchain"
++    if toolchain == "prefix":
++        r = sh(["bash", ROOT / "install" / "link_repo.sh", "--run", "--prefix", CONFIG["prefix"], "--repo", dst])
++        if r.returncode:
++            sys.exit(f"link_repo.sh failed for {dst}: {r.stdout}{r.stderr}")
++        names = CONFIG["toolchain_extra"]
++    else:
++        names = [p.name for p in main_tc.iterdir() if p.name != "buildenv"]
++    for n in names:
++        src, lnk = main_tc / n, dst / "toolchain" / n
++        if src.exists() and not (lnk.exists() or lnk.is_symlink()):
++            lnk.symlink_to(os.path.realpath(src))
++
++
++def bench_project(name, out):
++    src, top, period = CONFIG["bench"][name]
++    d = out / name
++    (d / "src").mkdir(parents=True, exist_ok=True)
++    s = ROOT / src
++    files = sorted(s.glob("*.v")) + sorted(s.glob("*.sv"))
++    for f in files + sorted(s.glob("*.hex")):
++        shutil.copyfile(f, d / "src" / f.name)
++    xdc = next(s.glob("*.xdc")).read_text()
++    xdc, n = re.subn(r"-period\s+[0-9.]+", f"-period {period:.3f}", xdc)
++    if n != 1:
++        sys.exit(f"{name}: expected one create_clock -period, found {n}")
++    (d / "constraints.xdc").write_text(xdc)
++    srcs = ", ".join(f'"src/{f.name}"' for f in files)
++    (d / "ofx.toml").write_text(f'[project]\nname = "{name}"\ntop = "{top}"\nboard = "{CONFIG["board"]}"\n'
++                                f'sources = [{srcs}]\nconstraints = ["constraints.xdc"]\n')
++    return d
++
++
++def example_project(name, out):
++    d = out / name
++    if not d.exists():
++        shutil.copytree(ROOT / "examples" / name, d, ignore=shutil.ignore_patterns("build"))
++    return d
++
++
++def stage_sources(repo, proj):
++    """ofx's staging for real (generated sources: [debug] insert wrappers, VHDL conversion, HLS)."""
++    code = ("import sys; sys.path.insert(0, sys.argv[1]); from ofx import project as P; from ofx.stage import stage; "
++            "stage(P.Project(sys.argv[2]), False)")
++    return sh([sys.executable, "-c", code, repo, proj / "ofx.toml"], cwd=repo)
++
++
++def build_cmd(repo, proj):
++    """The build_openxc7.py command `ofx build` (dry run) prints for proj, run with repo's ofx."""
++    r = sh([sys.executable, repo / "bin" / "ofx", "-p", proj, "build"], cwd=repo)
++    lines = [ln for ln in r.stdout.splitlines() if "build_openxc7.py" in ln and re.match(r"\[(run|dry)\] ", ln)]
++    if not lines:
++        return None, r.stdout + r.stderr
++    return shlex.split(lines[-1].split("] ", 1)[1]), r.stdout
++
++
++def yosys_only(cmd, out, synth=None):
++    c, skip = [], 0
++    for x in cmd:
++        if skip:
++            skip -= 1
++            continue
++        if x in ("--out", "--stop-after") or (x == "--synth" and synth is not None):
++            skip = 1
++            continue
++        if x == "--run":
++            continue
++        c.append(x)
++    i = c.index("--rtl")
++    extra = ["--out", str(out), "--stop-after", "yosys", "--run"] + (["--synth", synth] if synth else [])
++    return c[:i] + extra + c[i:]
++
++
++def redo(repo, proj, js):
++    """ofx's synth_redo decision on this netlist: (script or None, why)."""
++    code = ("import json,sys; sys.path.insert(0, sys.argv[1]); from ofx import project as P, defaults, stage; "
++            "p = P.Project(sys.argv[2]); st = stage.stage(p, True); dp = defaults.plan(p, st['xdc']); "
++            "net = defaults.netlist_info(sys.argv[3], p.top) if dp['release'] and defaults.needs_netlist(dp) else None; "
++            "print(json.dumps(defaults.synth_redo(dp, net['types']) if net else [None, None]))")
++    r = sh([sys.executable, "-c", code, repo, proj / "ofx.toml", js], cwd=repo)
++    if r.returncode:
++        return None, f"redo check failed: {r.stderr.strip()[-300:]}"
++    return tuple(json.loads(r.stdout.strip().splitlines()[-1]))
++
++
++def synth(repo, cmd, out, synth_script=None):
++    """Synthesize into one fixed directory (net/run: the same command text on both sides; yosys' output can depend
++    on the length of its command line, e.g. through the order of pointer-keyed containers), then move it to out."""
++    run_dir = out.parent.parent / "run"
++    for d in (run_dir, out):
++        if d.exists():
++            shutil.rmtree(d)
++    r = sh(yosys_only(cmd, run_dir, synth_script), cwd=repo)
++    out.parent.mkdir(parents=True, exist_ok=True)
++    if run_dir.exists():
++        run_dir.rename(out)
++    js = out / f"{cmd[cmd.index('--top') + 1]}.json"
++    return (js if js.exists() else None), r
++
++
++def run_side(side, repo, projs, net):
++    res = {}
++    for proj in projs:
++        e = res[proj.name] = {}
++        st = stage_sources(repo, proj)
++        if st.returncode:
++            e["error"] = "staging failed: " + (st.stdout + st.stderr).strip()[-300:]
++            continue
++        cmd, txt = build_cmd(repo, proj)
++        if cmd is None:
++            e["error"] = "no build command: " + txt.strip()[-300:]
++            continue
++        js, r = synth(repo, cmd, net / proj.name / side)
++        e["frontend"] = next((ln for ln in r.stdout.splitlines() if ln.startswith("frontend:")), "")
++        if js is None:
++            e["error"] = f"synthesis failed rc {r.returncode}: {(r.stdout + r.stderr).strip()[-300:]}"
++            continue
++        e["json"] = str(js)
++        script, why = redo(repo, proj, js)
++        e["redo"] = why
++        if script is not None:
++            js2, _ = synth(repo, cmd, net / proj.name / (side + "_redo"), script)
++            e["json_redo"] = str(js2) if js2 else None
++        print(json.dumps({"side": side, "project": proj.name, **{k: v for k, v in e.items() if k != "json"}}),
++              flush=True)
++    return res
++
++
++def main():
++    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
++    ap.add_argument("--base", required=True)
++    ap.add_argument("--new", required=True)
++    ap.add_argument("--toolchain", choices=["prefix", "repo"], default="prefix")
++    ap.add_argument("--examples", nargs="*")
++    ap.add_argument("--bench", nargs="*", default=list(CONFIG["bench"]))
++    ap.add_argument("--out", default=str(CONFIG["out"]))
++    ap.add_argument("--run", action="store_true")
++    a = ap.parse_args()
++    out = Path(a.out).resolve()
++    if a.examples is None:
++        a.examples = sorted(p.parent.name for p in (ROOT / "examples").glob("*/ofx.toml")
++                            if "dfx" not in tomllib.loads(p.read_text()))
++    if CONFIG["dry_run"] and not a.run:
++        print(f"[dry] {a.base} vs {a.new} ({a.toolchain}): examples {a.examples}, bench {a.bench} -> {out}")
++        return
++    projs = [example_project(e, out / "proj") for e in a.examples] + [bench_project(b, out / "proj") for b in a.bench]
++    repo, net = out / "repo", out / "net"
++    res = {}
++    for side, rev in (("base", a.base), ("new", a.new)):
++        export(rev, repo, a.toolchain)
++        res[side] = run_side(side, repo, projs, net)
++    rows = []
++    for proj in projs:
++        b, n = res["base"][proj.name], res["new"][proj.name]
++        row = {"project": proj.name, "frontend_new": n.get("frontend"), "redo": n.get("redo")}
++        if "json" in b and "json" in n:
++            row["identical"] = Path(b["json"]).read_bytes() == Path(n["json"]).read_bytes()
++            row["bytes"] = Path(b["json"]).stat().st_size
++            if b.get("json_redo") or n.get("json_redo"):
++                row["identical_redo"] = bool(b.get("json_redo") and n.get("json_redo") and
++                                             Path(b["json_redo"]).read_bytes() == Path(n["json_redo"]).read_bytes())
++        else:
++            row["not_compared"] = b.get("error") or n.get("error")
++            row["same_failure"] = "json" not in b and "json" not in n
++        rows.append(row)
++    (out / "results.json").write_text(json.dumps(rows, indent=1) + "\n")
++    done = [r for r in rows if "identical" in r]
++    bad = [r["project"] for r in done if not r["identical"] or r.get("identical_redo") is False]
++    skipped = [r["project"] for r in rows if "identical" not in r]
++    print(f"{len(done) - len(bad)} of {len(done)} compared projects identical" + (f"; NOT: {bad}" if bad else "")
++          + (f"; not synthesized on either side: {skipped}" if skipped else ""))
++    sys.exit(1 if bad or any(not r.get("same_failure", True) for r in rows) else 0)
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/flow/frontend_test.py b/flow/frontend_test.py
+new file mode 100644
+index 0000000..ff9fdd8
+--- /dev/null
++++ b/flow/frontend_test.py
+@@ -0,0 +1,243 @@
++"""Tests of the SystemVerilog front-end choice (flow/build_openxc7.py --frontend, ofx [project] frontend;
++docs/sv-frontend.md). Each case synthesizes a small design up to yosys; exit status 1 on any failure.
++
++  python3 flow/frontend_test.py [--out DIR] [-k NAME]
++"""
++import argparse
++import json
++import os
++import shutil
++import subprocess
++import sys
++import traceback
++from pathlib import Path
++
++ROOT = Path(__file__).resolve().parent.parent
++sys.path.insert(0, str(ROOT))
++from ofx import project as P
++
++PLAIN = """module plain(input clk, input [7:0] a, output reg [7:0] q);
++  always @(posedge clk) q <= q + a;
++endmodule
++"""
++SV = """package sv_pkg;
++  typedef struct packed { logic [3:0] hi; logic [3:0] lo; } pair_t;
++  localparam pair_t INIT = '{hi: 4'h3, lo: 4'h5};
++endpackage
++module sv_only import sv_pkg::*; (input logic clk, input logic [7:0] a, output logic [7:0] q);
++  pair_t r = INIT;
++  always_ff @(posedge clk) r <= pair_t'(a ^ r);
++  assign q = {r.hi, r.lo};
++endmodule
++"""
++DEFS = """module defs(output logic [1:0] o);
++  typedef struct packed { logic a; logic b; } s_t;
++  localparam s_t K = '{a: 1'b1, b: 1'b0};
++  logic [7:0] tbl [2];
++  logic unused_k;
++  assign unused_k = K.a ^ K.b;
++`ifdef YOSYS
++  assign o[0] = 1'b1;
++`else
++  assign o[0] = 1'b0;
++`endif
++`ifdef SYNTHESIS
++  assign o[1] = 1'b1;
++`else
++  assign o[1] = 1'b0;
++`endif
++  always_comb begin
++    for (int i = 0; i < 2; i++) tbl[i] = 8'(i);
++  end
++endmodule
++"""
++XDC = "create_clock -period 10.000 -name clk [get_ports clk]\n"
++
++
++def build(out, name, text, frontend=None, ext=".sv", extra=(), impl="impl"):
++    d = out / name
++    (d / "src").mkdir(parents=True, exist_ok=True)
++    f = d / "src" / f"{name}{ext}"
++    if not f.exists() or f.read_text() != text:
++        f.write_text(text)
++    (d / "c.xdc").write_text(XDC)
++    o = d / impl
++    if o.exists():
++        shutil.rmtree(o)
++    cmd = [sys.executable, str(ROOT / "flow" / "build_openxc7.py"), str(d / "src"), "--top", name, "--xdc",
++           str(d / "c.xdc"), "--out", str(o), "--stop-after", "yosys", "--run"]
++    cmd += (["--frontend", frontend] if frontend else []) + list(extra) + ["--rtl", f.name]
++    r = subprocess.run(cmd, capture_output=True, text=True)
++    js = o / f"{name}.json"
++    rec = o / "frontend.json"
++    return {"rc": r.returncode, "out": r.stdout + r.stderr, "json": js if js.exists() else None,
++            "rec": json.loads(rec.read_text()) if rec.exists() else None,
++            "ys": (o / "yosys.log").read_text(errors="replace") if (o / "yosys.log").exists() else ""}
++
++
++def note(r):
++    return next((ln for ln in r["out"].splitlines() if ln.startswith("frontend:")), None)
++
++
++def t_plain_auto_is_builtin(out):
++    a, b = build(out, "plain", PLAIN, "auto", ".v"), build(out, "plain", PLAIN, None, ".v", impl="impl_default")
++    assert a["rc"] == 0 and b["rc"] == 0, (a["out"][-500:], b["out"][-500:])
++    assert a["rec"]["frontend"] == "builtin", a["rec"]
++    assert note(a) and "read_verilog -sv" in note(a), note(a)
++    assert note(b) is None, "no --frontend: no note, output as before"
++    assert a["json"].read_bytes() == b["json"].read_bytes(), "auto must give the builtin netlist byte for byte"
++    assert "read_slang" not in a["ys"]
++
++
++def t_sv_auto_falls_back(out):
++    r = build(out, "sv_only", SV, "auto")
++    assert r["rc"] == 0, r["out"][-800:]
++    assert r["rec"]["frontend"] == "slang", r["rec"]
++    assert "built-in parser fails" in note(r) and "yosys-slang" in note(r), note(r)
++    assert "read_slang" in r["ys"] and "-DYOSYS" in r["ys"], "fallback reads with slang, YOSYS defined"
++    assert (out / "sv_only" / "impl" / "yosys_builtin.log").exists()
++
++
++def t_explicit_builtin_wins(out):
++    r = build(out, "sv_only", SV, "builtin")
++    assert r["rc"] != 0, "--frontend builtin must not fall back"
++    assert r["rec"] is None and "read_slang" not in r["ys"]
++    assert "--frontend builtin" in note(r), note(r)
++
++
++def t_explicit_slang(out):
++    r = build(out, "plain", PLAIN, "slang", ".v")
++    assert r["rc"] == 0 and "read_slang" in r["ys"], r["out"][-500:]
++    assert "-DYOSYS" not in r["ys"], "explicit slang: only the user's --slang-arg"
++    assert "--frontend slang" in note(r)
++
++
++def t_fallback_defines(out):
++    r = build(out, "defs", DEFS, "auto")
++    assert r["rc"] == 0, r["out"][-800:]
++    assert r["rec"]["frontend"] == "slang", r["rec"]
++    p = subprocess.run([str(ROOT / "toolchain" / "oss-cad-suite" / "bin" / "yosys"), "-q", "-p",
++                        f"read_json {r['json']}; read_verilog -overwrite +/xilinx/cells_sim.v; hierarchy -top defs; flatten; "
++                        "opt; sat -prove o 2'b11 -verify"], capture_output=True, text=True)
++    assert p.returncode == 0, "YOSYS and SYNTHESIS both defined in the fallback, as in read_verilog -sv: " + p.stdout[-400:]
++
++
++def t_rerun_keeps_choice(out):
++    r = build(out, "sv_only", SV, "auto")
++    d = out / "sv_only"
++    cmd = [sys.executable, str(ROOT / "flow" / "build_openxc7.py"), str(d / "src"), "--top", "sv_only", "--xdc",
++           str(d / "c.xdc"), "--out", str(d / "impl"), "--stop-after", "yosys", "--run", "--frontend", "auto",
++           "--rtl", "sv_only.sv"]
++    r2 = subprocess.run(cmd, capture_output=True, text=True)
++    assert r2.returncode == 0 and "[skip] yosys" in r2.stdout, r2.stdout
++    assert "yosys-slang" in next(ln for ln in r2.stdout.splitlines() if ln.startswith("frontend:"))
++    assert r["rc"] == 0
++    (d / "impl" / "sv_only.json").unlink()
++    (d / "impl" / "yosys_builtin.log").unlink()
++    r3 = subprocess.run(cmd, capture_output=True, text=True)
++    assert r3.returncode == 0 and not (d / "impl" / "yosys_builtin.log").exists(), \
++        "same sources, netlist removed (ofx re-synthesis): straight to yosys-slang"
++    assert r3.stdout.count("[run] yosys") == 1, r3.stdout
++
++
++def t_late_failure_no_fallback(out):
++    r = build(out, "plain", PLAIN, "auto", ".v", extra=["--synth", "synth_xilinx -top {top}; no_such_command"],
++              impl="impl_late")
++    assert r["rc"] != 0, "a failure after reading the design is not hidden by a second front end"
++    assert "not a front-end failure" in r["out"], r["out"][-400:]
++    assert r["rec"] is None and "read_slang" not in r["ys"]
++
++
++def proj(out, extra="", name="p"):
++    d = out / "proj" / name
++    if d.exists():
++        shutil.rmtree(d)
++    (d / "src").mkdir(parents=True)
++    (d / "src" / "plain.v").write_text(PLAIN)
++    (d / "c.xdc").write_text(XDC)
++    (d / "ofx.toml").write_text(f'[project]\nname = "p"\ntop = "plain"\npart = "xc7a35tcsg324-1"\n'
++                                f'sources = ["src/plain.v"]\nconstraints = ["c.xdc"]\n{extra}')
++    return d
++
++
++def ofx_cmd(d, *args):
++    r = subprocess.run([sys.executable, str(ROOT / "bin" / "ofx"), "-p", str(d), "build"] + list(args),
++                       capture_output=True, text=True)
++    line = next((ln for ln in r.stdout.splitlines() if "build_openxc7.py" in ln), "")
++    return r, line
++
++
++def t_ofx_default_auto(out):
++    r, line = ofx_cmd(proj(out))
++    assert r.returncode == 0, r.stderr
++    assert "--frontend auto" in line, line
++
++
++def t_ofx_project_setting(out):
++    _, line = ofx_cmd(proj(out, 'frontend = "builtin"\nslang_args = ["--ignore-initial"]\n'))
++    assert "--frontend builtin" in line and "--slang-arg=--ignore-initial" in line, line
++
++
++def t_ofx_cli_wins(out):
++    _, line = ofx_cmd(proj(out, 'frontend = "builtin"\n'), "--frontend", "slang")
++    assert "--frontend slang" in line and "--frontend builtin" not in line, line
++
++
++INC_TOP = """`include "widths.svh"
++module inc_top(input logic clk, input logic [`W-1:0] a, output logic [`W-1:0] q);
++`ifdef DOUBLE
++  logic [`W-1:0] r;
++  always_ff @(posedge clk) begin r <= a; q <= r; end
++`else
++  always_ff @(posedge clk) q <= a;
++`endif
++endmodule
++"""
++
++
++def t_include_dirs_defines(out):
++    d = out / "inc"
++    (d / "hdr").mkdir(parents=True, exist_ok=True)
++    (d / "hdr" / "widths.svh").write_text("`define W 6\n")
++    for fe in ("builtin", "slang"):
++        r = build(out, "inc_top", INC_TOP, fe, extra=[f"--incdir={d / 'hdr'}", "--define=DOUBLE"], impl=f"impl_{fe}")
++        assert r["rc"] == 0, (fe, r["out"][-600:])
++        p = subprocess.run([str(ROOT / "toolchain" / "oss-cad-suite" / "bin" / "yosys"), "-q", "-p",
++                            f"read_json {r['json']}; read_verilog -overwrite +/xilinx/cells_sim.v; select -assert-count 12 t:FDRE"], capture_output=True, text=True)
++        assert p.returncode == 0, (fe, "2 x 6-bit registers: W from the include file, DOUBLE defined", p.stdout[-300:])
++    _, line = ofx_cmd(proj(out, 'include_dirs = ["hdr"]\ndefines = ["DOUBLE", "N=3"]\n'))
++    assert "--incdir=" in line and line.split("--incdir=")[1].split()[0].endswith("/hdr"), line
++    assert "--define=DOUBLE" in line and "--define=N=3" in line, line
++
++
++def t_ofx_bad_value(out):
++    try:
++        P.Project(proj(out, 'frontend = "verific"\n') / "ofx.toml")
++    except P.ProjectError as e:
++        assert "frontend must be one of" in str(e)
++    else:
++        raise AssertionError("frontend = \"verific\" accepted")
++
++
++def main():
++    ap = argparse.ArgumentParser()
++    ap.add_argument("--out", default=str(ROOT / "build" / "frontend_test"))
++    ap.add_argument("-k", help="run only tests whose name contains this")
++    a = ap.parse_args()
++    out = Path(a.out).resolve()
++    out.mkdir(parents=True, exist_ok=True)
++    tests = [(n, f) for n, f in globals().items() if n.startswith("t_") and (not a.k or a.k in n)]
++    bad = 0
++    for n, f in tests:
++        try:
++            f(out)
++            print(f"PASS {n}", flush=True)
++        except Exception:
++            bad += 1
++            print(f"FAIL {n}\n{traceback.format_exc()}", flush=True)
++    print(f"{len(tests) - bad} of {len(tests)} passed")
++    sys.exit(1 if bad else 0)
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/flow/rtl_netlist_sim.py b/flow/rtl_netlist_sim.py
+new file mode 100644
+index 0000000..8e5921a
+--- /dev/null
++++ b/flow/rtl_netlist_sim.py
+@@ -0,0 +1,229 @@
++"""Function check of a synthesized netlist against its RTL in a second, independent simulator
++(docs/sv-frontend.md): the RTL runs in Verilator (its own SystemVerilog front end, not yosys or slang), the yosys
++netlist in Icarus Verilog with yosys' xc7 cell models (block RAM: Xilinx's unisim models from the local Vivado
++install, as flow/netlist_randsim.py), both from the same stimulus file: every input except the clock gets a random
++value each cycle (resets asserted for the first --reset-cycles cycles, --hold ports fixed), and every output is
++written each cycle just before the rising clock edge. Undefined values are 0 on both sides: Verilator runs
++with --x-initial 0 --x-assign 0, the netlist gets setundef -zero -params (flip-flop INIT x and don't-care constants
++become 0). The two traces must be identical after --skip cycles (unisim's
++glbl holds GSR for the first 100 ns).
++
++  rtl_netlist_sim.py --top T --netlist NET.json --rtl F ... [--incdir D ...] [--define X ...] [--clock clk]
++      [--reset name ...] [--hold name=value ...] [--cycles 20000] [--seed 1] --out DIR [--run]
++--reset: a port held at its active level (low for names ending in n / n_i / ni / _b, else high) for the first
++--reset-cycles cycles, inactive afterwards; --hold name=value: a port held at value all the time.
++"""
++import argparse
++import json
++import random
++import re
++import subprocess
++import sys
++from pathlib import Path
++
++ROOT = Path(__file__).resolve().parent.parent
++CONFIG = {
++    "bin": ROOT / "toolchain/oss-cad-suite/bin",
++    "yosys": ROOT / "toolchain/oss-cad-suite/bin/yosys",
++    "cells": ROOT / "toolchain/oss-cad-suite/share/yosys/xilinx/cells_sim.v",
++    "unisim": Path("/mnt/c/AMDDesignTools/2025.2/Vivado/data/verilog/src"),
++    "unisim_cells": ["RAMB18E1", "RAMB36E1"],
++    "active_low": r"(_n|_ni|n_i|_b|_rn|rst_n|resetn|rstn)$",
++    "verilator_flags": ["--binary", "--timing", "-Wno-fatal", "-Wno-lint", "-Wno-style", "--x-assign", "0",
++                        "--x-initial", "0", "-O2", "--Mdir"],
++    "dry_run": True,
++}
++
++
++def ports_of(js, top):
++    j = json.loads(Path(js).read_text())
++    m = j["modules"][top]
++    return [(p, v["direction"], len(v["bits"])) for p, v in m["ports"].items()]
++
++
++def active_level(name, w):
++    return 0 if re.search(CONFIG["active_low"], name) else (1 << w) - 1
++
++
++def stimulus(ports, a):
++    rnd = random.Random(a.seed)
++    ins = [(p, w) for p, d, w in ports if d == "input" and p != a.clock]
++    hold = dict(h.split("=", 1) for h in a.hold)
++    lines = []
++    for c in range(a.cycles):
++        word = 0
++        for p, w in ins:
++            if p in hold:
++                v = int(hold[p], 0)
++            elif p in a.reset:
++                v = active_level(p, w) if c < a.reset_cycles else ((1 << w) - 1) ^ active_level(p, w)
++            else:
++                v = rnd.getrandbits(w)
++            word = (word << w) | (v & ((1 << w) - 1))
++        lines.append(f"{word:x}")
++    return ins, lines
++
++
++def testbench(top, ins, outs, a, nlines):
++    win = sum(w for _, w in ins)
++    wout = sum(w for _, w in outs)
++    conn = [f".{a.clock}(clk)"]
++    pos = win
++    decl = []
++    for p, w in ins:
++        pos -= w
++        conn.append(f".{p}(stim_cur[{pos + w - 1}:{pos}])")
++    for p, w in outs:
++        decl.append(f"  wire [{w - 1}:0] o_{p};")
++        conn.append(f".{p}(o_{p})")
++    cat = "{" + ", ".join(f"o_{p}" for p, _ in outs) + "}"
++    return f"""`timescale 1ns/1ps
++module tb;
++  reg clk = 0;
++  reg [{win - 1}:0] stim [0:{nlines - 1}];
++  reg [{win - 1}:0] stim_cur;
++  wire [{wout - 1}:0] outs;
++{chr(10).join(decl)}
++  {top} dut({", ".join(conn)});
++  assign outs = {cat};
++  integer i, fd;
++  initial begin
++    $readmemh("stim.hex", stim);
++    fd = $fopen("trace.txt", "w");
++    stim_cur = stim[0];
++    for (i = 0; i < {nlines}; i = i + 1) begin
++      #4 $fdisplay(fd, "%0d %h", i, outs);
++      #1 clk = 1;
++      #1 stim_cur = (i + 1 < {nlines}) ? stim[i + 1] : stim[i];
++      #4 clk = 0;
++    end
++    $fclose(fd);
++    $finish;
++  end
++endmodule
++"""
++
++
++def run(cmd, log, cwd, env=None):
++    r = subprocess.run([str(c) for c in cmd], capture_output=True, text=True, errors="replace", cwd=cwd, env=env)
++    Path(log).write_text(r.stdout + r.stderr)
++    return r.returncode
++
++
++def main():
++    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
++    ap.add_argument("--top", required=True)
++    ap.add_argument("--netlist", required=True)
++    ap.add_argument("--rtl", nargs="+", required=True)
++    ap.add_argument("--incdir", nargs="*", default=[])
++    ap.add_argument("--define", nargs="*", default=[])
++    ap.add_argument("--clock", default="clk")
++    ap.add_argument("--reset", nargs="*", default=[])
++    ap.add_argument("--reset-cycles", type=int, default=20)
++    ap.add_argument("--hold", nargs="*", default=[])
++    ap.add_argument("--cycles", type=int, default=20000)
++    ap.add_argument("--skip", type=int, default=64)
++    ap.add_argument("--seed", type=int, default=1)
++    ap.add_argument("--out", required=True)
++    ap.add_argument("--negctl", type=int, default=0, help="negative control: also simulate the netlist with the INIT "
++                    "of this many LUTs inverted; it must mismatch, else the result is FAIL")
++    ap.add_argument("--run", action="store_true")
++    a = ap.parse_args()
++    out = Path(a.out).resolve()
++    if CONFIG["dry_run"] and not a.run:
++        print(f"[dry] {a.top}: RTL (Verilator) vs {a.netlist} (Icarus), {a.cycles} cycles -> {out}")
++        return
++    ports = ports_of(a.netlist, a.top)
++    ins, lines = stimulus(ports, a)
++    outs = [(p, w) for p, d, w in ports if d == "output"]
++    tb = testbench(a.top, ins, outs, a, len(lines))
++    res = {}
++    for side in ("gold", "gate"):
++        d = out / side
++        d.mkdir(parents=True, exist_ok=True)
++        (d / "stim.hex").write_text("\n".join(lines) + "\n")
++        (d / "tb.v").write_text(tb)
++        (d / "trace.txt").unlink(missing_ok=True)
++    env = {"PATH": f"{CONFIG['bin']}:/usr/bin:/bin", "HOME": str(Path.home())}
++    g = out / "gold"
++    vflags = [f"-I{x}" for x in a.incdir] + [f"-D{x}" for x in a.define]
++    rc = run([CONFIG["bin"] / "verilator"] + CONFIG["verilator_flags"] + [g / "obj", "--top-module", "tb"] + vflags
++             + [g / "tb.v"] + a.rtl, g / "verilator.log", g, env)
++    if rc == 0:
++        rc = run([g / "obj" / "Vtb"], g / "sim.log", g, env)
++    res["gold"] = rc
++    res["gate"] = gate_sim(Path(a.netlist).resolve(), a.top, out / "gate", env)
++    summary = compare(out / "gold", out / "gate", a, res)
++    summary["inputs_random"] = len([p for p, _ in ins if p not in a.reset
++                                    and p not in dict(x.split("=", 1) for x in a.hold)])
++    if a.negctl:
++        mut = out / "negctl" / "mutated.json"
++        (out / "negctl").mkdir(parents=True, exist_ok=True)
++        (out / "negctl" / "stim.hex").write_text("\n".join(lines) + "\n")
++        (out / "negctl" / "tb.v").write_text(tb)
++        names = mutate(Path(a.netlist), mut, a.top, a.negctl)
++        rn = {"gold": res["gold"], "gate": gate_sim(mut, a.top, out / "negctl", env)}
++        nc = compare(out / "gold", out / "negctl", a, rn)
++        summary["negctl"] = {"luts_inverted": names, "mismatches": nc["mismatches"],
++                             "detected": nc["mismatches"] > 0 and rn["gate"] == 0}
++        if not summary["negctl"]["detected"]:
++            summary["result"] = "FAIL"
++    (out / "summary.json").write_text(json.dumps(summary, indent=1) + "\n")
++    print(json.dumps(summary))
++    sys.exit(0 if summary["result"] == "PASS" else 1)
++
++
++def gate_sim(netlist, top, h, env):
++    """The netlist in Icarus: write_verilog after setundef -zero -params, yosys cells_sim.v, unisim block RAM."""
++    gv = h / "netlist.v"
++    (h / "trace.txt").unlink(missing_ok=True)
++    rc = run([CONFIG["yosys"], "-q", "-p", f"read_json {netlist}; hierarchy -top {top}; setundef -zero -params; "
++              f"write_verilog -noattr -selected {gv}"], h / "yosys.log", h)
++    if rc:
++        return rc
++    cells = h / "cells.v"
++    txt, skip = [], False
++    for ln in CONFIG["cells"].read_text().splitlines():
++        if any(re.match(rf"module {c}\b", ln) for c in CONFIG["unisim_cells"]):
++            skip = True
++        if not skip:
++            txt.append(ln)
++        elif ln.startswith("endmodule"):
++            skip = False
++    cells.write_text("\n".join(txt) + "\n")
++    uni = [CONFIG["unisim"] / "unisims" / f"{c}.v" for c in CONFIG["unisim_cells"]]
++    rc = run(["iverilog", "-g2012", "-o", h / "sim.vvp", "-s", "tb", "-s", "glbl", h / "tb.v", gv, cells]
++             + uni + [CONFIG["unisim"] / "glbl.v"], h / "iverilog.log", h, env)
++    if rc:
++        return rc
++    return run(["vvp", "-n", h / "sim.vvp"], h / "sim.log", h, env)
++
++
++def compare(gold, gate, a, res):
++    tr = {s: (d / "trace.txt").read_text().splitlines() if (d / "trace.txt").exists() else []
++          for s, d in (("gold", gold), ("gate", gate))}
++    n = min(len(tr["gold"]), len(tr["gate"]))
++    mism = [i for i in range(a.skip, n) if tr["gold"][i] != tr["gate"][i]]
++    xs = sum(1 for ln in tr["gate"][a.skip:n] if re.search(r"[xzXZ]", ln.split()[-1]))
++    ok = res["gold"] == 0 and res["gate"] == 0 and n == a.cycles and not mism
++    return {"top": a.top, "cycles": a.cycles, "compared": max(0, n - a.skip), "mismatches": len(mism),
++            "first_mismatches": [(i, tr["gold"][i], tr["gate"][i]) for i in mism[:3]],
++            "gate_x_cycles": xs, "distinct_output_words": len(set(ln.split()[-1] for ln in tr["gold"][a.skip:n])),
++            "rc": res, "result": "PASS" if ok else "FAIL"}
++
++
++def mutate(src, dst, top, n):
++    """Negative control: the netlist with the INIT of n LUTs (spread over the design) inverted."""
++    j = json.loads(src.read_text())
++    cells = j["modules"][top]["cells"]
++    luts = sorted(k for k, c in cells.items() if c["type"].startswith("LUT") and c["type"] != "LUT1")
++    pick = luts[::max(1, len(luts) // n)][:n]
++    for k in pick:
++        init = cells[k]["parameters"]["INIT"]
++        cells[k]["parameters"]["INIT"] = "".join({"0": "1", "1": "0"}.get(b, b) for b in init)
++    dst.write_text(json.dumps(j))
++    return pick
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/flow/sv_core_synth.sh b/flow/sv_core_synth.sh
+index 2a02fb8..3d4cbba 100755
+--- a/flow/sv_core_synth.sh
++++ b/flow/sv_core_synth.sh
+@@ -7,7 +7,7 @@ set -u
+ ROOT=$(cd "$(dirname "$0")/.." && pwd)
+ YOSYS=$ROOT/toolchain/oss-cad-suite/bin/yosys
+ name=$1; top=$2; flist=$3; shift 3
+-out=$ROOT/build/svcores/$name; mkdir -p "$out"
++out=${SVC_OUT:-$ROOT/build/svcores}/$name; mkdir -p "$out"
+ files=$(grep -v '^\s*$' "$flist" | tr '\n' ' ')
+ inc=""; sinc=""
+ for d in "$@"; do inc="$inc -I$d"; sinc="$sinc -I $d"; done
+diff --git a/flow/svtests_run.py b/flow/svtests_run.py
+index 7cb712e..0306632 100644
+--- a/flow/svtests_run.py
++++ b/flow/svtests_run.py
+@@ -29,7 +29,8 @@ ROOT = Path(__file__).resolve().parent.parent
+ CONFIG = {
+     "svtests": ROOT / "upstream" / "chipsalliance_sv-tests",
+     "yosys": ROOT / "toolchain" / "oss-cad-suite" / "bin" / "yosys",
+-    "out": ROOT / "build" / "svtests",
++    "out": Path(os.environ.get("SVT_OUT") or ROOT / "build" / "svtests"),
++    "slang_plugin": os.environ.get("SVT_SLANG") or "slang",
+     "jobs": 6,
+     "win_root": "C:/Users/finnf/open-dfx-xc7-vivado/svtests",
+     "win_mnt": Path("/mnt/c/Users/finnf/open-dfx-xc7-vivado/svtests"),
+@@ -123,12 +124,54 @@ def script_slang(p):
+     if "fx68k" in p["tags"].split():
+         a.append("--allow-dup-initial-drivers")
+     a += p["files"]
+-    s = "plugin -i slang\nread_slang " + " ".join(a) + "\n"
++    s = f"plugin -i {CONFIG['slang_plugin']}\nread_slang " + " ".join(a) + "\n"
+     s += (f"hierarchy -top \\{top}\n" if top else "hierarchy -auto-top\n") + ELAB.replace("clean\n", "")
+     return s
+ 
+ 
+-FRONTENDS = {"yosys": script_builtin, "slang": script_slang}
++def script_slang_ofx(p):
++    """yosys-slang as `ofx build` falls back to it (flow/build_openxc7.py auto_slang_args), with the test's include
++    directories and defines and the per-core options of the sv-tests runner (what a project gives in slang_args)."""
++    a = ["-DSYNTHESIS", "-DYOSYS", "--ignore-timing", "--single-unit", "--ignore-assertions"]
++    top = p["top_module"].strip()
++    if top:
++        a.append("--top=" + top)
++    for d in p["incdirs"]:
++        a += ["-I", d]
++    for d in p["defines"]:
++        a += ["-D", d]
++    tags = p["tags"].split()
++    a += (["-DVERILATOR"] if "ariane" in tags else []) + (["--allow-use-before-declare"] if "black-parrot" in tags
++                                                           else []) + (["--allow-dup-initial-drivers"] if "fx68k" in tags else [])
++    s = f"plugin -i {CONFIG['slang_plugin']}\nread_slang " + " ".join(a + p["files"]) + "\n"
++    return s + (f"hierarchy -top \\{top}\n" if top else "hierarchy -auto-top\n") + ELAB.replace("clean\n", "")
++
++
++FRONTENDS = {"yosys": script_builtin, "slang": script_slang, "slang_ofx": script_slang_ofx}
++
++FRONTEND_STEPS = ("Verilog-2005 frontend", "AST frontend", "HIERARCHY pass")
++
++
++def failed_in_frontend(log):
++    step = None
++    for line in log.splitlines():
++        m = re.match(r"\d+(?:\.\d+)*\. Executing (.+)", line)
++        if m:
++            step = m.group(1)
++        elif "ERROR" in line:
++            break
++    return step is None or step.startswith(FRONTEND_STEPS)
++
++
++def auto_result(e):
++    """`ofx build`'s front end (--frontend auto) on a test: the built-in parser's result when it reads the design
++    (or fails after reading it), else the slang_ofx result."""
++    y, s = e.get("yosys"), e.get("slang_ofx")
++    if y is None or s is None:
++        return None
++    if y["rc"] == 0 or not y.get("frontend_fail", True):
++        return y
++    return s
+ 
+ 
+ def first_error(log):
+@@ -159,7 +202,7 @@ def run_one(rel, p, fe):
+     if m:
+         top = m.group(1).lstrip("\\")
+     return {"rc": rc, "pass": passed, "secs": round(time.time() - t0, 2), "top": top, "timeout": TIMEOUT or int(p["timeout"]),
+-            "error": "" if rc == 0 else first_error(log)}
++            "error": "" if rc == 0 else first_error(log), "frontend_fail": rc != 0 and failed_in_frontend(log)}
+ 
+ 
+ def all_tests(only=None):
+@@ -265,12 +308,15 @@ def cmd_ingest(a):
+ 
+ def cmd_report(a):
+     res = json.loads((CONFIG["out"] / "results.json").read_text())
+-    fes = ["yosys", "slang", "vivado"]
+     groups = {}
+     for rel, e in res.items():
+         groups.setdefault(e["group"], []).append(e)
+-    print("| group | tests | yosys read_verilog -sv | yosys-slang | Vivado 2025.2 synth_design -rtl |")
+-    print("|---|---|---|---|---|")
++        if auto_result(e) is not None:
++            e["auto"] = auto_result(e)
++    fes = ["yosys", "slang", "slang_ofx", "auto", "vivado"]
++    print("| group | tests | yosys read_verilog -sv | yosys-slang (sv-tests flags) | yosys-slang (ofx fallback flags) "
++          "| ofx build (auto) | Vivado 2025.2 synth_design -rtl |")
++    print("|---|---|---|---|---|---|---|")
+     tot = {fe: [0, 0] for fe in fes}
+     for g in sorted(groups, key=lambda x: (x.startswith("core:"), int(x.split("-")[1]) if x.startswith("chapter-") else 0, x)):
+         es = groups[g]
+@@ -283,6 +329,7 @@ def cmd_report(a):
+             cells.append(f"{ok}/{len(ran)}" if ran else "-")
+         print(f"| {g} | {len(es)} | " + " | ".join(cells) + " |")
+     print("| **total** | %d | " % len(res) + " | ".join(f"**{tot[fe][0]}/{tot[fe][1]}**" for fe in fes) + " |")
++    fes = ["yosys", "slang", "vivado"]
+     both = [e for e in res.values() if all(fe in e for fe in fes)]
+     def cls(e):
+         return "".join("P" if e[fe]["pass"] else "f" for fe in fes)
+diff --git a/ofx/cli.py b/ofx/cli.py
+index 8e2c43d..bec04ec 100644
+--- a/ofx/cli.py
++++ b/ofx/cli.py
+@@ -197,6 +197,10 @@ def cmd_build(a):
+             extra["vhdl"]["generics"] = proj.vhdl_generics
+     if proj.timing["nextpnr"]:
+         extra["timing"] = {"nextpnr": str(proj.timing["nextpnr"]), "report_paths": proj.timing["report_paths"]}
++    fe = getattr(a, "frontend", None) or proj.frontend
++    if fe != P.CONFIG["frontend"] or proj.slang_args or proj.include_dirs or proj.defines:
++        extra["frontend"] = {"frontend": fe, "slang_args": proj.slang_args, "include_dirs": proj.include_dirs,
++                             "defines": proj.defines}
+     try:
+         dp = defaults.plan(proj, st["xdc"])
+     except defaults.DefaultsError as e:
+@@ -212,6 +216,8 @@ def cmd_build(a):
+     npa, npe = timing_nextpnr_args(proj)
+     cmd = [CONFIG["py"], runner.flow("build_openxc7.py"), st["dir"], "--top", proj.top, "--xdc", st["xdc"],
+            "--part", proj.part, "--seed", str(proj.seed), "--out", out] + npa
++    cmd += ["--frontend", fe] + [f"--slang-arg={x}" for x in proj.slang_args]
++    cmd += [f"--incdir={d}" for d in proj.include_dirs] + [f"--define={x}" for x in proj.defines]
+     if proj.seeds > 1:
+         cmd += ["--seeds", str(proj.seeds)] + (["--seeds-auto"] if proj.seeds_auto else [])
+     if proj.device.get("db_extra"):
+@@ -876,6 +882,9 @@ def main(argv=None):
+                         "(flow/incremental.py)")
+     b.add_argument("--incremental-routes", action="store_true",
+                    help="with --incremental, also replay the reference's routes (slice-level reuse)")
++    b.add_argument("--frontend", choices=P.CONFIG["frontends"],
++                   help="SystemVerilog front end, overrides [project] frontend (default auto: yosys read_verilog -sv "
++                        "when it reads the design, else yosys-slang)")
+     b.set_defaults(fn=cmd_build)
+     hl = sub.add_parser("hls", help="high-level synthesis: C/C++ [[hls]] kernels to Verilog with Bambu (ofx build "
+                                      "runs it too); --sim co-simulates each kernel's C testbench against its RTL "
+diff --git a/ofx/project.py b/ofx/project.py
+index 3b748a1..fc7974e 100644
+--- a/ofx/project.py
++++ b/ofx/project.py
+@@ -33,6 +33,10 @@ CONFIG = {
+     "module": "rm_slot",
+     "decoupler_rtl": ROOT / "designs" / "common" / "dfx_decoupler.v",
+     "report_paths": 0,
++
++
++    "frontend": "auto",
++    "frontends": ("auto", "builtin", "slang"),
+     "timing_nextpnr": "build/nextpnr-build/timrep/nextpnr-himbaechel",
+ }
+ 
+@@ -114,6 +118,16 @@ class Project:
+         self.constraints = [self.path(s) for s in p.get("constraints", [])]
+         self.build = self.path(p.get("build_dir", CONFIG["build_dir"]))
+         self.clocks = {k: float(v) for k, v in self.raw.get("clocks", {}).items()}
++        self.frontend = p.get("frontend", CONFIG["frontend"])
++        if self.frontend not in CONFIG["frontends"]:
++            raise ProjectError(f"{self.file}: frontend must be one of {list(CONFIG['frontends'])}, not {self.frontend!r}")
++        for k in ("slang_args", "include_dirs", "defines"):
++            v = p.get(k, [])
++            if not isinstance(v, list) or not all(isinstance(x, str) for x in v):
++                raise ProjectError(f"{self.file}: {k} must be a list of strings")
++        self.slang_args = list(p.get("slang_args", []))
++        self.include_dirs = [self.path(d) for d in p.get("include_dirs", [])]
++        self.defines = list(p.get("defines", []))
+         try:
+             self.vhdl_std = vhdl.check_std(str(p.get("vhdl_std", vhdl.CONFIG["std"])))
+         except vhdl.VhdlError as e:

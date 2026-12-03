@@ -1,0 +1,967 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Finn Freas <finn.freas@gmail.com>
+Date: Wed, 11 Nov 2026 15:58:48 -0500
+Subject: [PATCH] router2: post-route critical re-route (--router2-opt
+ critReroute=ROUNDS)
+
+A pass at the end of router2, off unless --router2-opt critReroute=ROUNDS
+is given (ROUNDS > 0). It runs once routing is legal, after the
+congestion smoothing, and only re-routes over free wires, so the result
+stays legal without negotiation.
+
+route_arc() starts its search from every wire the net already holds near
+the sink at no cost, whatever that wire's delay from the source, and
+stops where the two wavefronts meet. That can leave a few critical
+connections on detours (long branches off an earlier sink's route,
+extra short hops and bounces). This pass takes, per round, the worst 5 %
+(critRerouteFrac) of the timed sink pins, at most 400 (critRerouteMax),
+most critical first; rips each connection up and routes it again by a
+shortest-delay search from the source wire over wires no other net holds,
+or that the net's own tree holds (then only through the pip the tree
+uses, so the tree stays a tree). A re-route is kept only when the
+connection's estimated delay goes down by more than critRerouteKeepGain
+(ns, default 0); otherwise the old route is put back. Nothing else
+moves, so no other connection gets slower on the timer. Sinks that share
+one physical pin (a slice's CE or SR) are re-routed as one group. If the
+worst slack ends worse than it started, or the arch refuses to bind the
+result, the whole pass is undone.
+
+Bounds, all deterministic (no wall clock in any decision):
+  - search box: source and sink plus critRerouteMargin (3) tiles,
+    widened to cover the connection's old route (critRerouteBoxRoute, 1);
+  - exact A* lower bound from a backward search of critRerouteBack (256)
+    wires from the sink, so the result is the same shortest route as
+    plain Dijkstra;
+  - critRerouteBudget (3000000) search steps for the whole pass: the
+    search that exhausts it fails, its connection keeps its old route,
+    and no further connection is tried;
+  - a connection searched in an earlier round is skipped while its net is
+    unchanged (critRerouteRetry 0).
+With critRerouteNoSplit (1) a re-routed connection keeps the site exit
+its net already uses, so no 6LUT output newly leaves its slice through
+both its direct and its xMUX pin.
+
+It runs only when routing is timing-driven. Not re-routed: clock nets,
+constant nets, pre-routed arcs, arcs with a routing containment region
+or a partition pin, sinks with more than one physical arc; every hop
+passes the router's own hop_allowed_for_arc. Optional, off by default:
+critRerouteVictims > 0 lets a re-route displace that many connections of
+other nets that keep critRerouteVictimSlack (0.5 ns) of slack, kept only
+for a gain of critRerouteMinGain (0.03 ns); critRerouteLb (ps per tile,
+not admissible on xc7); critRerouteDump=FILE writes one line per
+connection searched. The pass logs rounds, moves, search work and the
+number of split outputs before and after.
+
+--router2-opt KEY=VALUE (general option, may be repeated) sets any
+router2 setting router2/KEY.
+
+xilinx: -o reroute-outmux-delay=PS (default 40) is the extra delay the
+pass charges a 6LUT output leaving its slice through the xMUX pin (site
+pip xOUTMUX.O6), on top of the chipdb; only the pass reads it, the
+timing report is unchanged. The pass does not use LUT route-throughs.
+
+Without critReroute, routing and FASM are unchanged.
+---
+ common/kernel/command.cc          |  10 +
+ common/kernel/context.h           |   9 +
+ common/route/router2.cc           | 703 ++++++++++++++++++++++++++++++
+ common/route/router2.h            |  20 +
+ himbaechel/uarch/xilinx/xilinx.cc |  47 ++
+ himbaechel/uarch/xilinx/xilinx.h  |   2 +
+ 6 files changed, 791 insertions(+)
+
+diff --git a/common/kernel/command.cc b/common/kernel/command.cc
+index d9b7288f..d174bcc3 100644
+--- a/common/kernel/command.cc
++++ b/common/kernel/command.cc
+@@ -436,6 +436,8 @@ po::options_description CommandHandler::getGeneralOptions()
+                           "enable experimental timing-driven ripup in router (deprecated; use --tmg-ripup instead)");
+ 
+     general.add_options()("router2-alt-weights", "use alternate router2 weights");
++    general.add_options()("router2-opt", po::value<std::vector<std::string>>(),
++                          "router2 setting as KEY=VALUE (sets router2/KEY); may be repeated");
+     general.add_options()("router2-bb-expand-max", po::value<int>(),
+                           "cap on how many times a congested net's bounding box may grow (one tile per side "
+                           "each time), with the box reset once the net routes clean; 0 = unbounded (default)");
+@@ -621,6 +623,14 @@ void CommandHandler::setupContext(Context *ctx)
+         ctx->settings[ctx->id("router2/bbBudgetMax")] = vm["router2-bb-budget-max"].as<int>();
+     if (vm.count("router2-cong-mult"))
+         ctx->settings[ctx->id("router2/currCongWeightMult")] = std::to_string(vm["router2-cong-mult"].as<float>());
++    if (vm.count("router2-opt")) {
++        for (const auto &kv : vm["router2-opt"].as<std::vector<std::string>>()) {
++            size_t eq = kv.find('=');
++            if (eq == std::string::npos)
++                log_error("--router2-opt expects KEY=VALUE, got '%s'\n", kv.c_str());
++            ctx->settings[ctx->id("router2/" + kv.substr(0, eq))] = kv.substr(eq + 1);
++        }
++    }
+     if (vm.count("router2-smooth-iters"))
+         ctx->settings[ctx->id("router2/smoothIters")] = vm["router2-smooth-iters"].as<int>();
+     if (vm.count("router2-smooth-weight"))
+diff --git a/common/kernel/context.h b/common/kernel/context.h
+index e7cb3179..716b06da 100644
+--- a/common/kernel/context.h
++++ b/common/kernel/context.h
+@@ -22,6 +22,7 @@
+ #define CONTEXT_H
+ 
+ #include <boost/lexical_cast.hpp>
++#include <functional>
+ 
+ #include "arch.h"
+ #include "deterministic_rng.h"
+@@ -32,6 +33,14 @@ struct Context : Arch, DeterministicRNG
+ {
+     bool verbose = false;
+     bool debug = false;
++
++
++    bool crit_reroute_no_thru = false;
++
++    std::function<delay_t(PipId)> crit_reroute_pip_extra;
++
++
++    std::function<int(PipId)> crit_reroute_exit_class;
+     bool force = false;
+ 
+     // Should we disable printing of the location of nets in the critical path?
+diff --git a/common/route/router2.cc b/common/route/router2.cc
+index 235874fb..1f1e5615 100644
+--- a/common/route/router2.cc
++++ b/common/route/router2.cc
+@@ -2677,6 +2677,670 @@ struct Router2
+         }
+     }
+ 
++
++
++
++
++
++
++
++
++
++
++
++
++
++
++
++
++
++
++
++
++
++
++
++
++
++
++
++
++
++    struct CrHop
++    {
++        int wire;
++        PipId pip;
++    };
++
++    std::vector<delay_t> cr_delay;
++    std::vector<PipId> cr_pip;
++    std::vector<int> cr_epoch;
++
++    std::vector<int> cr_hepoch, cr_hset;
++    std::vector<int64_t> cr_hval;
++
++    const std::vector<CrHop> *cr_hint = nullptr;
++    int cr_now = 0;
++    dict<int, int> cr_owner;
++
++
++
++    int64_t cr_pops = 0, cr_pips_seen = 0, cr_budget = -1;
++    bool cr_budget_hit = false;
++
++    double cr_lb_rate = 0;
++    double cr_search_s = 0;
++
++
++
++
++    delay_t cr_pip_delay(PipId pip) const
++    {
++        delay_t d = ctx->getPipDelay(pip).maxDelay();
++        if (ctx->crit_reroute_pip_extra)
++            d += ctx->crit_reroute_pip_extra(pip);
++        return d;
++    }
++
++    delay_t cr_route_delay(int net, store_index<PortRef> usr_idx, int phys_idx)
++    {
++        delay_t d = get_route_delay(net, usr_idx, phys_idx);
++        if (!ctx->crit_reroute_pip_extra)
++            return d;
++        auto &nd = nets.at(net);
++        WireId cursor = nd.arcs.at(usr_idx.idx()).at(phys_idx).sink_wire;
++        while (cursor != WireId() && cursor != nd.src_wire) {
++            auto fnd = nd.wires.find(cursor);
++            if (fnd == nd.wires.end() || fnd->second.first == PipId())
++                break;
++            d += ctx->crit_reroute_pip_extra(fnd->second.first);
++            cursor = ctx->getPipSrcWire(fnd->second.first);
++        }
++        return d;
++    }
++
++
++    std::vector<CrHop> cr_arc_path(const PerNetData &nd, const PerArcData &ad)
++    {
++        std::vector<CrHop> path;
++        WireId cursor = ad.sink_wire;
++        while (cursor != nd.src_wire) {
++            auto fnd = nd.wires.find(cursor);
++            const bool tree_is_broken = fnd == nd.wires.end() || fnd->second.first == PipId();
++            if (tree_is_broken) {
++                path.clear();
++                return path;
++            }
++            path.push_back(CrHop{wire_to_idx.at(cursor), fnd->second.first});
++            cursor = ctx->getPipSrcWire(fnd->second.first);
++        }
++        return path;
++    }
++
++    void cr_bind_path(PerNetData &nd, store_index<PortRef> usr, PerArcData &ad, const std::vector<CrHop> &path)
++    {
++        for (auto it = path.rbegin(); it != path.rend(); ++it) {
++            bind_pip_internal(nd, usr, it->wire, it->pip);
++            if (nd.wires.at(flat_wires.at(it->wire).w).second == 1)
++                cr_owner[it->wire] = int(&nd - &nets.at(0));
++        }
++        ad.routed = true;
++    }
++
++    void cr_ripup(NetInfo *net, store_index<PortRef> usr, const std::vector<CrHop> &path)
++    {
++        auto &nd = nets.at(net->udata);
++        ripup_arc(net, usr, 0);
++        for (auto &h : path)
++            if (!nd.wires.count(flat_wires.at(h.wire).w))
++                cr_owner.erase(h.wire);
++    }
++
++
++
++    int cr_exits(const PerNetData &nd) const
++    {
++        int used = 0;
++        for (auto &w : nd.wires) {
++            PipId p = w.second.first;
++            if (p == PipId() || p.tile != nd.src_wire.tile)
++                continue;
++            const int c = ctx->crit_reroute_exit_class(p);
++            if (c > 0)
++                used |= 1 << (c - 1);
++        }
++        return used;
++    }
++
++    int cr_count_splits() const
++    {
++        if (!ctx->crit_reroute_exit_class)
++            return -1;
++        int splits = 0;
++        for (size_t n = 0; n < nets.size(); n++)
++            if (nets_by_udata.at(n) != nullptr && nets.at(n).src_wire != WireId() && cr_exits(nets.at(n)) == 3)
++                ++splits;
++        return splits;
++    }
++
++
++
++
++
++
++    bool cr_search(NetInfo *net, store_index<PortRef> usr, delay_t limit, std::vector<CrHop> &path, delay_t &delay,
++                   pool<int> *foreign = nullptr, delay_t foreign_cost = 0)
++    {
++        auto &nd = nets.at(net->udata);
++        auto &ad = nd.arcs.at(usr.idx()).at(0);
++        const int src_idx = wire_to_idx.at(nd.src_wire), dst_idx = wire_to_idx.at(ad.sink_wire);
++        if (cr_epoch.size() != flat_wires.size()) {
++            cr_epoch.assign(flat_wires.size(), 0);
++            cr_delay.assign(flat_wires.size(), 0);
++            cr_pip.assign(flat_wires.size(), PipId());
++        }
++        ++cr_now;
++        const auto &sw = flat_wires.at(src_idx), &dw = flat_wires.at(dst_idx);
++        const int m = cfg.crit_reroute_margin;
++        BoundingBox box(std::min<int>(sw.x, dw.x) - m, std::min<int>(sw.y, dw.y) - m, std::max<int>(sw.x, dw.x) + m,
++                        std::max<int>(sw.y, dw.y) + m);
++
++        if (cfg.crit_reroute_box_route && cr_hint != nullptr)
++            for (auto &h : *cr_hint) {
++                const auto &hw = flat_wires.at(h.wire);
++                box.x0 = std::min<int>(box.x0, hw.x);
++                box.y0 = std::min<int>(box.y0, hw.y);
++                box.x1 = std::max<int>(box.x1, hw.x);
++                box.y1 = std::max<int>(box.y1, hw.y);
++            }
++        typedef std::pair<int64_t, int> QE;
++
++
++
++
++        if (cr_hepoch.size() != flat_wires.size()) {
++            cr_hepoch.assign(flat_wires.size(), 0);
++            cr_hset.assign(flat_wires.size(), 0);
++            cr_hval.assign(flat_wires.size(), 0);
++        }
++        int64_t back_floor = 0;
++        const bool back = cfg.crit_reroute_back > 0;
++        if (back) {
++            const int64_t unreachable = int64_t(1) << 50;
++            std::priority_queue<QE, std::vector<QE>, std::greater<QE>> bq;
++            cr_hepoch.at(dst_idx) = cr_now;
++            cr_hval.at(dst_idx) = 0;
++            bq.push(QE(0, dst_idx));
++            int settled = 0;
++            back_floor = unreachable;
++            while (!bq.empty()) {
++                QE t = bq.top();
++                if (cr_hset.at(t.second) == cr_now || t.first > cr_hval.at(t.second)) {
++                    bq.pop();
++                    continue;
++                }
++                if (settled >= cfg.crit_reroute_back) {
++                    back_floor = t.first;
++                    break;
++                }
++                bq.pop();
++                cr_hset.at(t.second) = cr_now;
++                ++settled;
++                ++cr_pops;
++                WireId uw = flat_wires.at(t.second).w;
++                const int64_t through = t.first + ctx->getWireDelay(uw).maxDelay();
++                for (PipId up : ctx->getPipsUphill(uw)) {
++                    ++cr_pips_seen;
++                    if (!hit_test_pip(box, ctx->getPipLocation(up)))
++                        continue;
++                    const int vi = wire_to_idx.at(ctx->getPipSrcWire(up));
++                    const int64_t nv = through + std::max<delay_t>(0, cr_pip_delay(up));
++                    if (cr_hepoch.at(vi) == cr_now && cr_hval.at(vi) <= nv)
++                        continue;
++                    cr_hepoch.at(vi) = cr_now;
++                    cr_hval.at(vi) = nv;
++                    bq.push(QE(nv, vi));
++                }
++            }
++        }
++
++
++        auto lower_bound = [&](int idx) -> int64_t {
++            int64_t lb = 0;
++            if (cr_lb_rate > 0) {
++                const auto &fw = flat_wires.at(idx);
++                lb = int64_t(cr_lb_rate * (std::abs(fw.x - dw.x) + std::abs(fw.y - dw.y)));
++            }
++            if (back)
++                lb = std::max<int64_t>(lb, cr_hset.at(idx) == cr_now ? cr_hval.at(idx) : back_floor);
++            return lb;
++        };
++
++
++        int forbidden_exit = 0;
++        if (cfg.crit_reroute_no_split && ctx->crit_reroute_exit_class) {
++            int used = cr_exits(nd);
++            if (used == 1)
++                forbidden_exit = 2;
++            else if (used == 2)
++                forbidden_exit = 1;
++        }
++        std::priority_queue<QE, std::vector<QE>, std::greater<QE>> queue;
++
++        cr_epoch.at(src_idx) = cr_now;
++        cr_delay.at(src_idx) = ctx->getWireDelay(nd.src_wire).maxDelay();
++        cr_pip.at(src_idx) = PipId();
++        queue.push(QE(cr_delay.at(src_idx) + lower_bound(src_idx), src_idx));
++        bool found = false;
++        auto ts = std::chrono::high_resolution_clock::now();
++        while (!queue.empty()) {
++            QE top = queue.top();
++            queue.pop();
++            const int w = top.second;
++            if (top.first > cr_delay.at(w) + lower_bound(w))
++                continue;
++            if (w == dst_idx) {
++                found = true;
++                break;
++            }
++            ++cr_pops;
++            if (cr_budget >= 0 && cr_pops > cr_budget) {
++                cr_budget_hit = true;
++                break;
++            }
++            for (PipId dh : ctx->getPipsDownhill(flat_wires.at(w).w)) {
++                ++cr_pips_seen;
++                if (!hit_test_pip(box, ctx->getPipLocation(dh)))
++                    continue;
++                if (forbidden_exit != 0 && flat_wires.at(w).w.tile == nd.src_wire.tile &&
++                    ctx->crit_reroute_exit_class(dh) == forbidden_exit)
++                    continue;
++                WireId next = ctx->getPipDstWire(dh);
++                delay_t key = delay_t(cr_delay.at(w)) + cr_pip_delay(dh) + ctx->getWireDelay(next).maxDelay();
++                const int next_idx = wire_to_idx.at(next);
++                const int64_t bound = lower_bound(next_idx);
++                if (key + bound >= limit)
++                    continue;
++                if (cr_epoch.at(next_idx) == cr_now && cr_delay.at(next_idx) <= key)
++                    continue;
++                if (!ctx->checkPipAvailForNet(dh, net))
++                    continue;
++                auto &nwd = flat_wires.at(next_idx);
++                if (nwd.unavailable)
++                    continue;
++                if (nwd.reserved_net != -1 && nwd.reserved_net != net->udata)
++                    continue;
++                if (!hop_allowed_for_arc(ad, dh, nwd))
++                    continue;
++                auto own = nd.wires.find(next);
++                bool passes_over_another_net = false;
++                if (own != nd.wires.end()) {
++
++                    if (own->second.first != dh)
++                        continue;
++                } else if (nwd.curr_cong > 0) {
++                    const bool wire_can_be_freed = foreign != nullptr && nwd.curr_cong == 1 &&
++                                                   cr_owner.count(next_idx) && cr_movable.count(cr_owner.at(next_idx));
++                    if (!wire_can_be_freed)
++                        continue;
++                    passes_over_another_net = true;
++                }
++                auto resource_key = ctx->getResourceKeyForPip(dh);
++                if (resource_key != GroupId()) {
++                    int value = ctx->getResourceValueForPip(dh);
++                    auto mine = nd.resources.find(resource_key);
++                    if (mine != nd.resources.end() && mine->second.value != value)
++                        continue;
++                    bool held_with_another_value = false;
++                    for (auto &vc : resource_data(resource_key).value_count)
++                        if (vc.first != value && vc.second > 0)
++                            held_with_another_value = true;
++                    if (held_with_another_value)
++                        continue;
++                }
++                if (passes_over_another_net) {
++                    key += foreign_cost;
++                    if (key + bound >= limit || (cr_epoch.at(next_idx) == cr_now && cr_delay.at(next_idx) <= key))
++                        continue;
++                }
++                cr_epoch.at(next_idx) = cr_now;
++                cr_delay.at(next_idx) = key;
++                cr_pip.at(next_idx) = dh;
++                queue.push(QE(key + bound, next_idx));
++            }
++        }
++        cr_search_s += std::chrono::duration<double>(std::chrono::high_resolution_clock::now() - ts).count();
++        if (!found)
++            return false;
++        path.clear();
++        if (foreign != nullptr)
++            foreign->clear();
++        delay = ctx->getWireDelay(nd.src_wire).maxDelay();
++        int cursor = dst_idx;
++        while (cursor != src_idx) {
++            PipId pip = cr_pip.at(cursor);
++            path.push_back(CrHop{cursor, pip});
++            WireId cw = flat_wires.at(cursor).w;
++            delay += cr_pip_delay(pip) + ctx->getWireDelay(cw).maxDelay();
++            const bool held_by_another_net = !nd.wires.count(cw) && flat_wires.at(cursor).curr_cong > 0;
++            if (held_by_another_net && foreign != nullptr)
++                foreign->insert(cr_owner.at(cursor));
++            cursor = wire_to_idx.at(ctx->getPipSrcWire(pip));
++        }
++        return true;
++    }
++
++    pool<int> cr_movable;
++
++
++    dict<std::pair<int, int>, int> cr_settled;
++    std::vector<int> cr_net_version;
++
++    bool cr_arc_is_eligible(const NetInfo *ni, const PerNetData &nd, store_index<PortRef> usr) const
++    {
++        const auto &arcs = nd.arcs.at(usr.idx());
++        if (arcs.size() != 1)
++            return false;
++        const auto &ad = arcs.at(0);
++        return ad.routed && !ad.pre_routed && ad.contain_region == -1 && ad.part_pin == WireId() &&
++               ad.sink_wire != WireId() && ad.sink_wire != nd.src_wire;
++    }
++
++    struct CrCand
++    {
++        float slack;
++        int net;
++        store_index<PortRef> usr;
++    };
++
++    void crit_reroute(ThreadContext &st)
++    {
++        if (cfg.crit_reroute_rounds <= 0 || !timing_driven)
++            return;
++        auto t0 = std::chrono::high_resolution_clock::now();
++        auto set_delays = [&](int n) {
++            NetInfo *ni = nets_by_udata.at(n);
++            auto &nd = nets.at(n);
++            for (auto usr : ni->users.enumerate()) {
++                delay_t arc_delay = 0;
++                for (int j = 0; j < int(nd.arcs.at(usr.index.idx()).size()); j++)
++                    arc_delay = std::max(arc_delay, cr_route_delay(n, usr.index, j));
++                tmg.set_route_delay(CellPortKey(usr.value), DelayPair(arc_delay));
++            }
++        };
++        for (size_t n = 0; n < nets_by_udata.size(); n++)
++            if (nets_by_udata.at(n) != nullptr)
++                set_delays(int(n));
++        tmg.run(false);
++
++        auto all_snap = snapshot_all();
++        int arch_fail_before = arch_fail;
++        int released = unbind_arch_routing();
++        const int splits_before = cr_count_splits();
++        log_info("Critical re-route: %d rounds, worst %.1f %% of the sink pins (at most %d), victims %d, margin %d, "
++                 "budget %lld, bound %d / %.0f; released %d arch-bound wires\n",
++                 cfg.crit_reroute_rounds, 100.0 * cfg.crit_reroute_frac, cfg.crit_reroute_max, cfg.crit_reroute_victims,
++                 cfg.crit_reroute_margin, (long long)cfg.crit_reroute_budget, cfg.crit_reroute_back,
++                 cfg.crit_reroute_lb, released);
++        cr_pops = cr_pips_seen = 0;
++        cr_search_s = 0;
++        cr_settled.clear();
++        cr_net_version.assign(nets_by_udata.size(), 0);
++        cr_budget = cfg.crit_reroute_budget;
++        cr_budget_hit = false;
++        cr_lb_rate = std::max(0.0f, cfg.crit_reroute_lb);
++        std::ofstream dump;
++        if (!cfg.crit_reroute_dump.empty())
++            dump.open(cfg.crit_reroute_dump);
++        ctx->crit_reroute_no_thru = !cfg.crit_reroute_thru;
++        const delay_t victim_margin = delay_t(cfg.crit_reroute_victim_slack * 1000.0f);
++        const delay_t min_gain = delay_t(cfg.crit_reroute_min_gain * 1000.0f);
++        const delay_t keep_gain = std::max<delay_t>(0, delay_t(cfg.crit_reroute_keep_gain * 1000.0f));
++        float wns_start = 0, wns_end = 0;
++
++        for (int round = 1; round <= cfg.crit_reroute_rounds; round++) {
++            std::vector<CrCand> cands;
++            cr_movable.clear();
++            cr_owner.clear();
++            for (size_t n = 0; n < nets_by_udata.size(); n++) {
++                NetInfo *ni = nets_by_udata.at(n);
++                if (ni == nullptr || ni->driver.cell == nullptr || is_dedi_const_net(ni))
++                    continue;
++                auto &nd = nets.at(n);
++                if (nd.src_wire == WireId() || driven_by_clock_resource(ni))
++                    continue;
++                for (auto &w : nd.wires) {
++                    int wi = wire_to_idx.at(w.first);
++                    if (flat_wires.at(wi).curr_cong == 1)
++                        cr_owner[wi] = int(n);
++                }
++                dict<WireId, int> sink_uses;
++                for (auto usr : ni->users.enumerate())
++                    for (auto &ad : nd.arcs.at(usr.index.idx()))
++                        ++sink_uses[ad.sink_wire];
++
++
++                dict<WireId, float> sink_slack;
++                for (auto usr : ni->users.enumerate()) {
++                    float slack = tmg.get_setup_slack(CellPortKey(usr.value));
++                    for (auto &ad : nd.arcs.at(usr.index.idx())) {
++                        auto fnd = sink_slack.find(ad.sink_wire);
++                        if (fnd == sink_slack.end())
++                            sink_slack[ad.sink_wire] = slack;
++                        else
++                            fnd->second = std::min(fnd->second, slack);
++                    }
++                }
++                bool net_is_movable = true;
++                float net_worst = std::numeric_limits<float>::max();
++                for (auto usr : ni->users.enumerate()) {
++                    net_worst = std::min(net_worst, float(tmg.get_setup_slack(CellPortKey(usr.value))));
++                    if (!cr_arc_is_eligible(ni, nd, usr.index)) {
++                        net_is_movable = false;
++                        continue;
++                    }
++                    WireId sink = nd.arcs.at(usr.index.idx()).at(0).sink_wire;
++                    if (sink_uses.at(sink) != 1)
++                        net_is_movable = false;
++                    float slack = sink_slack.at(sink);
++                    if (slack < 1.0e8f)
++                        cands.push_back(CrCand{slack, int(n), usr.index});
++                }
++                if (net_is_movable && net_worst >= float(victim_margin) && net_worst < 1.0e8f)
++                    cr_movable.insert(int(n));
++            }
++            if (cands.empty())
++                break;
++            std::stable_sort(cands.begin(), cands.end(),
++                             [](const CrCand &a, const CrCand &b) { return a.slack < b.slack; });
++            int take = std::min<int>(cfg.crit_reroute_max,
++                                     std::max<int>(1, int(std::ceil(cfg.crit_reroute_frac * cands.size()))));
++            take = std::min<int>(take, int(cands.size()));
++            float wns_before = cands.front().slack;
++            int improved = 0, displaced_moves = 0, displaced_arcs = 0, declined = 0;
++            int64_t gain_sum = 0;
++            int searched = 0;
++            for (int k = 0; k < take && !cr_budget_hit; k++) {
++                NetInfo *ni = nets_by_udata.at(cands.at(k).net);
++                auto &nd = nets.at(cands.at(k).net);
++                auto usr = cands.at(k).usr;
++                auto &ad = nd.arcs.at(usr.idx()).at(0);
++                std::vector<CrHop> old_path = cr_arc_path(nd, ad);
++
++                if (old_path.size() <= 2)
++                    continue;
++
++
++                const auto skey = std::make_pair(cands.at(k).net, int(usr.idx()));
++                if (!cfg.crit_reroute_retry) {
++                    auto fs = cr_settled.find(skey);
++                    if (fs != cr_settled.end() && fs->second == cr_net_version.at(cands.at(k).net))
++                        continue;
++                }
++                delay_t old_delay = cr_route_delay(cands.at(k).net, usr, 0);
++                ++searched;
++                cr_ripup(ni, usr, old_path);
++                std::vector<CrHop> best_path;
++                delay_t best_delay = old_delay;
++                cr_hint = &old_path;
++                bool have_better = cr_search(ni, usr, old_delay - keep_gain, best_path, best_delay);
++                cr_hint = nullptr;
++                delay_t legal_delay = have_better ? best_delay : old_delay;
++                delay_t open_delay = legal_delay;
++                bool moved_others = false;
++                if (cfg.crit_reroute_victims > 0) {
++
++                    std::vector<CrHop> open_path;
++                    pool<int> over;
++                    delay_t d2 = 0;
++                    const bool open_route_is_faster = cr_search(ni, usr, legal_delay - min_gain, open_path, d2, &over,
++                                                                 ctx->getDelayEpsilon()) &&
++                                                      !over.empty();
++                    if (open_route_is_faster) {
++                        open_delay = d2;
++
++                        pool<int> taken;
++                        for (auto &h : open_path)
++                            if (!nd.wires.count(flat_wires.at(h.wire).w) && flat_wires.at(h.wire).curr_cong > 0)
++                                taken.insert(h.wire);
++                        struct Moved
++                        {
++                            int net;
++                            store_index<PortRef> usr;
++                            std::vector<CrHop> old_path;
++                            delay_t old_delay;
++                            bool rerouted;
++                        };
++                        std::vector<Moved> moved;
++                        for (int vn : over) {
++                            NetInfo *vi = nets_by_udata.at(vn);
++                            auto &vd = nets.at(vn);
++                            for (auto vu : vi->users.enumerate()) {
++                                auto vp = cr_arc_path(vd, vd.arcs.at(vu.index.idx()).at(0));
++                                bool arc_holds_a_taken_wire = false;
++                                for (auto &h : vp)
++                                    arc_holds_a_taken_wire |= bool(taken.count(h.wire));
++                                if (arc_holds_a_taken_wire)
++                                    moved.push_back(Moved{vn, vu.index, vp, cr_route_delay(vn, vu.index, 0), false});
++                            }
++                        }
++                        bool move_ok = int(moved.size()) <= cfg.crit_reroute_victims;
++                        if (move_ok) {
++                            for (auto &mv : moved)
++                                cr_ripup(nets_by_udata.at(mv.net), mv.usr, mv.old_path);
++                            cr_bind_path(nd, usr, ad, open_path);
++                            for (auto &mv : moved) {
++                                NetInfo *vi = nets_by_udata.at(mv.net);
++                                auto &vd = nets.at(mv.net);
++                                float vslack = tmg.get_setup_slack(CellPortKey(vi->users.at(mv.usr)));
++
++                                delay_t vlimit = mv.old_delay + delay_t(vslack) - victim_margin;
++                                std::vector<CrHop> np;
++                                delay_t ndl = 0;
++                                if (vlimit <= 0 || !cr_search(vi, mv.usr, vlimit, np, ndl)) {
++                                    move_ok = false;
++                                    break;
++                                }
++                                cr_bind_path(vd, mv.usr, vd.arcs.at(mv.usr.idx()).at(0), np);
++                                mv.rerouted = true;
++                            }
++                            if (!move_ok) {
++                                for (auto &mv : moved)
++                                    if (mv.rerouted)
++                                        cr_ripup(nets_by_udata.at(mv.net), mv.usr,
++                                                 cr_arc_path(nets.at(mv.net), nets.at(mv.net).arcs.at(mv.usr.idx()).at(0)));
++                                cr_ripup(ni, usr, open_path);
++                                for (auto &mv : moved)
++                                    cr_bind_path(nets.at(mv.net), mv.usr, nets.at(mv.net).arcs.at(mv.usr.idx()).at(0),
++                                                 mv.old_path);
++                            } else {
++                                moved_others = true;
++                                ++displaced_moves;
++                                displaced_arcs += int(moved.size());
++                                for (auto &mv : moved) {
++                                    NetInfo *vi = nets_by_udata.at(mv.net);
++                                    tmg.set_route_delay(CellPortKey(vi->users.at(mv.usr)),
++                                                        DelayPair(cr_route_delay(mv.net, mv.usr, 0)));
++
++                                    cr_movable.erase(mv.net);
++                                    ++cr_net_version.at(mv.net);
++                                }
++                                best_delay = d2;
++                            }
++                        }
++                        if (!move_ok)
++                            ++declined;
++                    }
++                }
++                if (!moved_others) {
++                    if (have_better)
++                        cr_bind_path(nd, usr, ad, best_path);
++                    else
++                        cr_bind_path(nd, usr, ad, old_path);
++                }
++                if (have_better || moved_others) {
++                    ++improved;
++                    gain_sum += old_delay - best_delay;
++                    const DelayPair new_delay(cr_route_delay(cands.at(k).net, usr, 0));
++                    for (auto u2 : ni->users.enumerate()) {
++                        const auto &a2 = nd.arcs.at(u2.index.idx());
++                        if (a2.size() == 1 && a2.at(0).sink_wire == ad.sink_wire)
++                            tmg.set_route_delay(CellPortKey(u2.value), new_delay);
++                    }
++                    cr_movable.erase(cands.at(k).net);
++                    ++cr_net_version.at(cands.at(k).net);
++                }
++                cr_settled[skey] = cr_net_version.at(cands.at(k).net);
++                if (dump.is_open()) {
++                    auto &u = ni->users.at(usr);
++                    dump << round << "\t" << ctx->nameOf(ni) << "\t" << ctx->nameOf(u.cell) << "/" << ctx->nameOf(u.port)
++                         << "\t" << cands.at(k).slack << "\t" << old_delay << "\t" << legal_delay << "\t" << open_delay
++                         << "\t" << (moved_others ? 1 : 0) << "\t" << int(ni->users.entries()) << "\n";
++                }
++            }
++            tmg.run(false);
++            float wns_after = std::numeric_limits<float>::max();
++            for (auto &c : cands)
++                wns_after = std::min(wns_after,
++                                     tmg.get_setup_slack(CellPortKey(nets_by_udata.at(c.net)->users.at(c.usr))));
++            log_info("    round %d: %d connections taken, %d searched, %d faster (%d by displacing %d others, %d "
++                     "displacements declined), sum %.2f ns; worst slack %.3f -> %.3f ns; work %lld pops%s\n",
++                     round, take, searched, improved, displaced_moves, displaced_arcs, declined,
++                     ctx->getDelayNS(gain_sum), ctx->getDelayNS(delay_t(wns_before)),
++                     ctx->getDelayNS(delay_t(wns_after)), (long long)cr_pops,
++                     cr_budget_hit ? " (budget reached)" : "");
++            if (round == 1)
++                wns_start = wns_before;
++            wns_end = wns_after;
++            if (improved == 0 || cr_budget_hit)
++                break;
++        }
++        log_info("    search: %lld pops, %lld pips looked at, %.2fs\n", (long long)cr_pops, (long long)cr_pips_seen,
++                 cr_search_s);
++        (void)st;
++        ctx->crit_reroute_no_thru = false;
++        cr_owner.clear();
++        cr_movable.clear();
++
++        failed_nets.clear();
++        const bool worst_slack_got_worse = wns_end < wns_start - float(ctx->getDelayEpsilon());
++        bool arch_refused_binding = worst_slack_got_worse || !bind_and_check_all() || !failed_nets.empty();
++        if (arch_refused_binding) {
++            log_info("    critical re-route: %s, reverting\n",
++                     worst_slack_got_worse ? "worst slack got worse" : "the arch would not bind the result");
++            restore_all(all_snap);
++            failed_nets.clear();
++            arch_fail = arch_fail_before;
++            unbind_arch_routing();
++            if (!bind_and_check_all())
++                log_error("Internal error: the routing from before the critical re-route no longer binds.\n");
++        }
++        log_info("    nets leaving a site through both exits of one output: %d before, %d after\n", splits_before,
++                 cr_count_splits());
++        auto t1 = std::chrono::high_resolution_clock::now();
++        log_info("    critical re-route took %.2fs\n", std::chrono::duration<float>(t1 - t0).count());
++    }
++
+     void operator()()
+     {
+         log_info("Running router2...\n");
+@@ -2824,6 +3488,7 @@ struct Router2
+         // before this point the router is still negotiating overuse, and
+         // pulling nets out of dense tiles would fight it.
+         smooth_congestion(st);
++        crit_reroute(st);
+ 
+         if (cfg.perf_profile) {
+             std::vector<std::pair<int, IdString>> nets_by_runtime;
+@@ -2930,6 +3595,44 @@ Router2Cfg::Router2Cfg(Context *ctx)
+     // giving up.  Redistribution can need a round that goes sideways before it
+     // finds the one that helps.
+     smooth_stagnant = ctx->setting<int>("router2/smoothStagnant", 0);
++
++    crit_reroute_rounds = ctx->setting<int>("router2/critReroute", 0);
++
++    crit_reroute_frac = ctx->setting<float>("router2/critRerouteFrac", 0.05f);
++    crit_reroute_max = ctx->setting<int>("router2/critRerouteMax", 400);
++
++    crit_reroute_margin = ctx->setting<int>("router2/critRerouteMargin", 3);
++
++    crit_reroute_thru = ctx->setting<bool>("router2/critRerouteThru", false);
++
++
++    crit_reroute_victims = ctx->setting<int>("router2/critRerouteVictims", 0);
++    crit_reroute_victim_slack = ctx->setting<float>("router2/critRerouteVictimSlack", 0.5f);
++
++    crit_reroute_min_gain = ctx->setting<float>("router2/critRerouteMinGain", 0.03f);
++
++    crit_reroute_budget = ctx->setting<int64_t>("router2/critRerouteBudget", 3000000);
++
++
++
++    crit_reroute_lb = ctx->setting<float>("router2/critRerouteLb", 0.0f);
++
++
++    crit_reroute_back = ctx->setting<int>("router2/critRerouteBack", 256);
++
++
++    crit_reroute_retry = ctx->setting<bool>("router2/critRerouteRetry", false);
++
++
++    crit_reroute_no_split = ctx->setting<bool>("router2/critRerouteNoSplit", true);
++
++    crit_reroute_box_route = ctx->setting<bool>("router2/critRerouteBoxRoute", true);
++
++
++
++    crit_reroute_keep_gain = ctx->setting<float>("router2/critRerouteKeepGain", 0.0f);
++    if (ctx->settings.count(ctx->id("router2/critRerouteDump")))
++        crit_reroute_dump = ctx->settings.at(ctx->id("router2/critRerouteDump")).as_string();
+     perf_profile = ctx->setting<bool>("router2/perfProfile", false);
+     if (ctx->settings.count(ctx->id("router2/heatmap")))
+         heatmap = ctx->settings.at(ctx->id("router2/heatmap")).as_string();
+diff --git a/common/route/router2.h b/common/route/router2.h
+index c5bbeac3..2bdb2826 100644
+--- a/common/route/router2.h
++++ b/common/route/router2.h
+@@ -94,6 +94,26 @@ struct Router2Cfg
+ 
+     float region_keep_out_crit;
+ 
++
++
++
++    int crit_reroute_rounds = 0;
++    float crit_reroute_frac;
++    int crit_reroute_max;
++    int crit_reroute_margin;
++    bool crit_reroute_thru;
++    int crit_reroute_victims;
++    float crit_reroute_victim_slack;
++    float crit_reroute_min_gain;
++    int64_t crit_reroute_budget;
++    float crit_reroute_lb;
++    int crit_reroute_back;
++    bool crit_reroute_retry;
++    bool crit_reroute_no_split;
++    bool crit_reroute_box_route;
++    float crit_reroute_keep_gain;
++    std::string crit_reroute_dump;
++
+     // Print additional performance profiling information
+     bool perf_profile = false;
+ 
+diff --git a/himbaechel/uarch/xilinx/xilinx.cc b/himbaechel/uarch/xilinx/xilinx.cc
+index 20356a09..019e7d27 100644
+--- a/himbaechel/uarch/xilinx/xilinx.cc
++++ b/himbaechel/uarch/xilinx/xilinx.cc
+@@ -144,6 +144,10 @@ po::options_description XilinxImpl::getUArchOptions()
+                            "static placer: weight of the vertical wirelength gradient (default 1); >1 flattens the placement");
+     specific.add_options()("static-hpwl-y", po::value<int>(),
+                            "static placer: wirelength weight of a vertical tile step (default 1)");
++    specific.add_options()("reroute-outmux-delay", po::value<std::string>(),
++                           "extra delay in ps that router2's --router2-opt critReroute charges a 6LUT output "
++                           "leaving its slice through the xMUX pin (site pip xOUTMUX.O6), on top of the chipdb "
++                           "(default 40, 0 = the chipdb value alone)");
+     specific.add_options()("static-delay", po::value<std::string>(),
+                            "static placer arc delay estimate C,Y1,Y2,X1,X2 in ps: C + Y1*min(dy,6) + Y2*max(dy-6,0) + "
+                            "X1*min(dx,12) + X2*max(dx-12,0) (default 500,48,24,24,12)");
+@@ -1517,6 +1521,49 @@ void XilinxImpl::configurePlacerStatic(PlacerStaticCfg &cfg)
+ void XilinxImpl::preRoute()
+ {
+     lut_a6_perm = ctx->args.options.count("lut-a6-perm");
++
++
++
++    ctx->crit_reroute_pip_extra = nullptr;
++    const delay_t outmux_extra = ctx->args.options.count("reroute-outmux-delay")
++                                         ? std::stoi(ctx->args.options.at("reroute-outmux-delay").as<std::string>())
++                                         : 40;
++    if (outmux_extra > 0) {
++        const IdString id_o6 = ctx->id("O6");
++        pool<IdString> outmux = {ctx->id("AOUTMUX"), ctx->id("BOUTMUX"), ctx->id("COUTMUX"), ctx->id("DOUTMUX")};
++        ctx->crit_reroute_pip_extra = [this, outmux_extra, id_o6, outmux](PipId pip) -> delay_t {
++            const auto &pd = chip_pip_info(ctx->chip_info, pip);
++            if (pd.flags != PIP_SITE_INTERNAL)
++                return 0;
++            const auto &ed = *reinterpret_cast<const XlnxPipExtraDataPOD *>(pd.extra_data.get());
++            if (IdString(ed.pip_config) != id_o6 || !outmux.count(IdString(ed.bel_name)))
++                return 0;
++            return outmux_extra;
++        };
++    }
++
++
++    ctx->crit_reroute_exit_class = [this](PipId pip) -> int {
++        const auto &pd = chip_pip_info(ctx->chip_info, pip);
++        if (pd.flags != PIP_SITE_INTERNAL)
++            return 0;
++        const auto &td = chip_tile_info(ctx->chip_info, pip.tile);
++        const std::string &src = IdString(td.wires[pd.src_wire].name).str(ctx);
++        const size_t sd = src.rfind('.');
++        if (sd == std::string::npos || src.size() != sd + 9 || src.compare(sd + 2, 6, "6LUT_O") != 0 ||
++            src.back() != '6')
++            return 0;
++        const std::string &dst = IdString(td.wires[pd.dst_wire].name).str(ctx);
++        const size_t dd = dst.rfind('.');
++        if (dd == std::string::npos || dst.at(dd + 1) != src.at(sd + 1))
++            return 0;
++        const std::string pin = dst.substr(dd + 1);
++        if (pin.size() == 1)
++            return 1;
++        if (pin.size() == 4 && pin.compare(1, 3, "MUX") == 0)
++            return 2;
++        return 0;
++    };
+     if (!cell_tags_set) {
+         // We loaded a pre-placed design. Need to set tags and update bel-cell map
+         assign_cell_tags();
+diff --git a/himbaechel/uarch/xilinx/xilinx.h b/himbaechel/uarch/xilinx/xilinx.h
+index 69f32b13..6e07cde5 100644
+--- a/himbaechel/uarch/xilinx/xilinx.h
++++ b/himbaechel/uarch/xilinx/xilinx.h
+@@ -182,6 +182,8 @@ struct XilinxImpl : HimbaechelAPI
+     bool checkPipAvail(PipId pip) const override { return !is_pip_unavail(pip); }
+     bool checkPipAvailForNet(PipId pip, const NetInfo *net) const override
+     {
++        if (ctx->crit_reroute_no_thru && chip_pip_info(ctx->chip_info, pip).flags == PIP_LUT_ROUTETHRU)
++            return false;
+         return !is_pip_unavail(pip) && !is_routethru_closed_to_net(pip, net);
+     }
+ 
+-- 
+2.53.0
+

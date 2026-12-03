@@ -4,6 +4,8 @@ mean |Fmax error|. usage: corr.py [TAG-PREFIX]"""
 import math, re, sys
 from collections import defaultdict
 from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import exact_mode
 
 E = Path("/home/finnf/open-dfx-xc7/build/dtab/eval")
 X = Path("/mnt/c/Users/finnf/open-dfx-xc7-vivado/build/exact")
@@ -14,6 +16,7 @@ tag = sys.argv[1] if len(sys.argv) > 1 else ""
 
 def viv(name):
     f = X / name / "slack.txt"
+    exact_mode.seen(X / name)
     if not f.exists():
         return None
     kv = dict(l.split(None, 1) for l in f.read_text().splitlines() if " " in l)

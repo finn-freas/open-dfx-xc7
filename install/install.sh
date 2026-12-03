@@ -88,8 +88,44 @@ toml() {
         /^\[/ { inside = ($0 == s); next }
         inside && $1 == k { sub(/^[^=]*= *"/, ""); sub(/" *$/, ""); print; exit }' "$SOURCES"
 }
+tmp_of() { echo "$(dirname "$1")/.ofx-tmp.$$.$(basename "$1")"; }
+put_file() {
+    local tmp
+    tmp="$(tmp_of "$2")"
+    mkdir -p "$(dirname "$2")" && install -m"$3" "$1" "$tmp" && mv -f "$tmp" "$2" || { rm -f "$tmp"; return 1; }
+}
+put_text() {
+    local tmp
+    tmp="$(tmp_of "$1")"
+    mkdir -p "$(dirname "$1")" && cat > "$tmp" && mv -f "$tmp" "$1" || { rm -f "$tmp"; return 1; }
+}
+put_dir() {
+    local tmp
+    tmp="$(tmp_of "$2")"
+    rm -rf "$tmp" "$tmp.old" && mkdir -p "$(dirname "$2")" && cp -a "$1" "$tmp" || { rm -rf "$tmp"; return 1; }
+    swap_dir "$tmp" "$2"
+}
+staged_install() {
+    local bld=$1 stage f rc=0
+    stage="$(tmp_of "$PREFIX/stage")"
+    rm -rf "$stage"
+    DESTDIR="$stage" ninja -C "$bld" install || { rm -rf "$stage"; return 1; }
+    while read -r f; do
+        if [ -L "$stage$PREFIX/$f" ]; then
+            mkdir -p "$(dirname "$PREFIX/$f")" && ln -sfn "$(readlink "$stage$PREFIX/$f")" "$PREFIX/$f" || rc=1
+        else
+            put_file "$stage$PREFIX/$f" "$PREFIX/$f" "$(stat -c %a "$stage$PREFIX/$f")" || rc=1
+        fi
+    done < <(cd "$stage$PREFIX" && find . \( -type f -o -type l \) | sed 's#^\./##')
+    rm -rf "$stage"
+    return $rc
+}
+swap_dir() {
+    [ -e "$2" ] && mv "$2" "$1.old"
+    mv "$1" "$2" && rm -rf "$1.old"
+}
 stamp_ok() { [ -f "$STAMPS/$1" ] && [ "$(cat "$STAMPS/$1")" = "$2" ]; }
-stamp_set() { [ "$DRY_RUN" = 1 ] || { mkdir -p "$STAMPS"; echo "$2" > "$STAMPS/$1"; }; }
+stamp_set() { [ "$DRY_RUN" = 1 ] || echo "$2" | put_text "$STAMPS/$1"; }
 has_step() { case " $STEPS " in *" $1 "*) return 0 ;; esac; return 1; }
 family_of() {
     case "$1" in
@@ -201,7 +237,7 @@ step_micromamba() {
     fetch_file "$(toml micromamba url)" "$CACHE/dl/micromamba-linux-64" "$(toml micromamba sha256)"
     if [ ! -x "$MAMBA" ]; then
         run mkdir -p "$PREFIX/libexec"
-        run install -m755 "$CACHE/dl/micromamba-linux-64" "$MAMBA"
+        run put_file "$CACHE/dl/micromamba-linux-64" "$MAMBA" 755
     fi
 }
 
@@ -284,14 +320,17 @@ step_sources() {
     if stamp_ok prjxray-db "$key" && [ -d "$DB/artix7" ]; then
         echo "[cached] $DB"
     else
-        run rm -rf "$DB"
-        run mkdir -p "$DB"
+        local dbtmp
+        dbtmp="$(tmp_of "$DB")"
+        run rm -rf "$dbtmp"
+        run mkdir -p "$dbtmp"
         for f in $(printf '%s\n' "${fams[@]}" | sort -u); do
-            run cp -a "$CACHE/src/prjxray-db/$f" "$DB/"
+            run cp -a "$CACHE/src/prjxray-db/$f" "$dbtmp/"
         done
-        run cp "$CACHE/src/prjxray-db/LICENSE" "$DB/"
+        run cp "$CACHE/src/prjxray-db/LICENSE" "$dbtmp/"
         say "prjxray-db additions ($PATCHES/prjxray-db/SERIES)"
-        logged prjxray-db-patch "$ENV/bin/python3" -I "$HERE/db_patch.py" "$DB" --series "$PATCHES/prjxray-db/SERIES" --run
+        logged prjxray-db-patch "$ENV/bin/python3" -I "$HERE/db_patch.py" "$dbtmp" --series "$PATCHES/prjxray-db/SERIES" --run
+        run swap_dir "$dbtmp" "$DB"
         stamp_set prjxray-db "$key"
     fi
 }
@@ -341,8 +380,8 @@ step_nextpnr() {
         -DPython3_EXECUTABLE="$ENV/bin/python3.12" -Wno-deprecated
     logged nextpnr-build ninja -C "$bld" -j"$JOBS" nextpnr-himbaechel bbasm
     run mkdir -p "$PREFIX/bin"
-    run install -m755 "$bld/nextpnr-himbaechel" "$PREFIX/bin/nextpnr-himbaechel"
-    run install -m755 "$bld/bba/bbasm" "$PREFIX/bin/bbasm"
+    run put_file "$bld/nextpnr-himbaechel" "$PREFIX/bin/nextpnr-himbaechel" 755
+    run put_file "$bld/bba/bbasm" "$PREFIX/bin/bbasm" 755
     run ln -sf nextpnr-himbaechel "$PREFIX/bin/nextpnr-xilinx"
     stamp_set nextpnr "$key"
 }
@@ -350,9 +389,12 @@ step_nextpnr() {
 write_wrapper() {
     local path=$1 body=$2
     [ "$DRY_RUN" = 1 ] && { echo "[dry] write $path"; return; }
+    local tmp
+    tmp="$(tmp_of "$path")"
     mkdir -p "$(dirname "$path")"
-    printf '#!/usr/bin/env bash\nP="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"\n%s\n' "$body" > "$path"
-    chmod 755 "$path"
+    printf '#!/usr/bin/env bash\nP="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"\n%s\n' "$body" > "$tmp"
+    chmod 755 "$tmp"
+    mv -f "$tmp" "$path"
 }
 
 step_prjxray() {
@@ -368,13 +410,12 @@ step_prjxray() {
         logged prjxray-build ninja -C "$bld" -j"$JOBS" bitread xc7frames2bit xc7patch
         run mkdir -p "$PREFIX/bin" "$PREFIX/lib/ofx-python" "$PREFIX/libexec"
         for t in bitread xc7frames2bit xc7patch; do
-            run install -m755 "$bld/tools/$t" "$PREFIX/bin/$t"
+            run put_file "$bld/tools/$t" "$PREFIX/bin/$t" 755
         done
-        run rm -rf "$PREFIX/lib/ofx-python/prjxray" "$PREFIX/lib/ofx-python/fasm"
-        run cp -a "$src/prjxray" "$PREFIX/lib/ofx-python/prjxray"
-        run cp -a "$src/third_party/fasm/fasm" "$PREFIX/lib/ofx-python/fasm"
-        run install -m644 "$src/utils/fasm2frames.py" "$PREFIX/libexec/fasm2frames"
-        run install -m644 "$src/utils/bit2fasm.py" "$PREFIX/libexec/bit2fasm"
+        run put_dir "$src/prjxray" "$PREFIX/lib/ofx-python/prjxray"
+        run put_dir "$src/third_party/fasm/fasm" "$PREFIX/lib/ofx-python/fasm"
+        run put_file "$src/utils/fasm2frames.py" "$PREFIX/libexec/fasm2frames" 644
+        run put_file "$src/utils/bit2fasm.py" "$PREFIX/libexec/bit2fasm" 644
         stamp_set prjxray "$key"
     fi
     write_wrapper "$PREFIX/libexec/tabbypy3" 'export PYTHONPATH="$P/lib/ofx-python${PYTHONPATH:+:$PYTHONPATH}" PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1
@@ -396,7 +437,7 @@ step_byteman() {
     build_env
     logged byteman-cmake cmake -S "$src" -B "$bld" -G Ninja -DCMAKE_BUILD_TYPE=Release
     logged byteman-build ninja -C "$bld" -j"$JOBS"
-    run install -m755 "$bld/byteman" "$PREFIX/bin/byteman"
+    run put_file "$bld/byteman" "$PREFIX/bin/byteman" 755
     stamp_set byteman "$key"
 }
 
@@ -413,7 +454,7 @@ step_openfpgaloader() {
     logged openfpgaloader-cmake cmake -S "$src" -B "$bld" -G Ninja -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_INSTALL_PREFIX="$PREFIX" -DENABLE_UDEV=OFF -DENABLE_LIBGPIOD=OFF
     logged openfpgaloader-build ninja -C "$bld" -j"$JOBS"
-    logged openfpgaloader-install ninja -C "$bld" install
+    logged openfpgaloader-install staged_install "$bld"
     stamp_set openfpgaloader "$key"
 }
 
@@ -430,9 +471,13 @@ step_yosys() {
             if stamp_ok oss-cad-suite "$sha" && [ -x "$PREFIX/opt/oss-cad-suite/bin/yosys" ]; then
                 echo "[cached] $PREFIX/opt/oss-cad-suite"
             else
-                run rm -rf "$PREFIX/opt/oss-cad-suite"
-                run mkdir -p "$PREFIX/opt"
-                logged oss-cad-suite-extract tar -xzf "$tgz" -C "$PREFIX/opt"
+                local ocs_tmp
+                ocs_tmp="$(tmp_of "$PREFIX/opt/oss-cad-suite")"
+                run rm -rf "$ocs_tmp"
+                run mkdir -p "$ocs_tmp"
+                logged oss-cad-suite-extract tar -xzf "$tgz" -C "$ocs_tmp"
+                run swap_dir "$ocs_tmp/oss-cad-suite" "$PREFIX/opt/oss-cad-suite"
+                run rm -rf "$ocs_tmp"
                 stamp_set oss-cad-suite "$sha"
             fi
             yosys_plugins ;;
@@ -450,7 +495,7 @@ step_yosys() {
                 -DYOSYS_WITHOUT_SLANG=ON -DYOSYS_WITHOUT_TCL=ON -DYOSYS_WITHOUT_READLINE=ON \
                 -DYOSYS_WITHOUT_EDITLINE=ON -DYOSYS_USE_BUNDLED_LIBS=ON
             logged yosys-build ninja -C "$bld" -j"$JOBS"
-            logged yosys-install ninja -C "$bld" install
+            logged yosys-install staged_install "$bld"
             stamp_set yosys "$key" ;;
         *) die "--yosys must be oss-cad-suite, source or none" ;;
     esac
@@ -458,8 +503,11 @@ step_yosys() {
 
 plugin_cxx() {
     local out=$1; shift
+    local tmp
+    tmp="$(dirname "$out")/.ofx-tmp.$$.$(basename "$out")"
     "$ENV/bin/x86_64-conda-linux-gnu-g++" -std=c++20 -fPIC -O2 -D_YOSYS_ '-DYOSYS_VER="0.70+186"' -DYOSYS_MAJOR=0 \
-        -DYOSYS_MINOR=70 -DYOSYS_COMMIT=186 -I"$PREFIX/opt/oss-cad-suite/share/yosys/include" "$@" -shared -o "$out"
+        -DYOSYS_MINOR=70 -DYOSYS_COMMIT=186 -I"$PREFIX/opt/oss-cad-suite/share/yosys/include" "$@" -shared -o "$tmp" &&
+        mv -f "$tmp" "$out" || { rm -f "$tmp"; return 1; }
 }
 
 build_yosys_plugins() {
@@ -494,7 +542,8 @@ build_yosys_plugins() {
     plugin_cxx "$PLUGINS/xilinx_dsp_qor.so" -I"$gen" "$gen/xilinx_dsp_qor.cc"
     plugin_cxx "$PLUGINS/xilinx_asyncreg.so" "$gen/xilinx_asyncreg.cc"
     plugin_cxx "$PLUGINS/clkbufmap_gapfix.so" "$gen/clkbufmap_gapfix.cc"
-    echo "clkbufmap_gapfix.so names its cells as the stock clkbufmap pass" > "$PLUGINS/clkbufmap_gapfix.stock-names"
+    echo "clkbufmap_gapfix.so names its cells as the stock clkbufmap pass" > "$PLUGINS/.ofx-tmp.$$.stock-names"
+    mv -f "$PLUGINS/.ofx-tmp.$$.stock-names" "$PLUGINS/clkbufmap_gapfix.stock-names"
     for p in xilinx_dsp_qor xilinx_asyncreg clkbufmap_gapfix xilinx_dsp_init; do
         "$PREFIX/opt/oss-cad-suite/bin/yosys" -m "$PLUGINS/$p.so" -q -p "help $p" > /dev/null
         echo "plugin $p: $(sha256sum "$PLUGINS/$p.so" | cut -d' ' -f1)"
@@ -506,13 +555,34 @@ yosys_plugins() {
     local src="$CACHE/work/yosys-$VARIANT" key
     patched_tree yosys "$PATCHES/yosys" "$src"
     key="$(toml oss-cad-suite sha256) $(toml yosys rev) $(cat "$PATCHES"/yosys/[0-9]*.patch | sha256sum | cut -d' ' -f1) stock-names $(cat "$PATCHES"/yosys-dsp-init/[0-9]*.patch | sha256sum | cut -d' ' -f1)"
-    if stamp_ok yosys-plugins "$key" && [ -f "$PLUGINS/xilinx_dsp_qor.so" ] && [ -f "$PLUGINS/xilinx_dsp_init.so" ]; then
+    if stamp_ok yosys-plugins "$key$(plugin_shas)"; then
         echo "[cached] $PLUGINS"
-        return
+    else
+        [ "$DRY_RUN" = 1 ] || rm -f "$PLUGINS"/*.default-safe
+        logged yosys-plugins env -u LDFLAGS ENV="$ENV" PREFIX="$PREFIX" PLUGINS="$PLUGINS" PATCHES_DSPINIT="$PATCHES/yosys-dsp-init" bash -c \
+            "$(declare -f plugin_cxx build_yosys_plugins); set -e; build_yosys_plugins '$src' '$CACHE/build/yosys-plugins'"
+        stamp_set yosys-plugins "$key$(plugin_shas)"
     fi
-    logged yosys-plugins env -u LDFLAGS ENV="$ENV" PREFIX="$PREFIX" PLUGINS="$PLUGINS" PATCHES_DSPINIT="$PATCHES/yosys-dsp-init" bash -c \
-        "$(declare -f plugin_cxx build_yosys_plugins); set -e; build_yosys_plugins '$src' '$CACHE/build/yosys-plugins'"
-    stamp_set yosys-plugins "$key"
+    plugin_markers
+}
+
+plugin_shas() {
+    local p
+    for p in xilinx_dsp_qor xilinx_dsp_init xilinx_asyncreg clkbufmap_gapfix; do
+        printf ' %s=%s' "$p.so" "$(sha256sum "$PLUGINS/$p.so" 2> /dev/null | cut -d' ' -f1)"
+    done
+}
+
+plugin_markers() {
+    [ "$DRY_RUN" = 1 ] && { echo "[dry] write $PLUGINS/xilinx_dsp_qor.default-safe, $PLUGINS/xilinx_dsp_init.default-safe"; return; }
+    [ -f "$PLUGINS/xilinx_dsp_qor.so" ] && [ -f "$PLUGINS/xilinx_dsp_init.so" ] || die "plugin_markers: a DSP plugin is missing in $PLUGINS"
+    { echo "$(sha256sum "$PLUGINS/xilinx_dsp_qor.so" | cut -d' ' -f1)  xilinx_dsp_qor.so"
+      echo "# carries install/patches/yosys 0004-0008 (dsp-init, -pipeline guards, pre-adder, clock edge, cascade gate)"
+    } | put_text "$PLUGINS/xilinx_dsp_qor.default-safe"
+    { echo "$(sha256sum "$PLUGINS/xilinx_dsp_init.so" | cut -d' ' -f1)  xilinx_dsp_init.so"
+      echo "# carries install/patches/yosys-dsp-init 0001-0003 (dsp-init, pre-adder, clock edge)"
+    } | put_text "$PLUGINS/xilinx_dsp_init.default-safe"
+    echo "markers: $(head -c 16 "$PLUGINS/xilinx_dsp_qor.default-safe")... xilinx_dsp_qor.so, $(head -c 16 "$PLUGINS/xilinx_dsp_init.default-safe")... xilinx_dsp_init.so"
 }
 
 gen_chipdb() {
@@ -532,7 +602,10 @@ gen_chipdb() {
     logged "$name-gen" env PYTHONDONTWRITEBYTECODE=1 "$ENV/bin/python3" \
         "$src/himbaechel/uarch/xilinx/gen/xilinx_gen.py" --xray "$CACHE/src/prjxray-db/$fam" --device "$dev" \
         --metadata "$meta/$fam" --bba "$out/$name.bba" "$@"
-    logged "$name-bbasm" "$PREFIX/bin/bbasm" --le "$out/$name.bba" "$bin"
+    local tmpbin
+    tmpbin="$(tmp_of "$bin")"
+    logged "$name-bbasm" "$PREFIX/bin/bbasm" --le "$out/$name.bba" "$tmpbin"
+    run mv -f "$tmpbin" "$bin"
     [ "$DRY_RUN" = 1 ] && return 1
     rm -f "$out/$name.bba"
     stamp_set "$name" "$key $(sha256sum "$bin" | cut -d' ' -f1)"
@@ -558,7 +631,7 @@ step_chipdb() {
     for dev in $DEVICES; do
         local bin="$CHIPDB_DIR/chipdb-$dev.bin"
         if gen_chipdb "$dev" "$bin" "chipdb-$dev" "$pristine"; then
-            check_chipdb "$bin" chipdb-sha256 "$dev" "openXC7 nightly upstream-2026-11-04"
+            check_chipdb "$bin" chipdb-sha256 "$dev" "the reference stock chipdb (nightly generator + CARRY4 DI arcs)"
         fi
         grep -q "^$(family_of "$dev") " "$PATCHES/nextpnr-xilinx-meta/SERIES" || continue
         bin="$CHIPDB_DIR/ofx/chipdb-$dev.bin"
@@ -573,8 +646,10 @@ step_chipdb() {
         fi
         local rt="$PATCHES/chipdb/route-timing-$dev.json" pd="$PATCHES/chipdb/lut-pin-delay-$dev.txt"
         [ -f "$rt" ] && [ -f "$pd" ] || continue
+        local tct="$PATCHES/chipdb/cell-timing-tuned-$dev.json"
+        [ -f "$tct" ] || tct="$cal"
         bin="$CHIPDB_DIR/tuned/chipdb-$dev.bin"
-        if gen_chipdb "$dev" "$bin" "chipdb-$dev-tuned" "$meta" --cell-timing "$cal" --route-timing "$rt" \
+        if gen_chipdb "$dev" "$bin" "chipdb-$dev-tuned" "$meta" --cell-timing "$tct" --route-timing "$rt" \
             --lut-a6-perm --lut-pin-delay "$(tr -d ' \n' < "$pd")"; then
             check_chipdb "$bin" chipdb-sha256-tuned "$dev" "the reference tuned chipdb"
         fi
@@ -587,12 +662,12 @@ step_envsh() {
     local ocs=""
     [ "$YOSYS" = oss-cad-suite ] && ocs='$OFX_PREFIX/opt/oss-cad-suite/bin:'
     [ "$YOSYS" = source ] && ocs='$OFX_PREFIX/opt/yosys/bin:'
-    cat > "$PREFIX/env.sh" <<EOF
+    put_text "$PREFIX/env.sh" <<EOF
 export OFX_PREFIX="$PREFIX"
 export PATH="\$OFX_PREFIX/bin:${ocs}\$PATH:\$OFX_PREFIX/py3bin"
 EOF
     mkdir -p "$PREFIX/share/ofx"
-    cat > "$PREFIX/share/ofx/openxc7-BUILD-INFO.json" <<EOF
+    put_text "$PREFIX/share/ofx/openxc7-BUILD-INFO.json" <<EOF
 {
   "package-name": "open-dfx-xc7 ofx toolchain",
   "release-tag": "ofx-$(toml nextpnr rev | cut -c1-8)-$(cat "$PATCHES"/nextpnr/[0-9]*.patch | sha256sum | cut -c1-8)",
@@ -615,9 +690,9 @@ EOF
   "ofx-release": "$RELEASE"
 }
 EOF
-    cp "$SOURCES" "$PREFIX/share/ofx/sources.toml"
-    cp -r "$PATCHES" "$PREFIX/share/ofx/"
-    echo "$RELEASE" > "$PREFIX/share/ofx/VERSION"
+    put_file "$SOURCES" "$PREFIX/share/ofx/sources.toml" 644
+    put_dir "$PATCHES" "$PREFIX/share/ofx/$(basename "$PATCHES")"
+    echo "$RELEASE" | put_text "$PREFIX/share/ofx/VERSION"
     echo "   source $PREFIX/env.sh"
 }
 

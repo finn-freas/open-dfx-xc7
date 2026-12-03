@@ -14,6 +14,7 @@ SRC="$ROOT/build/qor/place/xsrc"
 echo "[$([ $DRY_RUN = 1 ] && echo dry || echo run)] vivado build_xtime.tcl on $# source(s): $*"
 [ $DRY_RUN = 1 ] && exit 0
 source "$ROOT/vivado/vivado_slot.sh"
+source "$ROOT/flow/tcl_stage.sh"
 win_avail_mb() { timeout 30 powershell.exe -NoProfile -Command "[int](Get-Counter '\\Memory\\Available MBytes').CounterSamples.CookedValue" 2>/dev/null < /dev/null | tr -d '\r'; }
 SLOT1_MIN=${SLOT1_MIN:-6}
 slot1_ok() {
@@ -28,15 +29,16 @@ slot1_ok() {
 trap 'exit 143' INT TERM
 mkdir -p "$WIN_WORK/src" "$OUT"
 cp "$ROOT/vivado/build_xtime.tcl" "$WIN_WORK/run.tcl"
-cp "$ROOT/vivado/build_rte.tcl" "$WIN_WORK/run_rte.tcl"
 mkdir -p "$EXACT_OUT"
 for n in "$@"; do
   if [ "${n%_exact}" != "$n" ]; then
-    o="$EXACT_OUT"; s="$EXACT_SRC"; tcl="$WIN_WORK/run_rte.tcl"
+    o="$EXACT_OUT"; s="$EXACT_SRC"
     [ -f "$o/$n/status.txt" ] && continue
     [ -f "$o/../exact_sa/$n/status.txt" ] && continue
     [ -d "$s/$n" ] || { echo "no source $n"; continue; }
     touch "$s/$n/dump.flag"
+    T=$(tcl_run_dir "$o" "$n") && tcl_stage "$T" "$ROOT/vivado/build_rte.tcl" "$ROOT/vivado/mux_group.tcl" || { echo "tcl_stage failed for $n"; continue; }
+    tcl="$T/build_rte.tcl"
   else
     o="$OUT"; s="$WIN_WORK/src"; tcl="$WIN_WORK/run.tcl"
     [ -f "$OUT/$n/status.txt" ] && continue

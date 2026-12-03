@@ -1,0 +1,224 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Finn Freas <finn.freas@gmail.com>
+Date: Tue, 24 Nov 2026 16:50:27 -0500
+Subject: [PATCH] timing: hold relationship of related clocks when one period
+ divides the other; set_multicycle_path -setup without -hold warns (NOT SIGNED
+ OFF)
+
+Squash of these commits (build/rel56 rehearsal, source branch batch55r / dfxfix54):
+- 58039023 timing: hold relationship of two related clocks from the setup edge pair alone where one period divides the other
+- 82cc18f2 xilinx: set_multicycle_path -setup N without -hold N-1: warning, and its clock pairs say NOT SIGNED OFF
+---
+ common/kernel/timing.cc               | 48 ++++++++++++++++++++++-----
+ himbaechel/uarch/xilinx/hold_model.cc | 31 +++++++++++++++++
+ himbaechel/uarch/xilinx/xdc.cc        | 45 ++++++++++++++++++++++++-
+ 3 files changed, 115 insertions(+), 9 deletions(-)
+
+diff --git a/common/kernel/timing.cc b/common/kernel/timing.cc
+index a17227a9..eaf90aaa 100644
+--- a/common/kernel/timing.cc
++++ b/common/kernel/timing.cc
+@@ -105,10 +105,16 @@ static bool clock_setup_relationship(const Context *ctx, IdString launch, ClockE
+     return true;
+ }
+ 
+-
+-
++
++
++
++
++
++
++
++
+ static bool clock_hold_relationship(const Context *ctx, IdString launch, ClockEdge launch_edge, IdString capture,
+-                                    ClockEdge capture_edge, delay_t &relationship)
++                                    ClockEdge capture_edge, delay_t &relationship, bool *exact = nullptr)
+ {
+     const ClockConstraint *lc = clock_constraint(ctx, launch), *cc = clock_constraint(ctx, capture);
+     if (lc == nullptr || cc == nullptr || launch == capture || is_false_clock_pair(ctx, launch, capture))
+@@ -129,13 +135,24 @@ static bool clock_hold_relationship(const Context *ctx, IdString launch, ClockEd
+     auto floor_div = [](int64_t a, int64_t b) { return a >= 0 ? a / b : -((-a + b - 1) / b); };
+     int64_t l0 = first_edge(lc, launch_edge), c0 = first_edge(cc, capture_edge);
+     int64_t span = lp / std::gcd(lp, cp) * cp;
+-    int64_t worst = std::numeric_limits<int64_t>::lowest();
++    const bool whole_multiple = lp % cp == 0 || cp % lp == 0;
++    if (exact != nullptr)
++        *exact = whole_multiple;
++    int64_t best_setup = std::numeric_limits<int64_t>::max();
++    int64_t from_setup_pair = std::numeric_limits<int64_t>::lowest(), every_edge = from_setup_pair;
+     for (int64_t k = 0; k < 1000 && k * lp < span; k++) {
+         int64_t launch_at = l0 + k * lp;
+         int64_t setup_capture = c0 + (floor_div(launch_at - c0, cp) + 1) * cp;
+-        worst = std::max(worst, std::max(setup_capture - cp - launch_at, setup_capture - (launch_at + lp)));
+-    }
+-    relationship = ctx->getDelayFromNS(worst / 1000.0);
++        const int64_t setup = setup_capture - launch_at;
++        const int64_t hold = std::max(setup_capture - cp - launch_at, setup_capture - (launch_at + lp));
++        every_edge = std::max(every_edge, hold);
++        if (setup < best_setup) {
++            best_setup = setup;
++            from_setup_pair = hold;
++        } else if (setup == best_setup)
++            from_setup_pair = std::max(from_setup_pair, hold);
++    }
++    relationship = ctx->getDelayFromNS((whole_multiple ? from_setup_pair : every_edge) / 1000.0);
+     return true;
+ }
+ 
+@@ -1981,9 +1998,24 @@ void TimingAnalyser::assign_pair_exceptions()
+             dp.has_hold_relationship = true;
+         } else {
+             delay_t relationship;
+-            if (clock_hold_relationship(ctx, launch.clock, launch.edge, capture.clock, capture.edge, relationship)) {
++            bool exact = true;
++            if (clock_hold_relationship(ctx, launch.clock, launch.edge, capture.clock, capture.edge, relationship,
++                                        &exact)) {
+                 dp.hold_relationship = relationship;
+                 dp.has_hold_relationship = true;
++                if (!exact) {
++
++                    const auto pair = std::make_pair(launch.clock, capture.clock);
++                    timing_unsigned_clock_pairs.insert(pair);
++                    static pool<std::pair<IdString, IdString>> told;
++                    if (told.insert(pair).second)
++                        log_info("hold relationship of clocks '%s' -> '%s' (periods %.3f / %.3f ns, neither a whole "
++                                 "multiple of the other): the largest hold check over every launch edge is taken "
++                                 "(%.3f ns, not below Vivado's), and the pair says NOT SIGNED OFF\n",
++                                 launch.clock.c_str(ctx), capture.clock.c_str(ctx),
++                                 ctx->getDelayNS(lc->period.minDelay()), ctx->getDelayNS(cc->period.minDelay()),
++                                 ctx->getDelayNS(relationship));
++                }
+             }
+         }
+         bool datapath_only = false;
+diff --git a/himbaechel/uarch/xilinx/hold_model.cc b/himbaechel/uarch/xilinx/hold_model.cc
+index 61c5d0a5..d9c52410 100644
+--- a/himbaechel/uarch/xilinx/hold_model.cc
++++ b/himbaechel/uarch/xilinx/hold_model.cc
+@@ -1227,6 +1227,37 @@ void XilinxImpl::find_derived_clock_crossings()
+     derived_crossings.clear();
+     buffer_crossings.clear();
+     crossing_kinds.clear();
++    {
++
++
++        std::vector<IdString> clocks;
++        for (auto &np : ctx->nets)
++            if (np.second->clkconstr != nullptr)
++                clocks.push_back(np.first);
++        const IdString key = ctx->id("NEXTPNR_MCP_HOLD_UNSIGNED");
++        int marked = 0;
++        for (auto &cp : ctx->cells) {
++            auto a = cp.second->attrs.find(key);
++            if (a == cp.second->attrs.end())
++                continue;
++            const bool is_to = a->second.as_string() == "to";
++            for (auto &port : cp.second->ports) {
++                int n = 0;
++                const TimingPortClass cls = ctx->getPortTimingClass(cp.second.get(), port.first, n);
++                if (n == 0 || (is_to ? cls != TMG_REGISTER_INPUT : cls != TMG_REGISTER_OUTPUT))
++                    continue;
++                const NetInfo *clk =
++                        cp.second->getPort(ctx->getPortClockingInfo(cp.second.get(), port.first, 0).clock_port);
++                if (clk == nullptr)
++                    continue;
++                for (IdString other : clocks)
++                    timing_unsigned_clock_pairs.insert(is_to ? std::make_pair(other, clk->name)
++                                                             : std::make_pair(clk->name, other));
++                marked++;
++            }
++        }
++        (void)marked;
++    }
+     ClockCone cone(ctx);
+     std::map<const NetInfo *, ClockPath> paths;
+     auto path_of = [&](const NetInfo *k) -> const ClockPath & {
+diff --git a/himbaechel/uarch/xilinx/xdc.cc b/himbaechel/uarch/xilinx/xdc.cc
+index c76d732c..83b1335c 100644
+--- a/himbaechel/uarch/xilinx/xdc.cc
++++ b/himbaechel/uarch/xilinx/xdc.cc
+@@ -910,6 +910,14 @@ void XilinxImpl::parse_xdc(const std::string &filename)
+         return nets;
+     };
+ 
++
++
++    struct McpLines
++    {
++        int setup = 0, hold = -1, lineno = 0;
++        std::vector<IdString> to_cells, from_cells;
++    };
++    std::map<std::string, McpLines> mcp_lines;
+     while (std::getline(in, line)) {
+         ++lineno;
+         // Trim comments, from # until end of the line
+@@ -1786,8 +1794,13 @@ void XilinxImpl::parse_xdc(const std::string &filename)
+                     goto nextline;
+                 }
+             }
++            std::string mcp_key = from_sel + "|";
++            for (const auto &t : through_sel)
++                mcp_key += t + ",";
++            mcp_key += "|" + to_sel;
+             if (is_hold) {
+                 log_info("set_multicycle_path -hold: hold stays checked on the launch edge (on line %d)\n", lineno);
++                mcp_lines[mcp_key].hold = cycles;
+                 goto nextline;
+             }
+             const bool to_names_ports = to_sel.compare(0, 10, "[get_ports") == 0;
+@@ -1801,8 +1814,14 @@ void XilinxImpl::parse_xdc(const std::string &filename)
+                 pe.ex.setup_cycles = cycles;
+                 pe.ex.name = stringf("set_multicycle_path %d (line %d)", cycles, lineno);
+                 pe.lineno = lineno;
+-                if (add_path_exception(pe, from_sel, through_sel, to_sel))
++                if (add_path_exception(pe, from_sel, through_sel, to_sel)) {
+                     xdc_path_exceptions.push_back(pe);
++                    McpLines &m = mcp_lines[mcp_key];
++                    m.setup = cycles;
++                    m.lineno = lineno;
++                    m.to_cells = pe.to_cells;
++                    m.from_cells = pe.to_cells.empty() ? pe.from_cells : std::vector<IdString>{};
++                }
+                 goto nextline;
+             }
+             const bool is_incomplete = cycles < 1 || to_sel.empty();
+@@ -1818,6 +1837,12 @@ void XilinxImpl::parse_xdc(const std::string &filename)
+             for (CellInfo *cell : to_cells)
+                 if (tagged.insert(cell->name).second)
+                     cell->attrs[id_NEXTPNR_MCP_SETUP] = std::to_string(cycles);
++            if (!tagged.empty()) {
++                McpLines &m = mcp_lines[mcp_key];
++                m.setup = cycles;
++                m.lineno = lineno;
++                m.to_cells.assign(tagged.begin(), tagged.end());
++            }
+             if (tagged.empty())
+                 log_warning("set_multicycle_path: the -to list matches no cells (on line %d)\n", lineno);
+             else
+@@ -2009,6 +2034,24 @@ void XilinxImpl::parse_xdc(const std::string &filename)
+         log_nonfatal_error("unexpected end of XDC file\n");
+         num_errors++;
+     }
++
++
++    for (const auto &e : mcp_lines) {
++        const McpLines &m = e.second;
++        if (m.setup <= 1 || m.hold >= m.setup - 1)
++            continue;
++        log_warning("set_multicycle_path %d -setup (on line %d) has no -hold %d on the same paths: Vivado then moves "
++                    "the hold check %d period(s) later too (a stricter hold requirement), while nextpnr keeps hold on "
++                    "the launch edge, so hold on these paths is NOT SIGNED OFF; add 'set_multicycle_path %d -hold "
++                    "-end' with the same -from / -through / -to\n",
++                    m.setup, m.lineno, m.setup - 1, m.setup - 1 - std::max(m.hold, 0), m.setup - 1);
++        for (IdString n : m.to_cells)
++            if (ctx->cells.count(n))
++                ctx->cells.at(n)->attrs[ctx->id("NEXTPNR_MCP_HOLD_UNSIGNED")] = std::string("to");
++        for (IdString n : m.from_cells)
++            if (ctx->cells.count(n))
++                ctx->cells.at(n)->attrs[ctx->id("NEXTPNR_MCP_HOLD_UNSIGNED")] = std::string("from");
++    }
+     bool report_missing_targets = missing_targets > 0 && ctx->verbose;
+     if (report_missing_targets)
+         log_info("%d XDC constraint target(s) reference ports or nets that are not in this design and were "

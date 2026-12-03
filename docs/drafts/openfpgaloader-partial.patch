@@ -12,7 +12,6 @@ after the data load. The final IR capture / STAT readout is kept.
 
 Local draft, untested on hardware.
 
-Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
  src/main.cpp   |  9 +++++++--
  src/xilinx.cpp | 49 ++++++++++++++++++++++++++++++++++++-------------

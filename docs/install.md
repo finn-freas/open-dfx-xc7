@@ -11,10 +11,10 @@ What you get in the prefix:
 | `nextpnr-himbaechel` (`nextpnr-xilinx` is a link to it), `bbasm` | openXC7/nextpnr `ce3f7c18` + 27 local patches (`install/patches/nextpnr/`) | xilinx uarch only, no device built in |
 | `fasm2frames`, `bit2fasm`, `xc7frames2bit`, `bitread`, `xc7patch` | openXC7/prjxray `a5589d51`, openXC7/fasm `2f57ccb1` | python tools run with the prefix's own Python 3.12 |
 | prjxray-db | openXC7/prjxray-db `a8b09269` + 5 additions (`install/patches/prjxray-db/`, artix7 only) | only the families needed for the chosen devices |
-| `chipdb-<device>.bin` | generated from the above with nextpnr's `xilinx_gen.py` + `bbasm` | checked against the openXC7 nightly's sha256 (identical) |
+| `chipdb-<device>.bin` | generated from the above with nextpnr's `xilinx_gen.py` + `bbasm` | the openXC7 nightly's chipdb plus the CARRY4 DI -> O/CO timing arcs (patch 0040); checked against `[chipdb-sha256]`. Without 0040 the generator gives the nightly's sha256 (`release_regress.sh`, stage noop) |
 | `ofx/chipdb-<device>.bin` (artix7 dies) | the same with nextpnr-xilinx-meta + `site_type_XADC.json` (`install/patches/nextpnr-xilinx-meta/`) | has the XADC bel; used by `ofx build` when the netlist has an XADC |
 | `cal/chipdb-xc7a50t.bin` | the `ofx/` chipdb made with `--cell-timing install/patches/chipdb/cell-timing-xc7a50t.json` | LUT/FF timing measured against Vivado (xc7a35t-1); used by `ofx build` with `cell_timing = "auto"` (opt-in) for xc7a35t*-1 parts |
-| `share/ofx/yosys-plugins/` | `xilinx_dsp_qor.so`, `xilinx_asyncreg.so`, `clkbufmap_gapfix.so` from yosys `3718f7f13` + 3 patches (`install/patches/yosys/`), built against the oss-cad-suite headers | loaded by `ofx build` (see "yosys: plugins, not a rebuilt binary") |
+| `share/ofx/yosys-plugins/` | `xilinx_dsp_qor.so`, `xilinx_asyncreg.so`, `clkbufmap_gapfix.so` from yosys `3718f7f13` + 7 patches (`install/patches/yosys/`), `xilinx_dsp_init.so` from the unpatched `xilinx_dsp` + `install/patches/yosys-dsp-init/` (3 patches), built against the oss-cad-suite headers; `xilinx_dsp_qor.default-safe` / `xilinx_dsp_init.default-safe` hold the sha256 of the fixed qor / init plugin | loaded by `ofx build` (see "yosys: plugins, not a rebuilt binary") |
 | `byteman` | FPGA-Research/byteman `24752871` | |
 | `openFPGALoader` | trabucayre/openFPGALoader v1.2.0 + `--partial` (`install/patches/openfpgaloader/`) | |
 | `yosys` (+ iverilog, sby, ...) | YosysHQ oss-cad-suite 2026-10-21 release | see "Why oss-cad-suite" |
@@ -70,7 +70,8 @@ The scripts in `flow/` look for their tools under `toolchain/` of the checkout, 
 its nextpnr variants under `build/nextpnr-build/<variant>/`. `install/link_repo.sh --run` creates those paths
 as symbolic links into the prefix (`toolchain/openxc7`, `toolchain/oss-cad-suite`,
 `toolchain/openxc7-BUILD-INFO.json`, `toolchain/byteman-build/byteman`, and
-`build/nextpnr-build/{stock,router,router_nokeepout,pblock,replay,rtkeep,partpin,partpin2}/nextpnr-himbaechel`).
+`build/nextpnr-build/{stock,router,router_nokeepout,pblock,replay,rtkeep,partpin,partpin2,partpin3,rkcrit,pp3hb28}/nextpnr-himbaechel`;
+`pp3hb28` is the variant of `[dfx] timed = true`).
 It never replaces an existing file or a link that points elsewhere.
 
 ### Why oss-cad-suite for yosys
@@ -92,7 +93,23 @@ The three yosys drafts (`xilinx-dsp-pipeline`, `xilinx-asyncreg`, `clkbufmap-kee
 three plugins against the oss-cad-suite headers, with the prefix's conda g++ 14.4, into
 `<prefix>/share/ofx/yosys-plugins/`: `xilinx_dsp_qor.so` (the patched `xilinx_dsp`, pass renamed, with the patched
 pmgen matchers), `xilinx_asyncreg.so` (the new pass), `clkbufmap_gapfix.so` (the patched `clkbufmap`, pass
-renamed). Why plugins and not a yosys built from source with the patches:
+renamed).
+
+Since the synthesis correctness release (docs/wip/synth-release.md) `install/patches/yosys/` has 7 patches, TREE
+`277985f1`: 0004 the dsp-init fix in the qor source, 0005 two guards on the `-pipeline` register move (no constant 1
+leaf, no PREG packing into an inverted-clock DSP), 0006 the pre-adder is taken only when its AD register has no other
+sink (it was removed under a register that still needed it: undriven B input, wrong product), 0007 an absorbed register
+must capture on the DSP's edge (`IS_CLK_INVERTED`). The default path's `xilinx_dsp_init.so` (stock `xilinx_dsp` +
+`install/patches/yosys-dsp-init/`, compiled as `xilinx_dsp.cc` so its names equal the stock pass's) gets the same two
+fixes as `yosys-dsp-init/0002` (pre-adder) and `0003` (clock edge). Neither touches `xilinx_dsp.cc` (0001's edits there
+are line-neutral), and the `xilinx_dsp_cascade.pmg` edit keeps its index-time `select` line, so no `NEW_ID` line of
+the generated matchers moves (checked on the generated `_pm.h` files). install.sh writes
+`xilinx_dsp_qor.default-safe` and `xilinx_dsp_init.default-safe` next to the plugins, each starting with the sha256
+of its plugin file (also on a cached install step, from the plugins the stamp vouches for). `ofx build` refuses
+`dsp_pipeline = true` unless `xilinx_dsp_qor.so` matches its marker, and prints a WARNING line when the default
+path's `xilinx_dsp_init.so` has no marker (an install before the fixes) or does not match it.
+
+Why plugins and not a yosys built from source with the patches:
 
 - The plugins leave the yosys binary identical to the one every recorded result was made with, so every flow
   script that does not load them gives the same netlist as before. A source build is another binary (another
@@ -153,6 +170,52 @@ are in `install/patches/messages/`.
 | 0030 | xilinx: LDCE and LDPE latches (after 0.1) | `nextpnr-latch.patch` |
 | 0031 | xilinx: -o carry-di-bypass, carry DI through the slice X pin (opt-in in nextpnr; on in ofx, after 0.1) | `nextpnr-carry-di-bypass.patch` (the carry part of `nextpnr-packing-dpl.patch`) |
 | 0032 | xilinx: a LUT-RAM or SRL only in slice 0 of a CLBLM tile (fixes agent; regression flow/slicem_check.sh, after 0.1) | `nextpnr-slicem-slice0.patch` |
+| 0033 | placer: calibrated delay model and anchored start for the static placer | `nextpnr-combo-stack.patch` layer 1 (`nextpnr-placer-delay-cal.patch`) |
+| 0034 | placer: per-group target density, RAM assignment | `nextpnr-combo-stack.patch` layer 2 (`nextpnr-placer-density.patch` without its dpl hunk) |
+| 0035 | xilinx: -o lut-a6-perm and -o lut6-first | `nextpnr-combo-stack.patch` layer 3 (`nextpnr-lut-a6-perm.patch`) |
+| 0036 | xilinx: -o sa-refine, timing-driven annealing after legalisation | `nextpnr-combo-stack.patch` layer 4 (`nextpnr-placer-sa-refine.patch`) |
+| 0037 | xilinx: gen --route-timing FILE, additive pip delays per wire class | `nextpnr-route-timing-cal.patch` |
+| 0038 | xilinx: gen --lut-a6-perm and --lut-pin-delay | `nextpnr-lut-a6-perm-gen.patch` |
+| 0039 | placer_static: place clusters pinned in part by -o preplaced (static placer with partition pins) | `nextpnr-static-preplaced.patch` |
+| 0040 | xilinx: gen imports the CARRY4 DI -> O/CO timing arcs (every generated chipdb changes) | `nextpnr-carry-di-arcs.patch` |
+| 0041 | xilinx: A6 permutation pip closed in routing-contained pblocks (DFX anchor flow with -o lut-a6-perm) | `nextpnr-a6perm-pblock.patch` |
+| 0042 | xilinx: timing: clocks on pins, redefined clocks, forwarded clocks, Vivado names, port exceptions (XDC forms that were ignored or mis-timed; no chipdb change) | `nextpnr-xdc5-constraints.patch` |
+| 0043 | xilinx: timing: cells with an inverted clock launch and capture on the falling edge (flip-flops, LUT RAM / SRL write clock, block RAM, DSP48E1; an INV on a flip-flop's clock is folded into the register; no chipdb change) | `nextpnr-negedge-ff-timing.patch` |
+| 0044 | xilinx: sa-refine critical-cell re-placement (`crp=ROUNDS`; off unless the key is given; `ofx` turns it on with `crit_replace`, docs/ofx.md; no chipdb change) | the crp part of `nextpnr-carry-macro.patch` (without its global-placer `hifo-pull` and the crp diagnostics / chain / group modes) |
+| 0045 | xilinx: timer calibration against Vivado: routed delay of LUT inputs after fixup_routing (SDF and post-route reports), `-o system-jitter=NS` (default 0.050 = Vivado's default system jitter, 35 ps clock uncertainty), `-o arc-dump=FILE`, generator site-pip class `SITE_CARRY` and `--lut-pin-delay` down to -20. With it the TUNED chipdb's inputs change (cal2: `route-timing-xc7a50t.json`, `lut-pin-delay-xc7a50t.txt`, new `cell-timing-tuned-xc7a50t.json`); stock, ofx and cal chipdbs are byte-identical to before | `nextpnr-timer-cal2.patch` (docs/wip/timer-accuracy.md, docs/wip/cal2-qor.md, docs/wip/cal2-release.md) |
+| 0046 | xilinx: critical-bel repair after placement (`-o crit-bel-repair[=THR[,RULES[,RADIUS]]]`, default 0,7,6; off unless given; `ofx` turns it on with `crit_bel_repair`, only together with `crit_replace`, docs/ofx.md). After sa-refine / crp and before lut6-first, cells with setup slack below THR on the placement estimate leave the secondary positions of a slice (a LUT off the 5LUT and off a physical LUT shared with another cluster, a flip-flop off the x5FF), by moving to the primary bel, swapping halves or moving the less critical cell up to RADIUS tiles; the rules then stay part of the tile's validity. Pblock members, fixed, pseudo, LUT RAM / SRL cells do not move; nothing runs with `-o preplaced` / `-o prerouted`; no chipdb change | the post-placement repair of `nextpnr-lut-pairing.patch` (`lut-pair-crit=0,39`), without its pre-placement rules, relative threshold, slice-fill and sa-refine xMUX parts (docs/wip/pcr-adopt.md, docs/wip/release-0046.md) |
+| 0047 | router2: post-route critical re-route (`--router2-opt critReroute=ROUNDS`, off unless given; `ofx` turns it on with `crit_reroute`, docs/ofx.md; new general option `--router2-opt KEY=VALUE` sets any router2 setting). Once routing is legal, per round the worst 5 % of the timed sink pins (at most 400) are ripped up one at a time and routed again for minimum delay over free wires or the net's own tree; a re-route is kept only when its estimated delay drops by more than `critRerouteKeepGain` (default 0), nothing else moves, and the whole pass is undone if the worst slack ends worse. Deterministic bounds: search box of source / sink + 3 tiles widened to the old route, exact A* lower bound from a 256-wire backward search, 3 M search steps per pass; with `critRerouteNoSplit` (default on) a 6LUT output never newly leaves through both its pins. Clock, constant, pre-routed, region-contained and partition-pin arcs are never re-routed. xilinx: `-o reroute-outmux-delay=PS` (default 40), the extra delay the pass charges the xOUTMUX.O6 exit; no chipdb change | `nextpnr-router-reroute.patch` (bounded form, docs/wip/router-reroute-adopt.md) with the keep threshold added and the `outmuxMain` experiment removed (docs/wip/release-0047.md) |
+| 0048 | placer_static: the Ooura FFT tables are built once, on one thread, at the end of `prepare_density_bins`, before `update_gradients` runs `run_fft` for the cell groups in parallel; before, the first transform built them lazily and stored `ip[0]` / `ip[1]` before filling them, so a group could transform with a partly written table and the placement could differ between runs (about 1 % of hft_tick runs under load; ThreadSanitizer: races only in oourafft before, none after). A run that did not hit the race is unchanged; no chipdb change | `nextpnr-placer-static-fft-init.patch` (docs/wip/dfx-reroute-determinism.md, docs/wip/release-0048.md) |
+| 0049 | xilinx: `-o sa-refine` keys `time` (default 900 s) and `crptime` (default 300 s) no longer stop the annealing / the critical-cell re-placement: past the old value one warning line is logged and the run goes on, so a result no longer depends on the machine's speed or load. Both loops stay bounded by counts (`temps` and the cooling / quiet-temperature stops; `crp` rounds x `crpn` cells); the keys still parse. Runs that never reached a limit (every measured one: SA at most 260 s, crp at most 145 s in 2082 bench logs) are unchanged; no chipdb change | review finding M1 (build/review_dfxrr2/REPORT.md, docs/wip/release-0048.md) |
+| 0050 | xilinx: opt-in hold model and hold fix, all off unless given (`ofx` turns the first two on with `hold_fix`, docs/ofx.md). `-o hold-model[=FILE]`: hold timed as Vivado's fast-corner check on one BUFG of the xc7a50t die (xc7a35t is the same die): a fitted lower bound of each data route per sink class, the clock skew between clock regions per capture kind, Vivado's hold times, every startpoint within 4 cells; a check it cannot bound (another die, a non-BUFG or second clock net, an input-port path) is reported as a violation ("hold not modelled for ...") and never fixed. `-o hold-fix` under the model: a routing detour or a LUT1 feed-through on the short path's arc with the most setup slack (none that would come within 50 ps of the WNS); no fix in partitioned builds; closing lines with the setup WNS before / after and the verdict `Hold-fix verdict: N hold violation(s) remain.`; N > 0 fails the run (`Hold/min time violation: N remain after hold-fix`, a warning with `--timing-allow-fail`), also without the model. `-o hold-report=FILE[,MARGIN]`, two more `-o arc-dump` columns: diagnostics. With the options off placement, routing, FASM and reports are 0049's; no chipdb change | branch `hold` of build/hold/nextpnr (f51d3093..c8aed31b) squashed (docs/wip/hold-release.md, docs/wip/release-0050.md) |
+| 0051 | xilinx: hold model refit, still opt-in (nothing changes without `-o hold-model`; `ofx` `hold_fix` as for 0050). Built-in table recalibrated on faithful imports of fixed and release bench builds: clock skew within one slice / tile / clock column, a per-region clock-leaf bound for the measured clock buffer (any other clock buffer keeps the 0050 table), route lower bound refitted with a long-arc line and a DSP class, hold values per FF D source, BRAM write mode (WRITE_FIRST / NO_CHANGE data-in 308 ps), DSP A / B; RAMB36 ADDRARDADDRU14 timed as its partner half. Guard band `-o hold-guard=PS` (default 20): under the model a hold check fails below that slack and `-o hold-fix` pads to it (0 = below zero slack). `-o hold-report` explain lines (X S / T / H) and a `# guard` line; `-o hold-eval=PARAMS,OUT[;...]` (diagnostic, restores the installed model). With the options off placement, routing, FASM and reports are 0050's; no chipdb change | branch `holdres` of build/holdres/nextpnr (c8aed31b..8d992b8d) and branch `rel51-dev` of build/rel51/nextpnr (425b1a15) squashed (docs/wip/release-0051.md) |
+| 0052 | router2: experimental, not adopted (faithful imports: +0.44 %, t 1.51, rv_big -0.12 %, 18 pairs; docs/wip/release-0051.md): opt-in additions to the critical re-route of 0047, all off unless given and with no `ofx` key. `--router2-opt critRerouteMulti=1`: users with several physical sink arcs (RAMB36 U / L address halves) are re-routed too, one arc at a time. `--router2-opt critRerouteExitSwap=N` (`critRerouteExitWindow`, default 0.5 ns; `critRerouteExitGain`, default 0): after the rounds, up to N nets whose 6LUT output leaves the slice only through the xMUX pin and whose worst sink is within the window of the WNS are routed again with that exit forbidden, kept only if their worst sink slack in the pass's model improves, else restored. xilinx `-o reroute-casc-delay=PS` (default 0): the pass's model adds PS per BRAM address cascade hop. With the options off routing and FASM are 0051's; no chipdb change | branch `rgap` of build/rgap/nextpnr, commit bb53ee83 (docs/wip/release-0051.md) |
+| 0053 | xilinx: hold fix fallback, still opt-in (only under `-o hold-model -o hold-fix`; `ofx` `hold_fix` as for 0050). When the detour aimed at the guard band does not reach it or cannot be bound, walks aimed between zero model slack and the guard are tried; the first that binds is kept, a guard-reaching one (at most 20 ps past the target) before one that reaches zero slack (at least 10 ps added); otherwise the first walk stays bound as in 0051. A LUT-RAM pin keeps such a detour as its fix (no buffer is made into one); other pins still get a feed-through buffer first. New log lines for short detours kept; `HOLDFIX_VERBOSE` logs each decision. With the options off placement, routing, FASM and reports are 0052's; no chipdb change | branch `holdz` of build/holdz/nextpnr (606f76e8..69bdf404 on 6acdf84b) squashed (docs/wip/release-0053.md) |
+| 0054 | xilinx: hold fix, opt-in bounded exact detour search `-o hold-fix-search[=N]` (acts only under `-o hold-model -o hold-fix`; `ofx` `hold_fix` passes it when the install's nextpnr has it). When the 0053 walk aimed at the guard band does not reach it or cannot be bound, a depth-first search over free wires only (loop-free) from the old branch point or one of its ancestors to the sink pin, pruned by a free-wire distance bound, N expansions per window (default 20000); windows: guard target + 20 ps, zero-slack target, then up to the 0053 setup guard's room (capped at guard target + 500 ps). The wires up to 3 pips above the sink pin may be used (the 0053 input-mux filter judged by the CLB tile and barred the pin's own entry). RAMB36 address halves: a half's detour stays only if the other half takes one too, else a buffer. A closing table of the violations left (log only). With the option off placement, routing, FASM and reports are 0053's; no chipdb change | branch `holdx` of build/holdz/nextpnr (e6e2184a..a966680c on 8eb6a748) squashed (docs/wip/release-0054.md) |
+| 0055 | xilinx: a flip-flop CE / SR pin tied to a constant that no route can reach (behind locked anchor routing of a DFX build) is left unconnected instead of failing the route. Changes only such builds | dfxfix54 2f898b2 (docs/wip/release-0055.md) |
+| 0056 | placer_heap: no control-set slots are made for a tile whose flip-flop bels are all locked (a DFX static placement that fills every flip-flop of a tile crashed HeAP). Changes only such builds | dfxfix54 042f4e9 |
+| 0057 | xilinx: hold verdict rule (fail below 0 model slack, below the guard band on ICAPE2 pins; `-o hold-strict` fails below the band everywhere), `-o hold-warn` (the model and the fix run after routing; what is left is a warning, hold never fails the run), SRL / LUT-RAM reads at a constant address as clocked starts, clock-buffer insertion table for crossings between buffers of one pad. All under `-o hold-model`; `ofx` `hold_fix` (default "warn" on xc7a35t-1 / xc7a50t-1) passes them, docs/ofx.md | batch55r c1bc51d4..df55938a (6 commits) squashed |
+| 0058 | xilinx: clock-crossing checks (another buffer path counts as another buffer type, I/O-logic input registers launch from their clock, crossings the design declares asynchronous are listed and never failed, a default-on warning for register paths between a clock and one derived from it through an MMCM / PLL or through plain buffers of one source), XDC reader query forms (`get_clocks -of [get_nets]`, attribute `-filter`, `get_pins -of_objects`, nested queries, `-quiet`), the hold model exempts declared-asynchronous startpoints | batch55r 6af32169..8f63a23d (15 commits) squashed |
+| 0059 | xilinx: hold fix: a pass that makes a passing clock fail, a failing one lose more than 20 ps, or the setup WNS over all paths fall below 0 or by more than 20 ps is undone (and the fix stops); buffers for a sink inside a pblock go inside it or nowhere; `-o hold-fix-budget=S`; buffer counts and serial names; a closing summary line | batch55r 2d8c2180..955dc8d1 (5 commits) squashed |
+| 0060 | timing: the hold relationship of two related clocks from the setup edge pair alone where one period divides the other; xilinx: `set_multicycle_path -setup N` without `-hold N-1` is warned about and its clock pairs say NOT SIGNED OFF | batch55r 58039023 + 82cc18f2 squashed |
+
+0028-0060 were added by hand on the release worktree (`git cherry-pick` / `git apply`, `git format-patch
+--zero-commit --no-signature --no-numbered --start-number N`; 0040-0041: `build/src/nextpnr-rel41`, tree
+`776985f6`; 0042: `build/src/nextpnr-xdc5`, tree `b146bc93`; 0043: `build/src/nextpnr-negedge`, tree `c331c2c9`;
+0044: `build/src/nextpnr-crp44` (branch crp44), tree `62c9e7c1`; 0045: `build/src/nextpnr-c2rel` (branch c2rel), tree
+`fc8d270e`; 0046: `build/src/nextpnr-pcr46` (branch rel46, commit c9a5b481 = 1f359a7f with the release message), tree
+`bf01e773`; 0047: `build/src/nextpnr-r47` (branch rel47, commit d493c819), tree `a8ea2af6`; 0048: `build/rel48/nextpnr` (branch
+rel48, commit 80609e2b), tree `7d3f7a82`; 0049: the same branch, commit 6964d6a7, tree `b07f90e8`; 0050:
+`build/hold/nextpnr` (branch rel50, commit 714549c8 = the tree of branch hold c8aed31b on 6964d6a7), tree `d7f081b0`;
+0051: `build/rel51/nextpnr` (branch rel51, commit 23d96c26 = the tree of branch rel51-dev 425b1a15 on 714549c8), tree
+`7468a87e`; 0052: the same repository, branch rel52, commit 6acdf84b = rgap bb53ee83's diff on rel51 (= the tree of
+rel51-dev e00b7572), tree `3c0d7b44`; 0053: `build/holdz/nextpnr` (branch rel53, commit 8eb6a748 = the tree of
+branch holdz 69bdf404 on 6acdf84b), tree `e9baaecf`; 0054: `build/holdz/nextpnr` (branch rel54n, commit 9b24caba = the
+tree of branch holdx a966680c on 8eb6a748), tree `9052081b`; 0055-0060: `build/rel56/np` (branch rel56-np2 on
+rel54n 9b24caba: dfxfix54's two commits, then batch55r 82cc18f2 in four consecutive squashes), tree after 0056
+`efc881b9`, after 0060 `5fc1a2e7`).
+`install/gen_patch_series.sh` still lists 0001-0027 only and would delete the later patches: do not
+run it on this tree.
 
 0001-0011 are byte-identical to the previous series. The patched tree is `install/patches/nextpnr/TREE`
 (`961ea46e`); the installer refuses a worktree whose tree differs. It was built as variant `rel01`
@@ -182,17 +245,36 @@ Conflicts and how they were resolved (each as small as possible; the rebased pat
 - `install/patches/nextpnr-xilinx-meta/` holds `site_type_XADC.json` for artix7. The installer copies the pinned
   meta to `<cache>/work/nextpnr-xilinx-meta-ofx`, adds the file (refusing to overwrite one), and uses it only for
   the `ofx/` and `cal/` chipdbs.
-- Chipdbs per device: `chipdb-<dev>.bin` from the pinned meta (checked against the nightly sha256: identical for
-  xc7a50t, xc7a100t, xc7s50, xc7z020 in the test install), `ofx/chipdb-<dev>.bin` for artix7 dies with the meta
+- Chipdbs per device: `chipdb-<dev>.bin` from the pinned meta. Up to patch 0039 it was the nightly's chipdb
+  (sha256 identical for xc7a50t, xc7a100t, xc7s50, xc7z020 in the test install). Since patch 0040 it has the
+  CARRY4 DI -> O/CO timing arcs as well (prjxray's `slicem.sdf` cell types CARRY4_AX/BX/CX/DX, which the generator
+  never read: every carry DI input was untimed), so every chipdb sha256 changed. The `.bba` of the 0039 and the
+  0041 generator differ only in the CARRY4 cell-timing block (16 arcs added, 7 arc counts; stock and tuned alike).
+  `[chipdb-sha256]` pins the new stock chipdb, `[chipdb-sha256-nightly]` keeps the nightly's values, and the
+  release regression's noop stage generates the chipdb without patch 0040, requires the nightly's sha256 and runs
+  the no-op comparison against the recorded builds on it. Designs with timed carry DI inputs place and route
+  differently on the new chipdb (rv_soc; blinky is unchanged). Then `ofx/chipdb-<dev>.bin` for artix7 dies with the meta
   addition (`[chipdb-sha256-ofx]`: xc7a50t identical to the verified `build/chipdb-prim` chipdb), and
   `cal/chipdb-<dev>.bin` where `install/patches/chipdb/cell-timing-<dev>.json` exists (only xc7a50t: the file is
   `build/chipdb-cal/cell_timing_xc7a35t_1.json`, sha256 `b50cdc4a...`). All three are generated from the pinned,
   unpatched prjxray-db, as the verified chipdbs were.
+- `tuned/chipdb-<dev>.bin` (the chipdb of `placer_tuning`, docs/ofx.md) where `route-timing-<dev>.json` and
+  `lut-pin-delay-<dev>.txt` exist (only xc7a50t): `--cell-timing` takes `cell-timing-tuned-<dev>.json` when it exists,
+  else the cal flavour's `cell-timing-<dev>.json`, plus `--route-timing`, `--lut-a6-perm` and `--lut-pin-delay`.
+  Since patch 0045 its inputs are the cal2 timing data (docs/wip/timer-accuracy.md: LUT O6 124 / O5 150 ps, FF CE
+  setup 16, S / R setup 335, SITE_CARRY 0; routed-arc class constants re-fitted on arcs Vivado timed on our pips,
+  e.g. imux +413 -> +74 ps; LUT pin delays 472, 452, 313, 232, 68, -20). On the same routes nextpnr's Fmax goes from
+  0.83-0.91 to 0.94-0.97 of Vivado's, and builds steered by it are +5.4 % under Vivado's timer (exact import, 15
+  pairs, t 2.7, docs/wip/cal2-qor.md). `[chipdb-sha256-tuned]` xc7a50t = `795bcabe...`; the same generator with the
+  pristine meta gives `59914138...`, byte-identical to `build/tmr/chipdb-cal2`, the chipdb those measurements used.
+  The cal flavour keeps the old cell timing on purpose: without the route calibration the 124 ps LUT would be
+  optimistic.
 - Why the XADC chipdb is not the default one: with it, a design without any XADC places differently (rv_pp `xor_a`:
   24664 FASM lines differ, also with the previous `ofx` binary, `build/rel01_bisect/rv_pp/partpin/xor_a/ofx_xadc`;
   with the nightly chipdb the release binary differs only by the ICAP line,
-  `build/rel01_bisect/rv_pp/partpin/xor_a/rel_nightly`). The extra bel changes the placer's bel order. Keeping the
-  nightly chipdb as `chipdb-<dev>.bin` keeps every flow script's recorded result reproducible. `ofx build` uses the
+  `build/rel01_bisect/rv_pp/partpin/xor_a/rel_nightly`). The extra bel changes the placer's bel order. Up to patch
+  0039 `chipdb-<dev>.bin` was the nightly chipdb, which kept every flow script's recorded result reproducible; since
+  0040 that holds for the chipdb generated without 0040 (see above). `ofx build` uses the
   `ofx/` chipdb only for a netlist with an XADC cell, and the `cal/` chipdb only with `cell_timing = "auto"`
   (docs/ofx.md, "Release defaults").
 
@@ -253,7 +335,7 @@ A chipdb is per die; nextpnr maps the part name to its die (`himbaechel/uarch/xi
 
 | `--devices` | Parts it serves | prjxray-db family | Generated and checked in the test install |
 |---|---|---|---|
-| `xc7a50t` (default) | xc7a35t, xc7a50t (Arty A7-35T is xc7a35tcsg324-1) | artix7 | **yes**: sha256 `ee4ff400…` = the openXC7 nightly's chipdb |
+| `xc7a50t` (default) | xc7a35t, xc7a50t (Arty A7-35T is xc7a35tcsg324-1) | artix7 | **yes**: sha256 `742df034…` (`ee4ff400…` = the openXC7 nightly's chipdb without patch 0040) |
 | `xc7a100t` | xc7a100t | artix7 | no |
 | `xc7a200t` | xc7a200t | artix7 | no |
 | `xc7s25`, `xc7s50` | xc7s25, xc7s50 | spartan7 | no |
@@ -264,8 +346,9 @@ A chipdb is per die; nextpnr maps the part name to its die (`himbaechel/uarch/xi
 | `xc7z045` | xc7z035, xc7z045 | zynq7 | no |
 | `xc7z100` | xc7z100 | zynq7 | no |
 
-For each of these the installer compares the generated chipdb with the sha256 of the openXC7 nightly
-upstream-2026-11-04 chipdb (`[chipdb-sha256]` in `install/sources.toml`) and prints a warning if it differs. The
+For each device with a line in `[chipdb-sha256]` of `install/sources.toml` the installer compares the generated
+chipdb with that sha256 and prints a warning if it differs (`[chipdb-sha256-nightly]` has the openXC7 nightly
+upstream-2026-11-04 values of all 11 dies, which the generator gives without patch 0040). The
 partial-reconfiguration flow itself has only been run on xc7a35t (Arty A7-35T). Kintex-7 (`xc7k*`) is mapped to
 prjxray-db's kintex7 family by the installer, but the nightly ships no Kintex-7 chipdb and none was tried.
 
@@ -344,6 +427,14 @@ pr_check xor_n vs andn_n STATIC IDENTICAL, native_check 6 PASS / 0 FAIL, but the
 router-binary builds, as explained above; they are identical to the `ofx` no-op run on the recorded inputs
 (`build/ofx_noop/rv_pr/router/xor_a/ofx`).
 
+## After a live install
+
+- Move `PREV_RELEASE_REV` in `install/release_regress.sh` to the head master was fast-forwarded to by the install
+  (0055: `80c2e09`). The defaults stage's rebuild cases start from it: ctl2d case (a) (a project built by the
+  installed release is not synthesized again) and the synth_depth gate case (iv) (same netlist and mapping, and a
+  second build of this tree changes nothing). The prefix does not record the repository revision, so this is a
+  manual step.
+
 ## What is untested
 
 - `install/Dockerfile`: written, never built. Docker is not usable on the machine this was written on without
@@ -372,7 +463,7 @@ router-binary builds, as explained above; they are identical to the `ofx` no-op 
 | `install/db_patch.py` | appends the prjxray-db additions to the installed database, refusing features it already has |
 | `install/gen_patch_series.sh` | regenerates the series from `docs/drafts/` |
 | `install/link_repo.sh` | links a checkout's `toolchain/` and variant paths to a prefix |
-| `install/release_regress.sh` | the release regression (install, series, noop, defaults, ofx, smoke, identity, revalidate) |
+| `install/release_regress.sh` | the release regression (install, series, noop, defaults, ofx, smoke, identity, revalidate). Since 0045 the noop, defaults, smoke, smoke_rvpr, identity and revalidate stages move their work directory to `<dir>.prev` first: their tools skip every build whose output exists, so up to 0044 those stages compared the builds of an earlier run (noop and smoke since the 0040 / 0041 runs, identity since a 0041 rerun, revalidate since 0041). The first regression with fresh builds (0045) gave the same verdicts as those runs. `REGRESS_KEEP_WORK=1` keeps the directories, to resume an interrupted run of the same install |
 | `install/smoke_test.sh` | end-to-end test of a prefix |
 | `install/revalidate.sh` | rebuilds the native DFX designs with the installed nextpnr; PASS/FAIL on pr_check and region pips |
 | `install/noop_check.py` | the `.frames` comparison of the release nextpnr against each variant binary on the recorded netlists |

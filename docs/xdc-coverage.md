@@ -47,6 +47,13 @@ Abbreviations:
 | set_multicycle_path -from | warns "ignoring" | no | same (gap); **xdc2: applied** (x_mcp_fromto requirement 20 ns, as V) | x_mcp_fromto: V applies it (requirement 20 ns) |
 | set_max_delay -datapath_only, set_min_delay | warns "ignoring" | no | warns NOT applied (gap); **xdc2: applied** (x_cdc_maxdly FAIL at 5.00 ns, slack -2.42) | x_cdc_maxdly: V `MaxDelay Path 5.000ns -datapath_only`, slack -4.730 |
 | set_input_delay / set_output_delay | warns "ignoring" | no: nextpnr does not time port paths | warns NOT applied (gap); **xdc2: timed** (x_iodly output slack -7.82 ns, V -7.764) | x_iodly: V WNS -7.764 at ja[*], 8 failing endpoints. x_iodly_none: V +5.200 |
+| create_generated_clock on an output port from a clock pin (`-source [get_pins u_ck/C] [get_ports ck_out]`, the forwarded clock of a source-synchronous output) | warns "ignoring" | no | **gap** (release timer, 2026-11-10): `create_generated_clock: the source [get_pins u_ck/C] is not one net with a clock ..., so the clock is NOT created`, then `port 'd_out': clock 'ck_fwd' of its output delay is none of this design's clocks, so the port is not timed`. Reproducer `designs/xdc/x_fwdclk` (ODDR clock + ODDR data, 4 set_output_delay lines); run `bash flow/xdc_srcsync_repro.sh`. **xdc5 draft: taken** (a clock forwarded one to one; section "xdc5"): `set_output_delay posedge clk_g -> posedge clk_g (worst at d_out, against forwarded clock 'ck_fwd', ...): 1.90 ns (PASS at requirement 8.00 ns, slack 6.10 ns)` on `designs/xdc/x_fwdclk_comb` (BUFG -> OBUF, release timer); x_fwdclk itself needs the ODDR arcs of `-o io-timing` and then reads `PASS at requirement 8.00 ns` / `4.00 ns` | not built in Vivado as a reproducer; Vivado times the same construct in the RGMII SoC (docs/low-latency-roadmap.md 4.3: TX setup +2.058 ns against `eth_tx_fwd`) |
+| set_input_delay against the pad clock when the net behind the BUFG has its own create_clock (`create_clock [get_ports rxc]` + `create_clock [get_nets rxc_g]`, as LiteX XDCs do) | n/a | n/a | **gap** (release timer + draft `-o io-timing`, 2026-11-10): the two clocks are unrelated to the timer, so the port check reads `set_input_delay negedge <pad clock> -> posedge rxc_g ...: 2.67 ns (FAIL at requirement 0.00 ns, slack -2.67 ns)`. With the pad clock alone the same design gives `(PASS at requirement 4.00 ns, slack 3.19 ns)`, the right half-period relation for a DDR input. Reproducer `designs/xdc/x_ddr_in` (IDDR, both-edge input delays); delete the `rxc_buf` line to see the correct result. Without `-o io-timing` the IDDR has no timing and the port gets no check at all. **xdc5 draft: fixed** (section "xdc5"): the second definition is related to the first by its waveform and counts its delay from its own net, as Vivado does: `negedge <pad clock> -> posedge rxc_g ... (FAIL at requirement 4.00 ns, slack -1.82 ns)` and `posedge -> posedge ... (PASS at requirement 8.00 ns, slack 2.18 ns)` on `designs/xdc/x_clk_redef` (fabric registers, release timer); x_ddr_in with `-o io-timing`: `requirement 4.00 ns, slack -0.16 ns` | not built in Vivado as a reproducer; in the RGMII SoC Vivado times the pair as two related primary clocks: `Requirement 4.000ns (eth_rx_clk rise@8.000ns - eth_clocks_rx fall@4.000ns)`, source clock delay 0, destination clock delay from `BUFG_5/O` only (`build/lowlat/viv/nv_rgmii/io_in.rpt`; RX setup +0.62 ns) |
+| create_clock on a pin (`[get_pins u_bufg/O]`, `[get_pins {a_reg[0]/C}]`) | n/a | n/a | release: the clock goes on the pin's whole net; for one register's clock pin that **silently replaces the net's clock** (x_clk_pin: `clk_g ... FAIL at 500.00 MHz` for a 2 ns clock meant for one register). **xdc5 draft:** driver pin, every load of a net, or a clock buffer's input: on the net, with an info line; some of a net's loads: warning `names 1 of the 8 load pin(s) of net 'clk_g' ... the clock is NOT created`, the net keeps its clock | not built in Vivado; Vivado starts the clock at the pin (UG903 "Primary Clocks") and clocks that one register with it. A per-pin clock is not supported here |
+| set_input_delay / set_output_delay `-add_delay` (the other clock edge of a DDR port) | n/a | n/a | release: the later delay **silently replaces** the one against the other clock edge. **xdc5 draft:** one entry per reference clock edge; x_clk_redef_one gets `posedge -> posedge ... requirement 8.00 ns` next to `negedge -> posedge ... requirement 4.00 ns` | not built in Vivado; the documented meaning of `-add_delay` (a delay without it replaces the port's earlier ones) |
+| path exceptions `-from` / `-to [get_ports]` (set_max_delay, set_multicycle_path, set_false_path) | n/a | n/a | release: `NOT applied: only clocks, cells and pins are taken`; set_false_path on a port alone `changes nothing` although the port is timed. **xdc5 draft: applied** to the paths the port's I/O delay times (x_port_exc: `set_max_delay (line 14) ... PASS at requirement 4.00 ns`, `(line 16) ... (worst at led[1]) ... FAIL at requirement 9.00 ns`, `no path from 1 port(s) is timed`); a port without an I/O delay warns | not built in Vivado |
+| `-through [get_nets]` | n/a | n/a | release: applied through the netlist's pins, all lost when the net feeds a carry input (`some of its cells or pins are gone after packing`). **xdc5 draft:** the net's loads after packing (x_gen_names line 16: `requirement 30.00 ns`) | not built in Vivado |
+| group_path | n/a | n/a | release: `unsupported XDC command`. **xdc5 draft:** warning that says it names a report group and a placement weight and changes no requirement. Not applied | - |
 | set_clock_uncertainty | warns "ignoring" | no | warns NOT applied (gap); **xdc2: applied** (x_uncert +1.00 ns on the path) | x_uncert: V clock uncertainty 1.035 ns (user 1.000) against 0.035 ns in x_mcp_none |
 | get_clocks -include_generated_clocks | n/a | n/a | applied (a clock made from a match) | not built separately |
 
@@ -58,6 +65,7 @@ Abbreviations:
 | Line ending in `\` | error `expected at least four arguments` | joined | x_syn_cont: G13 DRIVE.I4 in xdc and in V (xdc2) |
 | `get_cells` with Vivado register names (`q_reg[0]`, `s1_reg`, `dq_reg[*]`) | **silent no match** (LOC, ASYNC_REG, KEEP) or warned no match (multicycle) | resolved through the register's Q net. A miss warns `matches no cell, so it is NOT applied` | x_loc, x_mcp_to, x_keep_cell. x_async_xdc: still no match, because yosys made an SRL16E of s1..s3, and it now says so |
 | `get_cells -hier`, `-filter {NAME =~ ...}` | in multicycle only | everywhere | x_mcp_* |
+| `get_cells` / `get_pins` with Vivado's name of a register in a generate scope (`ch[0].u_core/d_r_reg[0]`) | n/a | release: `matches no cell, so it is NOT applied` (the names here have `/` at every level). **xdc5:** a name that matches nothing as written is tried with `.` as `/`, with a note in the log. The RTL name without `_reg` is not taken, as in Vivado (`No cells matched`); the warning names the register | x_gen_names: 4 + 4 cells for `ch[0].u_core/d_r_reg[*]` -> `q_reg[*]`, V `MaxDelay Path 3.000ns` on the same 4 endpoints. Not fixable in nextpnr: a register whose net name yosys replaced by an alias |
 | `get_nets` / `get_pins` as a set_property target | **fatal** `targets other than 'get_ports' or 'get_cells' are not supported` | accepted, warns NOT applied | x_dbg_net, x_cdr build with xdc |
 | Repeated property with a new value | non-fatal error | later value wins, with a warning (as in V) | x_syn_cont (before the generator fix): warning on ja[0] |
 
@@ -375,7 +383,9 @@ nextpnr (xdc3 = xdc4 here, nextpnr's timer, same placement as x_mcp_none at 68.8
 Vivado's own report of x_mcp_none shows the default term: `Clock Uncertainty: 0.035ns ((TSJ^2 + TIJ^2)^1/2 + DJ) / 2
 + PE`, which is the formula above with system jitter 0.05; nextpnr adds no jitter at all unless the XDC sets one,
 so on every other design it is 0.035 ns optimistic against Vivado. MMCM discrete jitter (DJ) and phase error (PE)
-are not modelled.
+are not modelled. (Since release patch 0045 nextpnr applies Vivado's default system jitter itself: `-o
+system-jitter=NS`, default 0.050, so 0.035 ns on every constrained clock; an XDC `set_system_jitter`, also 0, wins.
+docs/ofx.md "Timing reports", docs/wip/cal2-release.md.)
 
 ### Pad buffer delays for other I/O standards
 x_pad_a / x_pad_b put registered inputs and outputs on LVCMOS33 (4/8/12/16 mA x SLOW/FAST), LVTTL, LVCMOS25,
@@ -384,6 +394,91 @@ DIFF_SSTL15/DIFF_SSTL135 (in and out), each bank at its own VCCO, INTERNAL_VREF 
 Both build with xdc3 (`build/xdc/x_pad_{a,b}/xdc3/`); nextpnr warns "no ... buffer delay is known" for every
 standard but LVCMOS33 input and LVCMOS33/12/SLOW output, as before. `flow/xdc_pads.py` turns Vivado's
 `pad_arcs.txt` into the table for the draft (keys as nextpnr builds them); pending the Vivado run.
+
+## xdc5: clocks on pins, redefined clocks, forwarded clocks, Vivado names, port exceptions (2026-11-11)
+
+`xdc5` is `build/nextpnr-build/xdc5`: the release tree (patches 0001-0041, e5304312) plus
+`docs/drafts/nextpnr-xdc5-constraints.patch` (what it does and why: `docs/drafts/nextpnr-xdc5-constraints.md`), which
+is release patch 0042 (2026-11-11; `install/release_regress.sh` all stages PASS, `flow/xdc5_check.sh` 37 / 37 on the
+installed binary).
+
+**Designs** (`designs/xdc/`, hand-written, not in `flow/xdc_designs.py`): x_clk_pin, x_clk_pin_drv, x_clk_pin_in,
+x_clk_redef, x_clk_redef_one, x_fwdclk_comb, x_gen_names, x_port_exc; x_ddr_in and x_fwdclk are the IDDR / ODDR forms
+of the low-latency agent.
+
+**Check:** `bash flow/xdc5_check.sh` builds them (yosys, nextpnr through npwait) and asserts the after-state: 37
+asserts, all pass; `--io-bin build/xdc5/bin/nextpnr-io` (release + the `-o io-timing` draft + this patch) adds 5 for
+x_ddr_in / x_fwdclk, all pass. `--base <binary>` prints the before-state of a binary without the patch.
+
+**Vivado references** (V, Vivado 2025.2, one invocation: `bash flow/xdc5_tools/vivado_ref.sh`, script
+`vivado/build_xdc5.tcl`; results `C:\Users\finnf\open-dfx-xc7-vivado\build\xdc5ref\<design>\`: `paths.txt` with one
+line per path (clocks, clock edges, requirement, exception), `clocks.rpt`, `clock_pins.txt`, `exceptions.rpt`,
+`methodology.rpt`, `in_/out_ setup/hold.rpt`; summary `python3 flow/xdc5_tools/vivado_summary.py`). Requirement and
+edge pair are compared; slack is not (different placements, and Vivado packs the port registers into the I/O logic).
+
+| Design | Release (before) | xdc5 (after), final analysis | Vivado |
+|---|---|---|---|
+| x_clk_pin (2 ns clock on one register's C pin of a 10 ns net) | no message; `clk_g: 419.64 MHz (FAIL at 500.00 MHz)`: the whole net at 2 ns | warning `names 1 of the 8 load pin(s) of net 'clk_g' ... NOT created`; `clk_g: 419.64 MHz (PASS at 100.00 MHz)` | `hot {a_reg[0]/C}`: that pin alone is on hot, the 7 others on sys; hot -> sys requirement 2.000; TIMING-4. Not implemented here (warning says so) |
+| x_clk_pin_drv (`[get_pins u_bufg/O]`), x_clk_pin_in (`[get_pins u_bufg/I]`) | `PASS at 100.00 MHz` | the same; x_clk_pin_in says `is every load of net ...` | `sys {u_bufg/O}` / `{u_bufg/I}`, every path 10.000: agrees |
+| x_clk_redef (clock on the pad and on the BUFG net; -max 3.5 / -min 1.0 against both pad-clock edges) | `set_input_delay negedge <pad> -> posedge rxc_g ...: 4.33 ns (FAIL at requirement 0.00 ns, slack -4.33 ns)`; no rising-edge check | `negedge -> posedge ...: 5.82 ns (FAIL at requirement 4.00 ns, slack -1.82 ns)`; `posedge -> posedge ...: 5.82 ns (PASS at requirement 8.00 ns, slack 2.18 ns)`; hold PASS at -4.00 and 0.00 ns | `rxc P {rxc}`, `rxc_buf P {u_bufg/O}`, TIMING-4; `rxc rise@0 -> rxc_buf fall@4` and `rxc fall@4 -> rxc_buf rise@8`, requirement 4.000; hold 0.000: agrees (the rising -> falling pair needs the falling-edge register draft below) |
+| x_clk_redef_one (control: one definition) | `negedge -> posedge: 2.46 ns (PASS at requirement 4.00 ns, slack 1.54 ns)` only | the same line, plus `posedge -> posedge: 2.46 ns (PASS at requirement 8.00 ns, slack 5.54 ns)` and a `Hold/min time violation` on the rising-edge -min 1.0 that the dropped entry had hidden | the two opposite-edge pairs at 4.000; input hold violated (-3.040): agrees |
+| x_fwdclk_comb (clock forwarded BUFG -> OBUF, output delays against it) | `clock is NOT created`; `port 'd_out' ... is not timed` | `set_output_delay posedge clk_g -> posedge clk_g (worst at d_out, against forwarded clock 'ck_fwd', at its port 6.17..6.17 ns after the clock net's driver): 1.90 ns (PASS at requirement 8.00 ns, slack 6.10 ns)`; a `Hold/min time violation` against the -min -0.8 is reported too | `ck_fwd P,G {ck_out}`; `Requirement 8.000 (ck_fwd rise@8 - clk rise@0)`, destination clock path through the BUFG net (2.621) and the OBUF (3.326): agrees. Hold is the same check (requirement 0.000, output delay -0.8); V +0.279 at its Fast corner on its placement |
+| x_gen_names | 3 x `matches no cell`; `-through [get_nets]` lost after packing | max delay 3.00 ns on 4 -> 4 cells, multicycle 20.00 ns, `-through` multicycle 30.00 ns; the false path written with RTL names (no `_reg`) is not applied and the warning names the register | `MaxDelay Path 3.000ns` (4 endpoints), multicycle requirement 20.000: agrees. Line 15 `No cells matched 'ch[1].u_core/d_r[1]'` (a first version of the patch applied it; changed). Line 16 `No nets matched`: Vivado's synthesis names the net otherwise, no reference |
+| x_port_exc | 3 x `only clocks, cells and pins are taken`, 2 x `changes nothing`, group_path unsupported | requirement 4.00 ns from `sw[0]`, 20.00 ns from `sw[1]`, 9.00 ns to `led[1]`; `sw[3]` and `led[3]` not timed; group_path warning | `MaxDelay Path 4.000ns` (sw[0]), multicycle 20.000 (sw[1] -> r_reg[1]), `MaxDelay Path 9.000ns` (led[1]), sw[3] / led[3] false, the rest 10.000: agrees |
+| x_ddr_in, x_fwdclk on the release binary | no port check (IDDR / ODDR have no arcs) | the same: x_ddr_in identical; x_fwdclk now says `no clock net reaches port 'ck_out' of the forwarded clock 'ck_fwd' through timed cells` | - |
+| x_ddr_in, x_fwdclk with `-o io-timing` | `requirement 0.00 ns` (gtt binary, row above) | x_ddr_in `FAIL at requirement 4.00 ns, slack -0.16 ns` and `PASS at requirement 8.00 ns`; x_fwdclk `PASS at requirement 8.00 ns, slack 6.70 ns` and `PASS at requirement 4.00 ns, slack 2.70 ns` | x_ddr_in `rxc rise@0 -> rxc_buf fall@4`, `fall@4 -> rise@8`, 4.000; x_fwdclk `clk rise@0 -> ck_fwd fall@4`, `clk fall@4 -> ck_fwd rise@8`, 4.000: the opposite-edge requirement agrees; the second edge of the IDDR / ODDR is not in the io-timing draft |
+
+x_clk_redef fails where x_clk_redef_one passes because the XDCs differ in meaning: with the second definition the
+capture clock starts at the BUFG output (as in Vivado, TIMING-4), so the 3.4 ns of clock delay from the pad no longer
+offsets the data pad's delay. (Vivado meets it, +0.502 ns, with the capture registers packed into the I/O logic.)
+
+Seen in these Vivado runs and not new: `set_multicycle_path -setup 2` without `-hold 1` moves Vivado's hold check a
+period later (XDCH-1); here hold stays on the launch edge (the `-hold` row above).
+
+### No-op check for xdc5
+Same netlist, same chipdb (`build/chipdb-rcal-a6pd`), seed 1, the binary of the release tree before the patch
+(`build/xdc5/bin/nextpnr-base`) against the patched one (worktree commit 33a16c2a).
+
+| Check | Result |
+|---|---|
+| blinky, rv_soc with nextpnr's defaults, and with the release defaults (static placer, placer_tuning args, hardblock-timing): `bash flow/xdc5_tools/noop.sh`, `flow/xdc5_tools/noop_bin.sh final build/xdc5/bin/nextpnr-final` | FASM byte-identical after the version line in 4 / 4; timing report lines identical |
+| all 84 `designs/xdc/*` (`bash flow/xdc5_tools/regress.sh`, `python3 flow/xdc5_tools/compare.py base new`; plain `synth_xilinx` netlists, so the ASYNC_REG / KEEP yosys passes of the audit are not part of it) | 77 identical in FASM, final timing lines and warnings; 7 differ |
+| the 7 | the six designs with a fixed construct (x_clk_pin, x_clk_redef, x_clk_redef_one, x_fwdclk_comb, x_gen_names, x_port_exc) and x_fwdclk (FASM and timing identical, warning text changed) |
+| the 75 others | identical; x_clk_noncc, x_clk_nside and x_loc stop with the clock placement error in both, as before |
+
+## Cells with an inverted clock are timed on the falling edge (release patch 0043, 2026-11-11)
+
+Found while writing xdc5: the clock edge of a cell's timing arcs came from the chipdb / hard-block table alone (always
+rising), so a falling-edge flip-flop (`IS_C_INVERTED`, FD*_1) was a rising-edge register to the timing analysis and a
+rising-to-falling path was checked against the whole period. Patch and design notes:
+`docs/drafts/nextpnr-negedge-ff-timing.md` (= `install/patches/nextpnr/0043-...`). Covered: flip-flops, LUT RAM / SRL
+write clock (the arcs the chipdb has), block RAM port clocks, DSP48E1 (`-o hardblock-timing`), hold between the two
+edges of one clock, and an `INV` in front of a flip-flop's clock is folded into the register. Left: latches with an
+inverted gate (packing warns), the I/O logic cells (no arcs in the release tree).
+
+Check: `bash flow/negedge_check.sh` (22 asserts). Vivado 2025.2 references: `build\xdc5ref\<design>\`.
+
+| Design | 0042 | 0043 | Vivado |
+|---|---|---|---|
+| x_neg_pairs (rising -> falling -> falling -> rising registers, 10 ns) | 345.42 MHz, `posedge -> posedge` only | 174.95 MHz; pairs rising -> falling, falling -> falling, falling -> rising | 5.000 / 10.000 / 5.000, hold -5.000 / 0.000 / -5.000 |
+| x_neg_bufg (the same behind an instantiated BUFG) | 358.81 MHz | 185.32 MHz, the same pairs | the same |
+| x_neg_inv (FDRE cells on an INV of the clock) | two clocks `clk_g` 364.70 and `nclk` 410.34 MHz; `nclk` unconstrained | one clock, 173.79 MHz, the same pairs | one clock, the same requirements |
+| x_neg_half | 367.65 MHz | 185.32 MHz | 5.000 / 5.000 |
+| x_neg_bram (RAMB18E1, `IS_CLKARDCLK_INVERTED`) | 199.80 MHz | 99.80 MHz, `(negedge -> posedge)` from the RAM | address -> RAM 5.000, RAM -> register 5.000 |
+| x_neg_dsp (DSP48E1, `IS_CLK_INVERTED`; `-o hardblock-timing`) | 184.84 MHz | 92.42 MHz | register -> DSP 5.000, DSP -> register 5.000 |
+| x_clk_redef, x_clk_redef_one | only `-> posedge rxc_g` port checks | also `-> negedge rxc_g` (4.00 ns from the rising reference edge, 8.00 ns from the falling one) | `rxc rise@0 -> rxc_buf fall@4`, 4.000 |
+| x_neg_none (control, all rising) | 350.88 MHz | identical (FASM too) | - |
+| x_neg_srl (SRL on the falling edge) | no path ends or starts at the SRL | the same | Vivado times it (5.000 / 10.000 / 5.000) |
+
+- **Affected cells on the bench and example designs: none** (`flow/negedge_count.py`: 2306 netlist modules, among
+  them rv_soc, bram, rv_big, rv_mul, hft_tick, fir, the DFX configurations, the LiteX Ethernet / DDR3 / RGMII SoCs,
+  the GT examples; table in the draft `.md`).
+- **No-op:** blinky, rv_soc, rv_mul, hft_tick with the release options: FASM byte-identical after the version line,
+  timing lines identical (`flow/xdc5_tools/noop43.sh`). Of the 89 `designs/xdc`, 82 identical; the 7 others are the 7
+  with an inverted clock on a timed cell (`build/xdc5/compare_neg.txt`).
+- **Not fixed (chipdb generator work):** an SRL16E's data pin (`DI2` after packing) has no setup arc and no SRL /
+  LUT RAM output has a clock-to-out, so paths into an SRL16E and out of any SRL or LUT RAM storage are not timed
+  (x_neg_srl).
 
 ## Remaining gaps, in order of importance
 1. **Vivado references for the 22 new designs: done 2026-11-06** (`build/xdc2_scratch/postviv.out`). They agree on every exception (requirement and which paths are cut), every clock DRC case and the IOB packing. The differences found, and where each stands (re-verified after WIP checkpoint 791d27d):
@@ -411,7 +506,7 @@ standard but LVCMOS33 input and LVCMOS33/12/SLOW output, as before. `flow/xdc_pa
 2. **Pad buffer delays** for standards other than LVCMOS33. They are not in prjxray. The table needs one Vivado run per standard and drive.
 3. **BITSTREAM values** beyond the measured ones. Compression is valid but not word-identical to Vivado's ordering.
 4. **One exception per path:** each domain pair takes one setup and one hold exception, and an endpoint or startpoint takes one exception tag. Several `-through` lists are taken as one (OR).
-   - **Not done:** `-from/-to [get_ports]`, `set_multicycle_path -start`, -hold moves, and uncertainty `-from/-to`.
+   - **Not done:** `set_multicycle_path -start`, -hold moves, and uncertainty `-from/-to`. (`-from/-to [get_ports]`: xdc5.)
 5. **Jitter:** MMCM output jitter, discrete jitter and phase error are not modelled.
 6. **DIFF_TERM bits** (gap-vivado.md G2).
 7. **Clock names in reports** are still the buffered net names.

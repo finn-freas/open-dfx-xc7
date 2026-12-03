@@ -3,7 +3,7 @@ set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 YOSYS=$ROOT/toolchain/oss-cad-suite/bin/yosys
 name=$1; top=$2; flist=$3; shift 3
-out=$ROOT/build/svcores/$name; mkdir -p "$out"
+out=${SVC_OUT:-$ROOT/build/svcores}/$name; mkdir -p "$out"
 files=$(grep -v '^\s*$' "$flist" | tr '\n' ' ')
 inc=""; sinc=""
 for d in "$@"; do inc="$inc -I$d"; sinc="$sinc -I $d"; done

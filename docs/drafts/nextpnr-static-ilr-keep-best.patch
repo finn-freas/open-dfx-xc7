@@ -1,0 +1,282 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Finn Freas <finn.freas@gmail.com>
+Date: Wed, 11 Nov 2026 12:48:38 -0500
+Subject: [PATCH] static placer: opt-in interleaved local refinement (-o
+ static-ilr) and keep-best snapshot (-o static-keep-best)
+
+Port of the elf branch C8 prototype (87758d59, ILR + keep-best only) onto the 0045 release head.
+---
+ common/place/placer_static.cc     | 187 ++++++++++++++++++++++++++++++
+ common/place/placer_static.h      |  10 ++
+ himbaechel/uarch/xilinx/xilinx.cc |  13 +++
+ 3 files changed, 210 insertions(+)
+
+diff --git a/common/place/placer_static.cc b/common/place/placer_static.cc
+index 72c8fea2..66402109 100644
+--- a/common/place/placer_static.cc
++++ b/common/place/placer_static.cc
+@@ -1288,6 +1288,163 @@ class StaticPlacer
+         }
+     }
+ 
++
++
++
++    float slack_metric()
++    {
++        std::vector<float> s;
++        for (auto &net : nets) {
++            if (net.skip)
++                continue;
++            for (auto usr : net.ni->users)
++                s.push_back(tmg.get_setup_slack(CellPortKey(usr)));
++        }
++        if (s.empty())
++            return 0;
++        size_t k = std::min(s.size() - 1, size_t(float(s.size()) * cfg.ilr_quant));
++        std::nth_element(s.begin(), s.begin() + k, s.end());
++        return s.at(k);
++    }
++
++    int ilr_passes = 0, ilr_kept = 0;
++    void ilr_pass()
++    {
++        update_timing();
++        float m0 = slack_metric();
++        std::vector<RealPair> save_pos(ccells.size()), save_ref(ccells.size());
++        for (int i = 0; i < int(ccells.size()); i++) {
++            save_pos.at(i) = mcells.at(i).pos;
++            save_ref.at(i) = mcells.at(i).ref_pos;
++        }
++        compute_conc_density();
++        struct Arc
++        {
++            CellInfo *other;
++            IdString port, other_port;
++            bool is_driver;
++            float w;
++        };
++        std::vector<std::pair<float, int>> cands;
++        for (int i = 0; i < int(ccells.size()); i++) {
++            auto &mc = mcells.at(i);
++            if (mc.is_fixed || mc.group >= cfg.logic_groups || ccells.at(i).macro_idx != -1)
++                continue;
++            CellInfo *ci = ccells.at(i).base_cell;
++            float worst = std::numeric_limits<float>::max();
++            for (auto &port : ci->ports) {
++                NetInfo *ni = port.second.net;
++                if (!ni || nets.at(ni->udata).skip)
++                    continue;
++                if (port.second.type == PORT_IN)
++                    worst = std::min(worst, tmg.get_setup_slack(CellPortKey(ci->name, port.first)));
++                else if (port.second.type == PORT_OUT)
++                    for (auto usr : ni->users)
++                        worst = std::min(worst, tmg.get_setup_slack(CellPortKey(usr)));
++            }
++            cands.emplace_back(worst, i);
++        }
++        std::sort(cands.begin(), cands.end());
++        int n_try = std::max(1, int(cfg.ilr_frac * float(cands.size()))), moved = 0;
++        for (int c = 0; c < n_try && c < int(cands.size()); c++) {
++            int i = cands.at(c).second;
++            auto &mc = mcells.at(i);
++            CellInfo *ci = ccells.at(i).base_cell;
++            std::vector<Arc> arcs;
++            RealPair cen(0, 0);
++            float wsum = 0;
++            for (auto &port : ci->ports) {
++                NetInfo *ni = port.second.net;
++                if (!ni || nets.at(ni->udata).skip)
++                    continue;
++                if (port.second.type == PORT_OUT) {
++                    if (ni->users.entries() > 16)
++                        continue;
++                    for (auto usr : ni->users) {
++                        if (usr.cell == ci || (usr.cell->udata == -1 && usr.cell->bel == BelId()))
++                            continue;
++                        float cr = tmg.get_criticality(CellPortKey(usr));
++                        arcs.push_back({usr.cell, port.first, usr.port, true,
++                                        float(1.0 + cfg.timing_weight * std::pow(double(cr), double(cfg.crit_exp)))});
++                    }
++                } else if (port.second.type == PORT_IN && ni->driver.cell != ci &&
++                           !(ni->driver.cell->udata == -1 && ni->driver.cell->bel == BelId())) {
++                    float cr = tmg.get_criticality(CellPortKey(ci->name, port.first));
++                    arcs.push_back({ni->driver.cell, port.first, ni->driver.port, false,
++                                    float(1.0 + cfg.timing_weight * std::pow(double(cr), double(cfg.crit_exp)))});
++                }
++            }
++            if (arcs.empty())
++                continue;
++            for (auto &a : arcs) {
++                cen += cell_loc(a.other, false) * a.w;
++                wsum += a.w;
++            }
++            cen /= wsum;
++            auto cost_at = [&](RealPair p) {
++                float cost = 0;
++                Loc pl(int(p.x), int(p.y), 0);
++                for (auto &a : arcs) {
++                    RealPair o = cell_loc(a.other, false);
++                    Loc ol(int(o.x), int(o.y), 0);
++                    cost += a.w * float(a.is_driver ? cfg.predict_delay(ctx, cfg, pl, a.port, ol, a.other_port)
++                                                    : cfg.predict_delay(ctx, cfg, ol, a.other_port, pl, a.port));
++                }
++                return cost;
++            };
++            float w = cfg.ilr_window;
++            RealPair full(std::max(mc.pos.x - w, std::min(mc.pos.x + w, cen.x)),
++                          std::max(mc.pos.y - w, std::min(mc.pos.y + w, cen.y)));
++            full = limit_to_reg(ci->region, clamp_loc(full));
++            RealPair half = (mc.pos + full) * 0.5f;
++            float best = cost_at(mc.pos);
++            RealPair best_pos = mc.pos;
++            auto &g = groups.at(mc.group);
++            for (RealPair p : {full, half}) {
++                int tx = std::max(0, std::min(width - 1, int(p.x))), ty = std::max(0, std::min(height - 1, int(p.y)));
++                if (tx == int(mc.pos.x) && ty == int(mc.pos.y))
++                    continue;
++                if (g.conc_density.at(tx, ty) + mc.rect.area() > g.loc_area.at(tx, ty))
++                    continue;
++                float cst = cost_at(p);
++                if (cst < best) {
++                    best = cst;
++                    best_pos = p;
++                }
++            }
++            if (best_pos.x != mc.pos.x || best_pos.y != mc.pos.y) {
++                int ox = std::max(0, std::min(width - 1, int(mc.pos.x))), oy = std::max(0, std::min(height - 1, int(mc.pos.y)));
++                int tx = std::max(0, std::min(width - 1, int(best_pos.x))), ty = std::max(0, std::min(height - 1, int(best_pos.y)));
++                g.conc_density.at(ox, oy) -= mc.rect.area();
++                g.conc_density.at(tx, ty) += mc.rect.area();
++                mc.pos = mc.ref_pos = best_pos;
++                moved++;
++            }
++        }
++        ilr_passes++;
++        if (moved == 0)
++            return;
++        update_timing();
++        float m1 = slack_metric();
++        bool keep = m1 > m0;
++        if (!keep) {
++            for (int i = 0; i < int(ccells.size()); i++) {
++                mcells.at(i).pos = save_pos.at(i);
++                mcells.at(i).ref_pos = save_ref.at(i);
++            }
++            update_timing();
++        } else {
++            ilr_kept++;
++            update_gradients(true, false);
++        }
++        log_info("   local refinement at iter %d: %d of %d cells moved, slack metric %.0f -> %.0f, %s\n", iter, moved, n_try,
++                 m0, m1, keep ? "kept" : "reverted");
++    }
++
++    std::vector<RealPair> best_snapshot;
++    float best_metric = std::numeric_limits<float>::lowest();
++    int best_metric_iter = -1;
++
+     // Jacobi star-model relaxation: every movable cell moves halfway to the mean position of the cells it shares a
+     // (fanout <= 16) net with, fixed cells included, so the start reflects where the fixed IO and hard blocks are
+     // instead of a blob at the device centre.
+@@ -1984,6 +2141,13 @@ class StaticPlacer
+                         p *= 1.025;
+                     else
+                         p += 1.0;
++                if (cfg.ilr_every > 0 && iter > 0 && (iter % cfg.ilr_every) == 0) {
++                    float lo = 0;
++                    for (int i = 0; i < cfg.logic_groups; i++)
++                        lo = std::max(lo, groups.at(i).overlap);
++                    if (lo < cfg.ilr_overlap)
++                        ilr_pass();
++                }
+                 // wl_coeff.at(Axis::X) = std::max(0.005, 0.995 * wl_coeff.at(Axis::X));
+                 // wl_coeff.at(Axis::Y) = std::max(0.005, 0.995 * wl_coeff.at(Axis::Y));
+ 
+@@ -2009,8 +2173,31 @@ class StaticPlacer
+                         best_overlap = logic_overlap;
+                         best_overlap_iter = iter;
+                     }
++                    if (cfg.keep_best && logic_overlap < 2 * cfg.logic_overlap_stop &&
++                        (iter % std::max(1, cfg.timing_every)) == 0) {
++
++                        float m = slack_metric();
++                        if (m > best_metric) {
++                            best_metric = m;
++                            best_metric_iter = iter;
++                            best_snapshot.resize(ccells.size());
++                            for (int i = 0; i < int(ccells.size()); i++)
++                                best_snapshot.at(i) = mcells.at(i).pos;
++                        }
++                    }
+                     if (logic_overlap < cfg.logic_overlap_stop ||
+                         (logic_overlap < 2 * cfg.logic_overlap_stop && iter > (best_overlap_iter + 50))) {
++                        if (cfg.keep_best && !best_snapshot.empty()) {
++                            for (int i = 0; i < int(ccells.size()); i++) {
++                                if (mcells.at(i).is_fixed)
++                                    continue;
++                                mcells.at(i).pos = mcells.at(i).ref_pos = best_snapshot.at(i);
++                            }
++                            log_info("Keep-best: legalising the snapshot of iter %d (slack metric %.0f), last iter %d.\n",
++                                     best_metric_iter, best_metric, iter);
++                        }
++                        if (cfg.ilr_every > 0)
++                            log_info("Local refinement: %d passes, %d kept.\n", ilr_passes, ilr_kept);
+                         legalise_step(false);
+                         break;
+                     }
+diff --git a/common/place/placer_static.h b/common/place/placer_static.h
+index e8c17547..af7afdb0 100644
+--- a/common/place/placer_static.h
++++ b/common/place/placer_static.h
+@@ -91,6 +91,16 @@ struct PlacerStaticCfg
+     // Preconditioner from the cell's summed net (timing) weights instead of its pin count (Mai et al. TCAD 2024).
+     bool weighted_precond = false;
+     float arc_ratio = 0.0f, arc_exp = 8.0f, arc_min_crit = 0.5f, arc_start_overlap = 0.3f;
++
++
++
++
++
++    int ilr_every = 0;
++    float ilr_window = 4.0f, ilr_frac = 0.05f, ilr_overlap = 0.3f, ilr_quant = 0.002f;
++
++
++    bool keep_best = false;
+     // groups of cells that should be placed together.
+     // groups < logic_groups are logic like LUTs and FFs, further groups for BRAM/DSP/misc
+     std::vector<StaticCellGroupCfg> cell_groups;
+diff --git a/himbaechel/uarch/xilinx/xilinx.cc b/himbaechel/uarch/xilinx/xilinx.cc
+index a492be86..d48490e6 100644
+--- a/himbaechel/uarch/xilinx/xilinx.cc
++++ b/himbaechel/uarch/xilinx/xilinx.cc
+@@ -150,6 +150,11 @@ po::options_description XilinxImpl::getUArchOptions()
+                            "static placer: legalise the block RAMs by a global assignment to sites, cheapest "
+                            "(timing-weighted predicted delay to their neighbours) first, instead of the nearest free "
+                            "site");
++    specific.add_options()("static-ilr", po::value<std::string>(),
++                           "static placer: interleaved local refinement EVERY[,WINDOW[,FRAC[,OVERLAP]]], e.g. 10,4,0.05,0.3: "
++                           "critical cells move toward their connections between iterations, kept only if the "
++                           "estimated slack improved");
++    specific.add_options()("static-keep-best", "static placer: legalise the late iteration with the best estimated slack");
+     specific.add_options()("static-group-util", po::value<std::string>(),
+                            "static placer: target utilisation per cell group COMB,FF,RAM,DSP (spacers fill each group "
+                            "up to it); default: --placer-static-target-util for all");
+@@ -1479,6 +1484,14 @@ void XilinxImpl::configurePlacerStatic(PlacerStaticCfg &cfg)
+         log_info("Static placer target utilisation per group: COMB %.2f FF %.2f RAM %.2f DSP %.2f.\n", u[0], u[1], u[2],
+                  u[3]);
+     }
++    cfg.keep_best = ctx->args.options.count("static-keep-best") > 0;
++    if (ctx->args.options.count("static-ilr")) {
++        std::string s = ctx->args.options.at("static-ilr").as<std::string>();
++        if (sscanf(s.c_str(), "%d,%f,%f,%f", &cfg.ilr_every, &cfg.ilr_window, &cfg.ilr_frac, &cfg.ilr_overlap) < 1)
++            log_error("-o static-ilr expects EVERY[,WINDOW[,FRAC[,OVERLAP]]], got '%s'\n", s.c_str());
++        log_info("Static placer local refinement: every %d iterations, window %g tiles, %g of the cells, below overlap %g.\n",
++                 cfg.ilr_every, cfg.ilr_window, cfg.ilr_frac, cfg.ilr_overlap);
++    }
+     cfg.get_cell_area_override = [this](Context *ctx, const CellInfo *ci) -> std::optional<StaticRect> {
+         if (ci->type != id_SLICE_LUTX)
+             return {};
+-- 
+2.53.0
+

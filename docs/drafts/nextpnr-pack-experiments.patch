@@ -1,0 +1,997 @@
+diff --git a/common/place/placer_static.cc b/common/place/placer_static.cc
+index 72c8fea2..2b78bac9 100644
+--- a/common/place/placer_static.cc
++++ b/common/place/placer_static.cc
+@@ -1639,6 +1639,26 @@ class StaticPlacer
+         update_nets(true);
+         float post_hpwl = system_hpwl();
+         log_info("HPWL after legalise: %f (delta: %f)\n", post_hpwl, post_hpwl - pre_hpwl);
++        if (cfg.legal_cost_radius > 0)
++            log_info("legal-cost: %d cells placed by cost within %d tiles, %d fell back to the search\n",
++                     legal_cost_placed, cfg.legal_cost_radius, legal_cost_fallback);
++        if (!dsp_bram && !cfg.gp_dump.empty()) {
++            std::ofstream df(cfg.gp_dump);
++            auto to_bel = [](const std::vector<int> &m, float p) {
++                int i = std::max(0, std::min(int(p), int(m.size()) - 1));
++                return float(m.at(i)) + (p - float(i));
++            };
++            for (auto &cell : ctx->cells) {
++                CellInfo *ci = cell.second.get();
++                if (ci->udata < 0 || ci->udata >= int(mcells.size()) || ci->bel == BelId())
++                    continue;
++                auto &mc = mcells.at(ci->udata);
++                Loc l = ctx->getBelLocation(ci->bel);
++                df << ci->name.str(ctx) << '\t' << ci->type.str(ctx) << '\t' << to_bel(place_x_to_bel_x, mc.solver_pos.x)
++                   << '\t' << to_bel(place_y_to_bel_y, mc.solver_pos.y) << '\t' << l.x << '\t' << l.y << '\t' << l.z
++                   << '\t' << ctx->nameOfBel(ci->bel) << '\n';
++            }
++        }
+         if (ctx->verbose) {
+             std::vector<float> disp_by_group(cfg.cell_groups.size());
+             for (int i = 0; i < int(ccells.size()); i++) {
+@@ -1676,6 +1696,175 @@ class StaticPlacer
+             to_legalise.emplace(1, ci->name);
+         }
+     }
++    int legal_cost_placed = 0, legal_cost_fallback = 0;
++    bool legalise_by_cost(CellInfo *ci, FastBels::FastBelsData *fb)
++    {
++        struct Arc
++        {
++            Loc other;
++            IdString port, other_port;
++            bool is_driver;
++            float w;
++            CellPortKey sink_key;
++        };
++        std::vector<Arc> arcs;
++        auto loc_of = [&](CellInfo *o) {
++            RealPair p = cell_loc(o, false);
++            return Loc(int(p.x), int(p.y), 0);
++        };
++        for (auto &port : ci->ports) {
++            NetInfo *ni = port.second.net;
++            if (ni == nullptr || ni->driver.cell == nullptr || ni->users.entries() > 64)
++                continue;
++            if (cfg.glbBufTypes.count(ni->driver.cell->type))
++                continue;
++            if (ni->driver.cell == ci) {
++                for (auto usr : ni->users) {
++                    if (usr.cell == ci || (usr.cell->udata == -1 && usr.cell->bel == BelId()))
++                        continue;
++                    float c = cfg.timing_driven ? tmg.get_criticality(CellPortKey(usr)) : 0;
++                    arcs.push_back({loc_of(usr.cell), port.first, usr.port, true,
++                                    float(1.0 + cfg.timing_weight * std::pow(double(c), double(cfg.crit_exp))),
++                                    CellPortKey(usr)});
++                }
++            } else if (port.second.type == PORT_IN) {
++                CellInfo *drv = ni->driver.cell;
++                if (drv->udata == -1 && drv->bel == BelId())
++                    continue;
++                float c = cfg.timing_driven ? tmg.get_criticality(CellPortKey(ci->name, port.first)) : 0;
++                arcs.push_back({loc_of(drv), port.first, ni->driver.port, false,
++                                float(1.0 + cfg.timing_weight * std::pow(double(c), double(cfg.crit_exp))),
++                                CellPortKey(ci->name, port.first)});
++            }
++        }
++        auto &mc = mcells.at(ci->udata);
++        int cx = place_x_to_bel_x.at(std::max(0, std::min(int(mc.pos.x), width - 1)));
++        int cy = place_y_to_bel_y.at(std::max(0, std::min(int(mc.pos.y), height - 1)));
++
++
++        struct NetBox
++        {
++            int x0, y0, x1, y1;
++            float base;
++        };
++        std::vector<NetBox> net_boxes;
++        std::vector<float> arc_slack, arc_d0;
++        if (cfg.legal_cost_mode == 1) {
++            Loc here(int(mc.pos.x), int(mc.pos.y), 0);
++            std::vector<NetInfo *> seen;
++            for (auto &port : ci->ports) {
++                NetInfo *ni = port.second.net;
++                if (ni == nullptr || ni->driver.cell == nullptr || ni->users.entries() > 64 ||
++                    std::find(seen.begin(), seen.end(), ni) != seen.end())
++                    continue;
++                if (cfg.glbBufTypes.count(ni->driver.cell->type))
++                    continue;
++                seen.push_back(ni);
++                NetBox nb{1 << 30, 1 << 30, -(1 << 30), -(1 << 30), 0};
++                auto add = [&](CellInfo *o) {
++                    if (o == ci || (o->udata == -1 && o->bel == BelId()))
++                        return;
++                    Loc l = loc_of(o);
++                    nb.x0 = std::min(nb.x0, l.x);
++                    nb.x1 = std::max(nb.x1, l.x);
++                    nb.y0 = std::min(nb.y0, l.y);
++                    nb.y1 = std::max(nb.y1, l.y);
++                };
++                add(ni->driver.cell);
++                for (auto &usr : ni->users)
++                    if (usr.cell != nullptr)
++                        add(usr.cell);
++                if (nb.x1 < nb.x0)
++                    continue;
++                nb.base = float((std::max(nb.x1, here.x) - std::min(nb.x0, here.x)) +
++                                (std::max(nb.y1, here.y) - std::min(nb.y0, here.y)));
++                net_boxes.push_back(nb);
++            }
++            for (auto &a : arcs) {
++                float sl = 1e9f;
++                if (cfg.timing_driven) {
++                    try {
++                        delay_t s = tmg.get_setup_slack(a.sink_key);
++                        if (s > -1000000000 && s < 1000000000)
++                            sl = float(s);
++                    } catch (...) {
++                    }
++                }
++                arc_slack.push_back(sl);
++                arc_d0.push_back(float(a.is_driver ? cfg.predict_delay(ctx, cfg, here, a.port, a.other, a.other_port)
++                                                  : cfg.predict_delay(ctx, cfg, a.other, a.other_port, here, a.port)));
++            }
++        }
++        struct Tile
++        {
++            float cost;
++            int x, y;
++        };
++        std::vector<Tile> tiles;
++        const int R = cfg.legal_cost_radius;
++        for (int x = std::max(0, cx - R); x <= cx + R; x++) {
++            if (x >= int(fb->size()))
++                break;
++            for (int y = std::max(0, cy - R); y <= cy + R; y++) {
++                if (y >= int(fb->at(x).size()))
++                    break;
++                if (fb->at(x).at(y).empty())
++                    continue;
++                Loc pl = get_place_loc(Loc(x, y, 0));
++                float cost = cfg.legal_cost_disp * float(std::abs(x - cx) + std::abs(y - cy));
++                if (cfg.legal_cost_mode == 1) {
++
++                    for (auto &nb : net_boxes) {
++                        int x0 = std::min(nb.x0, pl.x), x1 = std::max(nb.x1, pl.x);
++                        int y0 = std::min(nb.y0, pl.y), y1 = std::max(nb.y1, pl.y);
++                        cost += float((x1 - x0) + (y1 - y0)) - nb.base;
++                    }
++                    float tc = 0;
++                    for (size_t ai = 0; ai < arcs.size(); ai++) {
++                        auto &a = arcs[ai];
++                        if (arc_slack[ai] > 1e8f)
++                            continue;
++                        float d_new = float(a.is_driver ? cfg.predict_delay(ctx, cfg, pl, a.port, a.other, a.other_port)
++                                                        : cfg.predict_delay(ctx, cfg, a.other, a.other_port, pl, a.port));
++                        float so = std::min(arc_slack[ai], 0.0f);
++                        float sn = std::min(arc_slack[ai] - (d_new - arc_d0[ai]), 0.0f);
++                        if (so == 0 && sn == 0)
++                            continue;
++                        float worsen = std::max(0.0f, so - sn);
++                        float viol = -std::min(so, sn);
++                        float b = 0.002f * (sn < so ? 8.0f : 1.0f) * (1.0f + (viol / 2000.0f) * (viol / 2000.0f));
++                        tc += 0.01f * worsen + b * viol;
++                    }
++                    cost += cfg.legal_cost_k * tc;
++                } else {
++                    for (auto &a : arcs)
++                        cost += a.w * float(a.is_driver ? cfg.predict_delay(ctx, cfg, pl, a.port, a.other, a.other_port)
++                                                        : cfg.predict_delay(ctx, cfg, a.other, a.other_port, pl, a.port));
++                }
++                tiles.push_back({cost, x, y});
++            }
++        }
++        std::stable_sort(tiles.begin(), tiles.end(), [](const Tile &a, const Tile &b) { return a.cost < b.cost; });
++        for (auto &t : tiles) {
++            for (auto bel : fb->at(t.x).at(t.y)) {
++                if (!ci->testRegion(bel) || !ctx->checkBelAvail(bel))
++                    continue;
++                ctx->bindBel(bel, ci, STRENGTH_WEAK);
++                if (!ctx->isBelLocationValid(bel)) {
++                    ctx->unbindBel(bel);
++                    continue;
++                }
++                Loc loc = get_place_loc(ctx->getBelLocation(bel));
++                mc.pos = mc.ref_pos = RealPair(loc, 0.5);
++                mc.is_fixed = true;
++                legal_cost_placed++;
++                return true;
++            }
++        }
++        legal_cost_fallback++;
++        return false;
++    }
++
+     // Strict placement legalisation, performed after the initial HeAP spreading
+     void legalise_placement_strict(bool require_validity = true)
+     {
+@@ -1695,6 +1884,9 @@ class StaticPlacer
+             // log_info("   Legalising %s (%s) %d\n", top.second.c_str(ctx), ci->type.c_str(ctx), top.first);
+             FastBels::FastBelsData *fb;
+             fast_bels.getBelsForCellType(ci->type, &fb);
++            if (cfg.legal_cost_radius > 0 && ci->cluster == ClusterId() && ci->udata != -1 &&
++                mcells.at(ci->udata).group < cfg.logic_groups && legalise_by_cost(ci, fb))
++                continue;
+             int radius = 0;
+             int iter = 0;
+             int iter_at_radius = 0;
+diff --git a/common/place/placer_static.h b/common/place/placer_static.h
+index e8c17547..6b370aad 100644
+--- a/common/place/placer_static.h
++++ b/common/place/placer_static.h
+@@ -91,6 +91,18 @@ struct PlacerStaticCfg
+     // Preconditioner from the cell's summed net (timing) weights instead of its pin count (Mai et al. TCAD 2024).
+     bool weighted_precond = false;
+     float arc_ratio = 0.0f, arc_exp = 8.0f, arc_min_crit = 0.5f, arc_start_overlap = 0.3f;
++
++
++
++    int legal_cost_radius = 0;
++    float legal_cost_disp = 0;
++
++
++
++    int legal_cost_mode = 0;
++    float legal_cost_k = 1.0f;
++
++    std::string gp_dump;
+     // groups of cells that should be placed together.
+     // groups < logic_groups are logic like LUTs and FFs, further groups for BRAM/DSP/misc
+     std::vector<StaticCellGroupCfg> cell_groups;
+diff --git a/himbaechel/uarch/xilinx/sa_refine.cc b/himbaechel/uarch/xilinx/sa_refine.cc
+index 0601770d..9b264192 100755
+--- a/himbaechel/uarch/xilinx/sa_refine.cc
++++ b/himbaechel/uarch/xilinx/sa_refine.cc
+@@ -87,6 +87,27 @@ struct SARefine
+     double p_hard = 0.05;
+     int hard_win = 12;
+     int slicemask = 3;
++
++
++    int xmux_ps = 0;
++
++
++
++
++    int ramflat = 0, ramc_ps = 0;
++
++
++    int wl_span = 0;
++
++    int wl_pass = 0;
++
++
++
++    int pin_cap = 0;
++    double pin_w = 0;
++    dict<int, int> tile_pin;
++    std::vector<int> cell_pin;
++    double pin_total = 0;
+ 
+     std::vector<NetInfo *> nets;
+     std::vector<int> saved_net_udata;
+@@ -164,19 +185,34 @@ struct SARefine
+         if (sb.tile == db.tile) {
+             Loc sl = ctx->getBelLocation(sb), dl = ctx->getBelLocation(db);
+             const bool same_slice = (sl.z >> 6) == (dl.z >> 6);
+-            if (!same_slice)
+-                return tile_ps;
+             const int st = sl.z & 0xF;
++            const delay_t xm = (st == BEL_5LUT || st == BEL_FF2) ? xmux_ps : 0;
++            if (!same_slice)
++                return tile_ps + xm;
+             const bool ff_src = st == BEL_FF || st == BEL_FF2;
+             const bool lut_in = dp.in(id_A1, id_A2, id_A3, id_A4, id_A5, id_A6);
+             if (lut_in)
+-                return site_lut_ps;
++                return site_lut_ps + xm;
+             if (!ff_src && (dp == id_D || dp.in(id_S0, id_S1, id_S2, id_S3, id_DI0, id_DI1, id_DI2, id_DI3) ||
+                             dp.in(id_I0, id_I1)))
+                 return 0;
+-            return site_other_ps;
++            return site_other_ps + xm;
+         }
+         Loc sl = ctx->getBelLocation(sb), dl = ctx->getBelLocation(db);
++        if (ramflat > 0 || ramc_ps != 0) {
++            IdString bt = ctx->getBelType(sb);
++            if (bt.in(id_RAMB36E1_RAMB36E1, id_RAMB18E1_RAMB18E1)) {
++                int dx = dl.x - sl.x, dy = dl.y - sl.y;
++                if (ramflat > 0) {
++                    if (std::abs(dx) < ramflat)
++                        dx = dx < 0 ? -ramflat : ramflat;
++                    dy = dy > 0 ? dy : (dy < -4 ? dy + 4 : 0);
++                }
++                delay_t rm = impl->delay_matrix_lookup(dx, dy);
++                if (rm >= 0)
++                    return alpha_ps + delay_t(beta * rm) + ramc_ps;
++            }
++        }
+         delay_t m = impl->delay_matrix_lookup(dl.x - sl.x, dl.y - sl.y);
+         if (m < 0) {
+             int ax = std::abs(dl.x - sl.x), ay = std::abs(dl.y - sl.y);
+@@ -184,6 +220,11 @@ struct SARefine
+                       20 * std::max(ay - 6, 0) + 300)) /
+                 2;
+         }
++        if (xmux_ps) {
++            const int st = sl.z & 0xF;
++            if (st == BEL_5LUT || st == BEL_FF2)
++                return alpha_ps + delay_t(beta * m) + xmux_ps;
++        }
+         return alpha_ps + delay_t(beta * m);
+     }
+ 
+@@ -247,7 +288,7 @@ struct SARefine
+             if (clk)
+                 continue;
+             net_tm[ni->udata] = 1;
+-            net_wl[ni->udata] = int(ni->users.entries()) <= wl_fanout;
++            net_wl[ni->udata] = int(ni->users.entries()) <= wl_fanout && (wl_span <= 0 || bbox(ni) <= wl_span);
+             arc_d[ni->udata].assign(ni->users.capacity(), 0);
+             arc_w[ni->udata].assign(ni->users.capacity(), 0);
+             for (auto ue : ni->users.enumerate()) if (const PortRef &usr = ue.value; true)
+@@ -377,6 +418,64 @@ struct SARefine
+         totals();
+     }
+ 
++
++    int pin_weight(const CellInfo *ci) const
++    {
++        int tw = 0;
++        if (ci->type == id_SLICE_LUTX)
++            tw = (ci->attrs.count(id_X_LUT_AS_DRAM) || ci->attrs.count(id_X_LUT_AS_SRL)) ? 2 : 1;
++        else if (ci->type == id_SLICE_FFX)
++            tw = 2;
++        if (tw == 0)
++            return 0;
++        int n = 0;
++        for (auto &port : ci->ports)
++            if (port.second.type == PORT_IN && port.second.net != nullptr && net_tm[port.second.net->udata])
++                n++;
++        return n * tw;
++    }
++    double pin_pen(int d) const { return d > pin_cap ? double(d - pin_cap) : 0.0; }
++    void pin_init()
++    {
++        cell_pin.assign(cells.size(), 0);
++        tile_pin.clear();
++        pin_total = 0;
++        if (pin_w <= 0)
++            return;
++        for (auto *ci : cells) {
++            if (ci->bel == BelId())
++                continue;
++            cell_pin[ci->udata] = pin_weight(ci);
++            tile_pin[ci->bel.tile] += cell_pin[ci->udata];
++        }
++        for (auto &tp : tile_pin)
++            pin_total += pin_pen(tp.second);
++    }
++
++    double pin_delta(bool apply)
++    {
++        if (pin_w <= 0)
++            return 0;
++        dict<int, int> ch;
++        for (auto &o : mv_old) {
++            int w = cell_pin[o.first->udata];
++            if (w == 0 || o.first->bel.tile == o.second.tile)
++                continue;
++            ch[o.second.tile] -= w;
++            ch[o.first->bel.tile] += w;
++        }
++        double d = 0;
++        for (auto &c : ch) {
++            int before = tile_pin.count(c.first) ? tile_pin.at(c.first) : 0;
++            d += pin_pen(before + c.second) - pin_pen(before);
++            if (apply)
++                tile_pin[c.first] = before + c.second;
++        }
++        if (apply)
++            pin_total += d;
++        return d;
++    }
++
+     // ---- moves ----
+     std::vector<std::pair<CellInfo *, BelId>> mv_old;
+     std::vector<int> touched_nets;
+@@ -505,6 +604,8 @@ struct SARefine
+         double dwl, dt;
+         delta(dwl, dt);
+         double c = (1.0 - lambda) * dwl / wl_norm + lambda * dt / t_norm;
++        if (pin_w > 0)
++            c += pin_w * pin_delta(false) / std::max<double>(1.0, double(movable_cells.size()));
+         n_move++;
+         kind_try[kind]++;
+         if (probing) {
+@@ -514,6 +615,7 @@ struct SARefine
+             return false;
+         }
+         if (c <= 0 || (temp > 0 && rnd() < std::exp(-c / temp))) {
++            pin_delta(true);
+             commit();
+             n_accept++;
+             kind_acc[kind]++;
+@@ -973,6 +1075,20 @@ struct SARefine
+                 rmin = std::max(1, int(x));
+             else if (k == "kinds")
+                 kinds = int(x);
++            else if (k == "ramflat")
++                ramflat = int(x);
++            else if (k == "ramc")
++                ramc_ps = int(x);
++            else if (k == "wlspan")
++                wl_span = int(x);
++            else if (k == "wlpass")
++                wl_pass = int(x);
++            else if (k == "pincap")
++                pin_cap = int(x);
++            else if (k == "pinw")
++                pin_w = x;
++            else if (k == "xmux")
++                xmux_ps = int(x);
+             else if (k == "greedy")
+                 greedy_end = int(x);
+             else
+@@ -1009,6 +1125,29 @@ struct SARefine
+             return;
+         }
+         long moves_per_temp = long(inner * movable_cells.size());
++        pin_init();
++        if (pin_w > 0)
++            log_info("SA refinement: pin demand above %d per tile: %.0f in total at the start\n", pin_cap, pin_total);
++        if (wl_pass > 0) {
++            const double lambda_keep = lambda;
++            lambda = 0;
++            temp = 0;
++            rlim = rlim0;
++            wl_norm = std::max(1.0, wl_total);
++            t_norm = std::max(1.0, t_total);
++            const double wl_before = wl_total;
++            for (int k = 0; k < wl_pass; k++)
++                for (long m = 0; m < moves_per_temp; m++)
++                    one_move();
++            lambda = lambda_keep;
++            totals();
++            analyse();
++            log_info("SA refinement: wirelength pass, %d sweeps, bounding-box wirelength %.0f -> %.0f\n", wl_pass,
++                     wl_before, wl_total);
++            n_move = n_accept = 0;
++            for (int k = 0; k < 5; k++)
++                kind_try[k] = kind_acc[k] = 0;
++        }
+         rlim = rlim0;
+         wl_norm = std::max(1.0, wl_total);
+         t_norm = std::max(1.0, t_total);
+@@ -1073,6 +1212,8 @@ struct SARefine
+                 temp = 0;
+         }
+         double hpwl1 = total_hpwl();
++        if (pin_w > 0)
++            log_info("SA refinement: pin demand above %d per tile: %.0f in total at the end\n", pin_cap, pin_total);
+         if (!dump_file.empty()) {
+             // model setup slack of every flip-flop / block RAM / DSP data endpoint, for flow/sa_endpoints.py
+             std::ofstream df(dump_file);
+@@ -1113,7 +1254,11 @@ void XilinxImpl::sa_refine()
+     const bool replay = ctx->args.options.count("preplaced") || ctx->args.options.count("prerouted");
+     if (!asked || replay)
+         return;
+-    SARefine(ctx, this).run(ctx->args.options.at("sa-refine").as<std::string>());
++    const std::string sa_opts = ctx->args.options.at("sa-refine").as<std::string>();
++
++    if (sa_opts.find("xmux=") != std::string::npos && ctx->args.options.count("lut6-first"))
++        lut6_first();
++    SARefine(ctx, this).run(sa_opts);
+ }
+ 
+ NEXTPNR_NAMESPACE_END
+diff --git a/himbaechel/uarch/xilinx/xilinx.cc b/himbaechel/uarch/xilinx/xilinx.cc
+index 3c845d7f..baf96a5d 100644
+--- a/himbaechel/uarch/xilinx/xilinx.cc
++++ b/himbaechel/uarch/xilinx/xilinx.cc
+@@ -33,6 +33,7 @@
+ 
+ #include "xilinx.h"
+ #include <fstream>
++#include "timing.h"
+ #include <boost/algorithm/string.hpp>
+ 
+ #include "himbaechel_helpers.h"
+@@ -84,6 +85,23 @@ po::options_description XilinxImpl::getUArchOptions()
+                            "detour, larger ones by a feedthrough LUT; optional value sets the max passes (default 8)");
+     specific.add_options()("lut6-first", "after placement, move a LUT alone on a 5LUT to its 6LUT and a flip-flop alone on "
+                            "an x5FF to its xFF where the tile stays legal (their outputs then avoid the slower xMUX pin)");
++    specific.add_options()("xmux-avoid", po::value<int>(),
++                           "placement rules against the slower AMUX..DMUX slice outputs, bit mask: 1 = no "
++                           "flip-flop on an x5FF bel next to one on the xFF of the same letter (4 flip-flops "
++                           "per slice with -o lut6-first), 2 = no LUT on a 5LUT whose output leaves the slice "
++                           "position while the 6LUT of the letter is used (packed clusters are exempt), "
++                           "4 = no flip-flop alone on an x5FF");
++    specific.add_options()("lut-pin-crit", po::value<std::string>(),
++                           "router: keep arcs that are not timing-critical off the fast LUT input pins. A LUT "
++                           "permutation pip onto physical pin p costs PS * (1 - crit^2)^EXP * fast(p) more (lut-pin-crit=PS[,EXP], EXP 1 by default), fast = "
++                           "0 for A1 .. 1 for A5/A6, so the slack inputs of a LUT take A1/A2 and leave A5/A6 "
++                           "to the inputs that need them (off: every arc prefers the fast pins)");
++    specific.add_options()("pin-slack-dump", po::value<std::string>(),
++                           "after routing, write the setup slack of every LUT input (cell, port, ns) to FILE");
++    specific.add_options()("lut-pin-sort", po::value<std::string>()->implicit_value("1"),
++                           "after routing, give the inputs of every LUT that is alone on its letter the "
++                           "physical pins in the order of their setup slack (most critical on A6/A5, then "
++                           "A4 .. A1) and reroute the nets whose pin changed; value = number of rounds");
+     specific.add_options()("lut-a6-perm", "with a chipdb that has the A6 LUT permutation pips: let the router put "
+                            "an input of a LUT that sits alone on the 6LUT on the A6 pin (off: those pips are unused)");
+     specific.add_options()("carry-di-bypass", po::value<std::string>()->implicit_value(""),
+@@ -130,6 +148,13 @@ po::options_description XilinxImpl::getUArchOptions()
+                            "static placer: weight of the vertical wirelength gradient (default 1); >1 flattens the placement");
+     specific.add_options()("static-hpwl-y", po::value<int>(),
+                            "static placer: wirelength weight of a vertical tile step (default 1)");
++    specific.add_options()("legal-cost", po::value<std::string>(),
++                           "static placer legaliser: an unclustered LUT / flip-flop takes the cheapest free legal "
++                           "bel within R tiles of its solver position (cost: timing-weighted predicted delay of "
++                           "its arcs + DISP per tile of displacement), value R[,DISP[,MODE[,K]]]; MODE 1: exact wirelength change + K x a "
++                           "negative-slack-only timing term; off: the random search");
++    specific.add_options()("gp-dump", po::value<std::string>(),
++                           "static placer: write each cell's solver position and its bel after legalisation to FILE");
+     specific.add_options()("static-delay", po::value<std::string>(),
+                            "static placer arc delay estimate C,Y1,Y2,X1,X2 in ps: C + Y1*min(dy,6) + Y2*max(dy-6,0) + "
+                            "X1*min(dx,12) + X2*max(dx-12,0) (default 500,48,24,24,12)");
+@@ -618,6 +643,14 @@ if (cell.second->type.in(id_BUFR, id_BUFR_BUFR)) {
+                 return true;
+         }
+     } else if (pip_type == PIP_LUT_PERMUTATION) {
++        if (!lut_pin_force.empty()) {
++            auto forced = lut_pin_force.find(std::make_pair(int(pip.tile), int((extra_data.pip_config >> 8) & 0xF)));
++            if (forced != lut_pin_force.end()) {
++                int want = forced->second[extra_data.pip_config & 0xF];
++                if (want >= 0 && want != ((extra_data.pip_config >> 4) & 0xF))
++                    return true;
++            }
++        }
+         const bool a6_for_another_input = ((extra_data.pip_config >> 4) & 0xF) == 5 && (extra_data.pip_config & 0xF) != 5;
+         if (a6_for_another_input) {
+             // Only in a chipdb built with the A6 permutation pips: a logical input 1-5 of a LUT that sits alone on
+@@ -995,6 +1028,8 @@ void XilinxImpl::close_routed_tiles()
+ 
+ void XilinxImpl::prePlace()
+ {
++    if (ctx->args.options.count("xmux-avoid"))
++        xmux_avoid = ctx->args.options.at("xmux-avoid").as<int>();
+     apply_holdbufs();
+     apply_preplaced();
+     close_routed_tiles();
+@@ -1287,6 +1322,29 @@ void XilinxImpl::configureRouter2(Router2Cfg &cfg)
+     cfg.bb_margin_y = 4;
+     cfg.backwards_max_iter = 200;
+     cfg.perf_profile = true;
++    if (ctx->args.options.count("lut-pin-crit")) {
++
++
++        const std::string pcs = ctx->args.options.at("lut-pin-crit").as<std::string>();
++        const float k = std::atof(pcs.c_str()) / 1000.0f;
++        const auto pcc = pcs.find(',');
++        const float pexp = pcc == std::string::npos ? 1.0f : float(std::atof(pcs.c_str() + pcc + 1));
++        log_info("router: slack arcs pay %.3f ns for the fast LUT pins (-o lut-pin-crit)\n", k);
++        cfg.get_base_cost = [k, pexp](Context *ctx, WireId wire, PipId pip, float crit_weight) {
++            float c = default_base_cost(ctx, wire, pip, crit_weight);
++            if (pip == PipId())
++                return c;
++            const auto &pd = chip_pip_info(ctx->chip_info, pip);
++            if (pd.flags != PIP_LUT_PERMUTATION)
++                return c;
++            const auto &ed = *reinterpret_cast<const XlnxPipExtraDataPOD *>(pd.extra_data.get());
++            static const float fast[6] = {0.0f, 0.06f, 0.46f, 0.54f, 1.0f, 1.0f};
++            int phys = (ed.pip_config >> 4) & 0xF;
++            if (phys < 0 || phys > 5)
++                return c;
++            return c + k * (pexp == 1.0f ? crit_weight : std::pow(crit_weight, pexp)) * fast[phys];
++        };
++    }
+ }
+ 
+ void XilinxImpl::configurePlacerHeap(PlacerHeapCfg &cfg)
+@@ -1340,6 +1398,21 @@ void XilinxImpl::configurePlacerStatic(PlacerStaticCfg &cfg)
+     if (ctx->args.options.count("static-grad-y"))
+         cfg.grad_scale_y = ctx->args.options.at("static-grad-y").as<float>();
+ 
++    if (ctx->args.options.count("legal-cost")) {
++        const std::string lc = ctx->args.options.at("legal-cost").as<std::string>();
++        cfg.legal_cost_radius = std::max(0, std::atoi(lc.c_str()));
++        const auto lcc = lc.find(',');
++        if (lcc != std::string::npos)
++            cfg.legal_cost_disp = float(std::atof(lc.c_str() + lcc + 1));
++        const auto lc2 = lcc == std::string::npos ? lcc : lc.find(',', lcc + 1);
++        if (lc2 != std::string::npos)
++            cfg.legal_cost_mode = std::atoi(lc.c_str() + lc2 + 1);
++        const auto lc3 = lc2 == std::string::npos ? lc2 : lc.find(',', lc2 + 1);
++        if (lc3 != std::string::npos)
++            cfg.legal_cost_k = float(std::atof(lc.c_str() + lc3 + 1));
++    }
++    if (ctx->args.options.count("gp-dump"))
++        cfg.gp_dump = ctx->args.options.at("gp-dump").as<std::string>();
+     cfg.glbBufTypes.insert(id_PSEUDO_GND);
+     cfg.glbBufTypes.insert(id_PSEUDO_VCC);
+     cfg.glbBufTypes.insert(id_BUFGCTRL);
+@@ -1491,6 +1564,8 @@ void XilinxImpl::configurePlacerStatic(PlacerStaticCfg &cfg)
+ void XilinxImpl::preRoute()
+ {
+     lut_a6_perm = ctx->args.options.count("lut-a6-perm");
++    if (ctx->args.options.count("xmux-avoid"))
++        xmux_avoid = ctx->args.options.at("xmux-avoid").as<int>();
+     if (!cell_tags_set) {
+         // We loaded a pre-placed design. Need to set tags and update bel-cell map
+         assign_cell_tags();
+@@ -2036,14 +2111,325 @@ void XilinxImpl::apply_prerouted()
+              bound_nets, pruned, missing, collided);
+ }
+ 
++void XilinxImpl::lut_pin_sort()
++{
++
++    const std::string ps_opt = ctx->args.options.at("lut-pin-sort").as<std::string>();
++    const int rounds = std::max(1, std::atoi(ps_opt.c_str()));
++    const auto ps_comma = ps_opt.find(',');
++    const int ps_mode = ps_comma == std::string::npos ? 0 : std::atoi(ps_opt.c_str() + ps_comma + 1);
++    const auto ps_comma2 = ps_comma == std::string::npos ? std::string::npos : ps_opt.find(',', ps_comma + 1);
++
++    const float ps_margin = ps_comma2 == std::string::npos ? -1.0f : float(std::atof(ps_opt.c_str() + ps_comma2 + 1)) / 1000.0f;
++    const IdString ports[6] = {id_A1, id_A2, id_A3, id_A4, id_A5, id_A6};
++    Router2Cfg rcfg(ctx);
++    configureRouter2(rcfg);
++    struct Cand
++    {
++        std::pair<int, int> key;
++        std::array<int, 6> want;
++        std::array<NetInfo *, 6> in_net;
++        std::vector<int> ins;
++        float min_slack;
++        bool changed;
++        int moved;
++    };
++
++    auto worst_lut_slack = [&](TimingAnalyser &tmg) {
++        float w = 1e9f;
++        for (auto &cell : ctx->cells) {
++            CellInfo *ci = cell.second.get();
++            for (auto &port : ci->ports) {
++                if (port.second.type != PORT_IN || port.second.net == nullptr)
++                    continue;
++                try {
++                    float sl = ctx->getDelayNS(tmg.get_setup_slack(CellPortKey(ci->name, port.first)));
++                    if (sl > -1e5f && sl < 1e5f)
++                        w = std::min(w, sl);
++                } catch (...) {
++                }
++            }
++        }
++        return w;
++    };
++    for (int round = 0; round < rounds; round++) {
++        TimingAnalyser tmg(ctx);
++        tmg.setup_only = true;
++        tmg.setup();
++        tmg.run();
++
++        dict<std::pair<int, int>, std::array<int, 6>> cur;
++        for (auto &net : ctx->nets) {
++            for (auto &wire : net.second->wires) {
++                PipId pip = wire.second.pip;
++                if (pip == PipId())
++                    continue;
++                auto &pd = chip_pip_info(ctx->chip_info, pip);
++                if (pd.flags != PIP_LUT_PERMUTATION)
++                    continue;
++                const auto &ed = *reinterpret_cast<const XlnxPipExtraDataPOD *>(pd.extra_data.get());
++                auto key = std::make_pair(int(pip.tile), int((ed.pip_config >> 8) & 0xF));
++                if (!cur.count(key))
++                    cur[key] = {-1, -1, -1, -1, -1, -1};
++                cur[key][ed.pip_config & 0xF] = (ed.pip_config >> 4) & 0xF;
++            }
++        }
++        std::vector<Cand> cands;
++        for (size_t ti = 0; ti < tile_status.size(); ti++) {
++            auto &ts = tile_status.at(ti);
++            if (!ts.lts)
++                continue;
++            for (int z = 0; z < 8; z++) {
++                CellInfo *l6 = ts.lts->cells[(z << 4) | BEL_6LUT], *l5 = ts.lts->cells[(z << 4) | BEL_5LUT];
++                if (l6 == nullptr && l5 == nullptr)
++                    continue;
++                const bool pair = l6 != nullptr && l5 != nullptr;
++                if (pair && !(ps_mode & 2))
++                    continue;
++                CellInfo *lut = l6 ? l6 : l5;
++                bool plain = true;
++                for (CellInfo *lc : {l6, l5}) {
++                    if (lc == nullptr)
++                        continue;
++                    auto tags = get_tags(lc);
++                    if (lc->type != id_SLICE_LUTX || (tags && (tags->lut.is_memory || tags->lut.is_srl)))
++                        plain = false;
++                }
++                if (!plain)
++                    continue;
++                Cand cd;
++                cd.key = std::make_pair(int(ti), z);
++                if (!cur.count(cd.key))
++                    continue;
++                auto &c = cur.at(cd.key);
++
++                std::vector<std::pair<float, int>> ins;
++                bool ok = true;
++                const bool uses_a6 = pair || lut->getPort(id_A6) != nullptr;
++                cd.in_net = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
++                for (int i = 0; i < 5; i++) {
++                    NetInfo *ni = l6 ? l6->getPort(ports[i]) : nullptr;
++                    if (ni == nullptr && l5 != nullptr)
++                        ni = l5->getPort(ports[i]);
++                    cd.in_net[i] = ni;
++                    if (ni == nullptr)
++                        continue;
++                    if (c[i] < 0) {
++                        ok = false;
++                        break;
++                    }
++                    float sl = 1e9f;
++                    for (CellInfo *lc : {l6, l5}) {
++                        if (lc == nullptr || lc->getPort(ports[i]) == nullptr)
++                            continue;
++                        float s1 = 1e9f;
++                        try {
++                            s1 = ctx->getDelayNS(tmg.get_setup_slack(CellPortKey(lc->name, ports[i])));
++                        } catch (...) {
++                        }
++                        if (s1 > -1e5f && s1 < 1e5f) {
++                            sl = std::min(sl, s1);
++                        } else if (ps_mode & 32) {
++
++
++                            for (auto &op : lc->ports) {
++                                if (op.second.type != PORT_OUT || op.second.net == nullptr)
++                                    continue;
++                                for (auto &usr : op.second.net->users) {
++                                    if (usr.cell == nullptr || usr.cell->type != id_CARRY4)
++                                        continue;
++                                    for (auto &cp : usr.cell->ports) {
++                                        if (cp.second.type != PORT_IN || cp.second.net == nullptr)
++                                            continue;
++                                        try {
++                                            float s2 = ctx->getDelayNS(
++                                                    tmg.get_setup_slack(CellPortKey(usr.cell->name, cp.first)));
++                                            if (s2 > -1e5f && s2 < 1e5f)
++                                                sl = std::min(sl, s2);
++                                        } catch (...) {
++                                        }
++                                    }
++                                }
++                            }
++                        }
++
++                    }
++                    ins.emplace_back(sl, i);
++                }
++                if (!ok || ins.size() < ((ps_mode & 1) ? 1u : 2u))
++                    continue;
++                std::vector<int> pins;
++                if (l6 != nullptr && !uses_a6 && lut_a6_perm)
++                    pins.push_back(5);
++                for (int ph : {4, 3, 2, 1, 0})
++                    pins.push_back(ph);
++                std::stable_sort(ins.begin(), ins.end());
++                cd.want = {-1, -1, -1, -1, -1, -1};
++                cd.changed = false;
++                cd.moved = 0;
++                cd.min_slack = ins.front().first;
++                for (size_t k = 0; k < ins.size(); k++) {
++                    cd.want[ins[k].second] = pins.at(k);
++                    cd.ins.push_back(ins[k].second);
++                    if (pins.at(k) != c[ins[k].second]) {
++                        cd.changed = true;
++                        cd.moved++;
++                    }
++                }
++                if (uses_a6 && !pair)
++                    cd.want[5] = 5;
++                cands.push_back(cd);
++            }
++        }
++        const float worst0 = worst_lut_slack(tmg);
++        pool<IdString> ripup;
++        int n_luts = 0, n_changed = 0, n_moved = 0, n_out = 0;
++        for (auto &cd : cands) {
++            if (ps_margin >= 0 && cd.min_slack > worst0 + ps_margin) {
++                n_out++;
++                continue;
++            }
++            n_luts++;
++            if (ps_mode & 16) {
++
++                ripup.insert(cd.in_net[cd.ins.front()]->name);
++                continue;
++            }
++            lut_pin_force[cd.key] = cd.want;
++            if (!cd.changed)
++                continue;
++            n_changed++;
++            n_moved += cd.moved;
++
++            for (int i : cd.ins)
++                ripup.insert(cd.in_net[i]->name);
++        }
++        log_info("lut-pin-sort round %d: %d LUT positions (%d outside the %.3f ns margin of worst slack %.3f ns), %d "
++                 "reordered (%d inputs moved), %d nets rerouted\n",
++                 round + 1, n_luts, n_out, ps_margin, worst0, n_changed, n_moved, int(ripup.size()));
++        if (ripup.empty())
++            break;
++        if (ps_mode & 4) {
++
++            for (auto &net : ctx->nets) {
++                bool weak = !net.second->wires.empty();
++                for (auto &w : net.second->wires)
++                    weak &= w.second.strength <= STRENGTH_STRONG;
++                if (weak)
++                    ripup.insert(net.first);
++            }
++            log_info("lut-pin-sort: full second route, %d nets\n", int(ripup.size()));
++        }
++
++        struct Saved
++        {
++            WireId wire;
++            PipId pip;
++            PlaceStrength strength;
++        };
++        dict<IdString, std::vector<Saved>> saved;
++        if (ps_mode & 8) {
++            for (auto &net : ctx->nets) {
++                auto &v = saved[net.first];
++                for (auto &w : net.second->wires)
++                    v.push_back(Saved{w.first, w.second.pip, w.second.strength});
++            }
++        }
++        for (IdString nn : ripup) {
++            NetInfo *net = ctx->nets.at(nn).get();
++            std::vector<WireId> wires;
++            for (auto &w : net->wires)
++                wires.push_back(w.first);
++            for (WireId w : wires)
++                ctx->unbindWire(w);
++        }
++        router2(ctx, rcfg);
++        if (ps_mode & 8) {
++            TimingAnalyser tmg2(ctx);
++            tmg2.setup_only = true;
++            tmg2.setup();
++            tmg2.run();
++            const float worst1 = worst_lut_slack(tmg2);
++            const bool worse = worst1 < worst0 - 0.001f;
++            log_info("lut-pin-sort: worst slack %.3f -> %.3f ns, second route %s\n", worst0, worst1,
++                     worse ? "dropped (first route restored)" : "kept");
++            if (worse) {
++                lut_pin_force.clear();
++                for (auto &net : ctx->nets) {
++                    std::vector<WireId> wires;
++                    for (auto &w : net.second->wires)
++                        wires.push_back(w.first);
++                    for (WireId w : wires)
++                        ctx->unbindWire(w);
++                }
++                for (auto &net : ctx->nets) {
++                    NetInfo *ni = net.second.get();
++                    for (auto &s : saved.at(net.first)) {
++                        if (s.pip == PipId())
++                            ctx->bindWire(s.wire, ni, s.strength);
++                        else
++                            ctx->bindPip(s.pip, ni, s.strength);
++                    }
++                }
++
++                timing_analysis(ctx, true, true, false, true, true);
++                break;
++            }
++        }
++    }
++    lut_pin_force.clear();
++}
++
+ void XilinxImpl::postRoute()
+ {
++    if (ctx->args.options.count("lut-pin-sort"))
++        lut_pin_sort();
+     // Insert feedthrough buffers on hold-violating arcs and reroute, before
+     // routing is finalised and FASM is written.  No-op unless -o hold-fix.
+     fixup_hold();
++
++
++    dict<std::pair<IdString, IdString>, float> psd_slack;
++    if (ctx->args.options.count("pin-slack-dump")) {
++        TimingAnalyser tmg(ctx);
++        tmg.setup_only = true;
++        tmg.setup();
++        tmg.run();
++        for (auto &cell : ctx->cells) {
++            CellInfo *ci = cell.second.get();
++            if (ci->type != id_SLICE_LUTX)
++                continue;
++            for (auto &port : ci->ports) {
++                if (port.second.type != PORT_IN || port.second.net == nullptr)
++                    continue;
++                try {
++                    float sl = ctx->getDelayNS(tmg.get_setup_slack(CellPortKey(ci->name, port.first)));
++                    auto key = std::make_pair(ci->name, port.second.net->name);
++                    if (!psd_slack.count(key) || sl < psd_slack.at(key))
++                        psd_slack[key] = sl;
++                } catch (...) {
++                }
++            }
++        }
++    }
+     fixup_routing();
+     ctx->assignArchInfo();
+     const ArchArgs &args = ctx->args;
++    if (args.options.count("pin-slack-dump")) {
++        std::ofstream sf(args.options.at("pin-slack-dump").as<std::string>());
++        for (auto &cell : ctx->cells) {
++            CellInfo *ci = cell.second.get();
++            if (ci->type != id_SLICE_LUTX)
++                continue;
++            for (auto &port : ci->ports) {
++                if (port.second.type != PORT_IN || port.second.net == nullptr)
++                    continue;
++                auto it = psd_slack.find(std::make_pair(ci->name, port.second.net->name));
++                if (it != psd_slack.end())
++                    sf << ci->name.str(ctx) << '\t' << port.first.str(ctx) << '\t' << it->second << '\n';
++            }
++        }
++    }
+     if (args.options.count("fasm")) {
+         write_fasm(args.options["fasm"].as<std::string>());
+     }
+diff --git a/himbaechel/uarch/xilinx/xilinx.h b/himbaechel/uarch/xilinx/xilinx.h
+index 347989d6..1b5d1d13 100644
+--- a/himbaechel/uarch/xilinx/xilinx.h
++++ b/himbaechel/uarch/xilinx/xilinx.h
+@@ -175,8 +175,15 @@ struct XilinxImpl : HimbaechelAPI
+     // BUFR, so those wires are a buffer's output rather than general routing.
+     // Cached: is_pip_unavail is on the router's hot path.
+     void lut6_first();
++
++
++    void lut_pin_sort();
++
++    dict<std::pair<int, int>, std::array<int, 6>> lut_pin_force;
+     // -o lut-a6-perm (read in preRoute)
+     bool lut_a6_perm = false;
++
++    int xmux_avoid = 0;
+     mutable bool design_has_bufr = false;
+     mutable bool design_has_bufr_valid = false;
+     bool checkPipAvail(PipId pip) const override { return !is_pip_unavail(pip); }
+diff --git a/himbaechel/uarch/xilinx/xilinx_place.cc b/himbaechel/uarch/xilinx/xilinx_place.cc
+index 18d0d941..d9904696 100644
+--- a/himbaechel/uarch/xilinx/xilinx_place.cc
++++ b/himbaechel/uarch/xilinx/xilinx_place.cc
+@@ -174,6 +174,24 @@ bool XilinxImpl::xc7_logic_tile_valid(IdString tile_type, const LogicTileStatus
+                 if (ff5_q_is_used)
+                     claims++;
+             }
++            if (xmux_avoid) {
++                auto same_cluster = [](const CellInfo *a, const CellInfo *b) {
++                    return a->cluster != ClusterId() && a->cluster == b->cluster;
++                };
++                if ((xmux_avoid & 1) && ff1c != nullptr && ff2c != nullptr && !same_cluster(ff1c, ff2c)) {
++                    NetInfo *q2 = ff2c->getPort(id_Q);
++                    if (q2 != nullptr && !q2->users.empty())
++                        return false;
++                }
++                if ((xmux_avoid & 2) && o5_leaves_position && l6c != nullptr && !same_cluster(l5c, l6c))
++                    return false;
++
++                if ((xmux_avoid & 4) && ff2c != nullptr && ff1c == nullptr) {
++                    NetInfo *q2 = ff2c->getPort(id_Q);
++                    if (q2 != nullptr && !q2->users.empty())
++                        return false;
++                }
++            }
+             bool outmux_oversubscribed = claims > 1;
+             if (outmux_oversubscribed) {
+                 DBG();

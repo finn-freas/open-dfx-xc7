@@ -1,0 +1,39 @@
+diff --git a/ofx/defaults.py b/ofx/defaults.py
+index 1f93462..743e19a 100644
+--- a/ofx/defaults.py
++++ b/ofx/defaults.py
+@@ -48,8 +48,12 @@ CONFIG = {
+         "placer": "auto",
+         # the tuned chipdb + placer_tuning_args, only on the calibrated part(s) and only with the static placer
+         "placer_tuning": True,
++
++
++        "synth_area": False,
+     },
+     "all_off": {
++        "synth_area": False,
+         "hardblock_timing": False,
+         "dsp_cascade": False,
+         "dsp_pipeline": False,
+@@ -70,6 +74,11 @@ CONFIG = {
+                                 "placer_tuning": (b"placer-static-anchor-init", b"sa-refine", b"lut-a6-perm",
+                                                   b"lut6-first", b"static-delay")},
+     "nextpnr_bin": "bin/nextpnr-himbaechel",
++
++
++    "synth_area_cmds": ["read_verilog -icells -lib -specify +/xilinx/abc9_model.v",
++                        "setattr -mod -set abc9_lut 1 =LUT1 =LUT2 =LUT3 =LUT4 =LUT5 =LUT6",
++                        "setattr -mod -set abc9_lut 2 =$__ABC9_LUT7", "setattr -mod -set abc9_lut 4 =$__ABC9_LUT8"],
+ }
+ 
+ 
+@@ -116,6 +125,9 @@ def synth_script(opts, xdc, plugins):
+             loads.append(plugins / "xilinx_dsp_init.so")
+             parts.append(MAP_DSP_XC7.format(xilinx_dsp="xilinx_dsp_init -family xc7"))
+             start = "coarse"
++    if opts["synth_area"]:
++        parts += [f"{SYNTH} -run {start}:map_luts"] + CONFIG["synth_area_cmds"]
++        start = "map_luts"
+     if opts["clkbuf_keep_buffer_inputs"]:
+         loads.append(plugins / "clkbufmap_gapfix.so")
+         parts += [f"{SYNTH} -run {start}:finalize", "clkbufmap_gapfix -buf BUFG O:I; clean"]

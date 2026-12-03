@@ -1,0 +1,1417 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Finn Freas <finn.freas@gmail.com>
+Date: Wed, 11 Nov 2026 00:33:36 -0500
+Subject: [PATCH] xilinx: timing: clocks on pins, redefined clocks, forwarded
+ clocks, Vivado names, port exceptions
+
+XDC forms that were ignored without a message, or timed wrongly:
+
+create_clock on [get_pins]: a clock belongs to a whole net here. A driver
+pin is its net, load pins that are every load of their net are that net,
+the input of a clock buffer is the buffer's output net. A clock on some
+of a net's load pins (a tighter clock for a few registers) was put on the
+whole net without a message and replaced the net's own clock; it is now
+refused with a warning that says so.
+
+A primary clock defined inside the network of another one (create_clock
+on the clock port and again on the net behind its BUFG, as LiteX writes
+it): the two were unrelated, so a set_input_delay against the pad clock
+was checked against a requirement of 0 ns. generate_constraints marks the
+second definition (ClockConstraint::network, ::redefined): the two are
+related by their waveforms, the redefined clock's delay counts from its
+own net, and the reference edge of the port delay is taken at the port,
+which is how Vivado times it.
+
+create_generated_clock on an output port is the clock the design forwards
+(through an ODDR or a buffer): the pad cell carries
+NEXTPNR_FORWARDED_CLOCK, and a set_output_delay / set_input_delay against
+it is timed in the domain of the clock net that drives the port, with the
+delay from that net's driver to the port taken off the path. Only a clock
+forwarded one to one (optionally -invert) is taken. A generated clock
+whose source net gets its clock only behind a buffer is made after
+generate_constraints, which then runs a second time.
+
+set_input_delay / set_output_delay -add_delay keeps the delay against the
+other clock edge (a port carries one entry per reference clock edge,
+separated by ';'); it used to replace it, so a DDR port kept the delays
+of one edge only.
+
+get_cells / get_pins: a name that matches nothing as written is tried
+with the '.' after a generate block read as '/', with a note in the
+log. A register's RTL name without "_reg" is not taken (Vivado matches
+no cell for it either); the warning names the register.
+
+Path exceptions take -from / -to [get_ports] (the port's paths are those
+its I/O delay times; the timing analysis tags them by the pad cell's
+name), set_false_path -from / -to a port alone removes that port's
+check, and -through [get_nets] takes the net's load pins after packing
+(the pins of the netlist are gone where the net feeds a carry input).
+group_path gets a warning that says what is not done.
+
+A design whose XDC has none of these forms is placed and routed as
+before.
+---
+ common/kernel/nextpnr_types.h            |  12 +
+ common/kernel/timing.cc                  | 387 +++++++++++++++++-----
+ common/kernel/timing.h                   |  16 +-
+ common/kernel/timing_log.cc              |   8 +
+ himbaechel/uarch/xilinx/pack.cc          |   9 +-
+ himbaechel/uarch/xilinx/pack.h           |   2 +-
+ himbaechel/uarch/xilinx/pack_clocking.cc |  49 ++-
+ himbaechel/uarch/xilinx/xdc.cc           | 398 ++++++++++++++++++++---
+ himbaechel/uarch/xilinx/xilinx.h         |  19 ++
+ 9 files changed, 762 insertions(+), 138 deletions(-)
+
+diff --git a/common/kernel/nextpnr_types.h b/common/kernel/nextpnr_types.h
+index e8d06d3b..85a77f86 100644
+--- a/common/kernel/nextpnr_types.h
++++ b/common/kernel/nextpnr_types.h
+@@ -396,6 +396,13 @@ struct ClockConstraint
+     delay_t hold_uncertainty = 0;
+     // set_input_jitter of a primary clock (with set_system_jitter, see timing.cc)
+     delay_t input_jitter = 0;
++
++
++
++
++
++    IdString network;
++    bool redefined = false;
+ };
+ 
+ // A timing exception on paths (set_false_path, set_multicycle_path, set_max_delay
+@@ -566,6 +573,11 @@ struct TimingResult
+         IdString endpoint;
+         // A port path: the delay of the register's clock from its pad (min, max)
+         DelayPair clock_latency{0};
++
++
++        IdString forwarded_clock;
++
++        bool reference_is_ideal = false;
+     };
+     std::vector<ConstrainedPath> constrained_paths;
+ };
+diff --git a/common/kernel/timing.cc b/common/kernel/timing.cc
+index db619fc4..510712be 100644
+--- a/common/kernel/timing.cc
++++ b/common/kernel/timing.cc
+@@ -59,6 +59,15 @@ static bool is_false_path_cell(const Context *ctx, IdString cell, bool as_endpoi
+     return attrs.count(ctx->id(as_endpoint ? "NEXTPNR_FALSE_PATH_TO" : "NEXTPNR_FALSE_PATH_FROM"));
+ }
+ 
++
++
++static IdString clock_root(const ClockConstraint *c)
++{
++    if (c->network != IdString())
++        return c->network;
++    return c->master != IdString() ? c->master : c->name;
++}
++
+ // Two clocks of one primary: the setup requirement between a launch and a capture edge, the shortest time
+ // from a launch edge to the next capture edge
+ static bool clock_setup_relationship(const Context *ctx, IdString launch, ClockEdge launch_edge, IdString capture,
+@@ -67,8 +76,7 @@ static bool clock_setup_relationship(const Context *ctx, IdString launch, ClockE
+     const ClockConstraint *lc = clock_constraint(ctx, launch), *cc = clock_constraint(ctx, capture);
+     if (lc == nullptr || cc == nullptr || launch == capture || is_false_clock_pair(ctx, launch, capture))
+         return false;
+-    IdString lroot = lc->master != IdString() ? lc->master : lc->name;
+-    IdString croot = cc->master != IdString() ? cc->master : cc->name;
++    IdString lroot = clock_root(lc), croot = clock_root(cc);
+     if (lroot == IdString() || lroot != croot)
+         return false;
+     // Edges of both waveforms over their common period (at most 1000 launch edges, as Vivado
+@@ -104,8 +112,7 @@ static bool clock_hold_relationship(const Context *ctx, IdString launch, ClockEd
+     const ClockConstraint *lc = clock_constraint(ctx, launch), *cc = clock_constraint(ctx, capture);
+     if (lc == nullptr || cc == nullptr || launch == capture || is_false_clock_pair(ctx, launch, capture))
+         return false;
+-    IdString lroot = lc->master != IdString() ? lc->master : lc->name;
+-    IdString croot = cc->master != IdString() ? cc->master : cc->name;
++    IdString lroot = clock_root(lc), croot = clock_root(cc);
+     if (lroot == IdString() || lroot != croot)
+         return false;
+     int64_t lp = std::llround(ctx->getDelayNS(lc->period.minDelay()) * 1000.0);
+@@ -507,6 +514,12 @@ void TimingAnalyser::identify_related_domains()
+ 
+                 const IdString port = ni->driver.port;
+ 
++
++                if (ni->clkconstr != nullptr && ni->clkconstr->redefined) {
++                    drivers[ni->name] = delay_acc;
++                    return;
++                }
++
+                 bool didGoUpstream = false;
+ 
+                 // Ring oscillator driving the net
+@@ -718,13 +731,13 @@ void TimingAnalyser::walk_forward()
+             auto &pd = ports.at(sp.first);
+             DelayPair init_arrival(0);
+             CellPortKey clock_key;
+-            auto io = io_starts.find(sp.first);
+-            if (io != io_starts.end() && sp.second == IdString()) {
++            const IoDelay *io = sp.second == IdString() ? find_io(io_starts, sp.first, dom_id) : nullptr;
++            if (io != nullptr) {
+                 // set_input_delay: the external delay and the input buffer, less the capture clock's
+                 // delay from its pad to the register (the clock edge at the pad is the reference)
+-                DelayPair latency = io_clock_latency.at(io->second.domain);
+-                init_arrival = DelayPair(io->second.delay.min_delay + io->second.buffer.min_delay - latency.max_delay,
+-                                         io->second.delay.max_delay + io->second.buffer.max_delay - latency.min_delay);
++                DelayPair latency = io_latency(*io);
++                init_arrival = DelayPair(io->delay.min_delay + io->buffer.min_delay - latency.max_delay,
++                                         io->delay.max_delay + io->buffer.max_delay - latency.min_delay);
+             }
+             if (sp.second != IdString()) {
+                 // clocked startpoints have a clock-to-out time
+@@ -836,14 +849,13 @@ void TimingAnalyser::walk_backward()
+                 }
+                 clock_key = CellPortKey(ep.first.cell, ep.second);
+             }
+-            auto io = io_ends.find(ep.first);
+-            if (io != io_ends.end() && ep.second == IdString()) {
++            const IoDelay *io = ep.second == IdString() ? find_io(io_ends, ep.first, dom_id) : nullptr;
++            if (io != nullptr) {
+                 // set_output_delay: the output buffer and the external delay, after the launch
+                 // clock's delay from its pad to the register
+-                DelayPair latency = io_clock_latency.at(io->second.domain);
+-                init_required = DelayPair(
+-                        -(io->second.delay.max_delay + io->second.buffer.max_delay + latency.max_delay),
+-                        -(io->second.delay.min_delay + io->second.buffer.min_delay + latency.min_delay));
++                DelayPair latency = io_latency(*io);
++                init_required = DelayPair(-(io->delay.max_delay + io->buffer.max_delay + latency.max_delay),
++                                          -(io->delay.min_delay + io->buffer.min_delay + latency.min_delay));
+             }
+             // set_multicycle_path -setup N: N-1 more periods to reach the capture edge.
+             // Hold is not moved (Vivado's -setup N -hold N-1).
+@@ -1272,10 +1284,10 @@ CriticalPath TimingAnalyser::build_critical_path_report(domain_id_t domain_pair,
+         }
+     }
+ 
+-    auto io_start = io_starts.find(CellPortKey(sp_cell->name, sp_port.name));
+-    if (io_start != io_starts.end()) {
+-        const IoDelay &io = io_start->second;
+-        DelayPair latency = io_clock_latency.at(io.domain);
++    const IoDelay *io_start = find_io(io_starts, CellPortKey(sp_cell->name, sp_port.name), dp.key.launch);
++    if (io_start != nullptr) {
++        const IoDelay &io = *io_start;
++        DelayPair latency = io_latency(io);
+         auto add = [&](CriticalPath::Segment::Type type, delay_t delay) {
+             CriticalPath::Segment seg;
+             seg.type = type;
+@@ -1352,10 +1364,10 @@ CriticalPath TimingAnalyser::build_critical_path_report(domain_id_t domain_pair,
+         report.segments.push_back(seg_logic);
+     }
+ 
+-    auto io_end = io_ends.find(endpoint);
+-    if (io_end != io_ends.end()) {
+-        const IoDelay &io = io_end->second;
+-        DelayPair latency = io_clock_latency.at(io.domain);
++    const IoDelay *io_end = find_io(io_ends, endpoint, dp.key.capture);
++    if (io_end != nullptr) {
++        const IoDelay &io = *io_end;
++        DelayPair latency = io_latency(io);
+         auto add = [&](CriticalPath::Segment::Type type, delay_t delay) {
+             CriticalPath::Segment seg;
+             seg.type = type;
+@@ -1442,6 +1454,11 @@ void TimingAnalyser::build_crit_path_reports()
+         if (dp.setup_exception >= 0)
+             continue;
+ 
++
++
++        if (io_reference_is_ideal.count(dp.key.launch))
++            continue;
++
+         auto worst_endpoint = get_worst_eps(i, 1);
+         if (worst_endpoint.empty())
+             continue;
+@@ -1804,8 +1821,8 @@ void TimingAnalyser::build_constrained_path_reports()
+         auto &dp = domain_pairs.at(i);
+         const ClockDomainKey &launch = domains.at(dp.key.launch).key;
+         const ClockDomainKey &capture = domains.at(dp.key.capture).key;
+-        auto add_worst = [&](const std::string &what, const std::vector<CellPortKey> &eps,
+-                             const dict<CellPortKey, IoDelay> *io_ports) {
++        auto add_worst = [&](const std::string &what, const std::vector<CellPortKey> &eps, const IoDelays *io_ports) {
++            const domain_id_t io_dom = io_ports == &io_starts ? dp.key.launch : dp.key.capture;
+             bool found = false;
+             TimingResult::ConstrainedPath worst;
+             for (auto &ep : eps) {
+@@ -1817,9 +1834,20 @@ void TimingAnalyser::build_constrained_path_reports()
+                     continue;
+                 found = true;
+                 worst.delay = delay;
+-                worst.endpoint = io_ports != nullptr ? io_ports->at(ep).port : ep.cell;
+-                if (io_ports != nullptr)
+-                    worst.clock_latency = io_clock_latency.at(io_ports->at(ep).domain);
++
++                const IoDelay *io_end = io_ports == nullptr ? find_io(io_ends, ep, dp.key.capture) : nullptr;
++                worst.endpoint = io_ports != nullptr ? find_io(*io_ports, ep, io_dom)->port
++                                                     : (io_end != nullptr ? io_end->port : ep.cell);
++                if (io_ports != nullptr) {
++                    const IoDelay &io = *find_io(*io_ports, ep, io_dom);
++                    worst.forwarded_clock = IdString();
++                    worst.reference_is_ideal = io_reference_is_ideal.count(io.domain) > 0;
++                    worst.clock_latency = io_clock_latency.at(io.domain);
++                    if (io.forwarded != IdString()) {
++                        worst.forwarded_clock = forwarded_clock_name.at(io.forwarded);
++                        worst.clock_latency = forwarded_clock_delay.at(io.forwarded);
++                    }
++                }
+             }
+             if (!found)
+                 return;
+@@ -1877,12 +1905,14 @@ void TimingAnalyser::build_constrained_path_reports()
+             continue;
+         }
+         std::vector<CellPortKey> out_eps, in_sps;
+-        for (auto &io : io_ends)
+-            if (io.second.domain == dp.key.capture)
+-                out_eps.push_back(io.first);
+-        for (auto &io : io_starts)
+-            if (io.second.domain == dp.key.launch)
+-                in_sps.push_back(io.first);
++        for (auto &ios : io_ends)
++            for (auto &io : ios.second)
++                if (io.domain == dp.key.capture)
++                    out_eps.push_back(ios.first);
++        for (auto &ios : io_starts)
++            for (auto &io : ios.second)
++                if (io.domain == dp.key.launch)
++                    in_sps.push_back(ios.first);
+         if (!out_eps.empty())
+             add_worst("set_output_delay", out_eps, &io_ends);
+         if (!in_sps.empty())
+@@ -1896,8 +1926,36 @@ void TimingAnalyser::setup_io_delays()
+ {
+     io_starts.clear();
+     io_ends.clear();
++    forwarded_clock_delay.clear();
++    forwarded_clock_name.clear();
++    io_reference_is_ideal.clear();
+     const IdString id_in = ctx->id("NEXTPNR_INPUT_DELAY"), id_out = ctx->id("NEXTPNR_OUTPUT_DELAY");
++    bool has_io_delays = false;
++    for (auto &cell : ctx->cells)
++        has_io_delays = has_io_delays || cell.second->attrs.count(id_in) || cell.second->attrs.count(id_out);
++    if (!has_io_delays)
++        return;
++    const IdString id_fwd = ctx->id("NEXTPNR_FORWARDED_CLOCK");
++    const IdString id_fp_from = ctx->id("NEXTPNR_FALSE_PATH_FROM"), id_fp_to = ctx->id("NEXTPNR_FALSE_PATH_TO");
++
++
++    dict<IdString, std::pair<CellInfo *, bool>> forwarded_by_name;
++    pool<IdString> redefined_networks;
++    for (auto &cell : ctx->cells) {
++        auto attr = cell.second->attrs.find(id_fwd);
++        if (attr == cell.second->attrs.end())
++            continue;
++        std::istringstream fields(attr->second.as_string());
++        std::string name;
++        int inverted = 0;
++        if (fields >> name >> inverted)
++            forwarded_by_name[ctx->id(name)] = std::make_pair(cell.second.get(), inverted != 0);
++    }
++    for (auto &net : ctx->nets)
++        if (net.second->clkconstr != nullptr && net.second->clkconstr->redefined)
++            redefined_networks.insert(net.second->clkconstr->network);
+     dict<IdString, NetInfo *> clock_net_by_name;
++    dict<IdString, int> clock_sinks_by_name;
+     auto clock_net = [&](IdString name) -> NetInfo * {
+         auto cached = clock_net_by_name.find(name);
+         if (cached != clock_net_by_name.end())
+@@ -1920,6 +1978,7 @@ void TimingAnalyser::setup_io_delays()
+             }
+         }
+         clock_net_by_name[name] = best;
++        clock_sinks_by_name[name] = best_sinks;
+         return best;
+     };
+     for (auto &cell : ctx->cells) {
+@@ -1928,60 +1987,106 @@ void TimingAnalyser::setup_io_delays()
+             auto attr = ci->attrs.find(is_output ? id_out : id_in);
+             if (attr == ci->attrs.end())
+                 continue;
+-            std::istringstream fields(attr->second.as_string());
+-            std::string clock_name;
+-            int falling = 0;
+-            double min_ns = 0, max_ns = 0;
+-            if (!(fields >> clock_name >> falling >> min_ns >> max_ns)) {
+-                log_warning("port '%s': malformed %s '%s', the port is not timed\n", ctx->nameOf(ci),
+-                            (is_output ? id_out : id_in).c_str(ctx), attr->second.as_string().c_str());
+-                continue;
+-            }
+-            NetInfo *clk = clock_net(ctx->id(clock_name));
+-            if (clk == nullptr) {
+-                log_warning("port '%s': clock '%s' of its %s delay is none of this design's clocks, so the port "
+-                            "is not timed\n",
+-                            ctx->nameOf(ci), clock_name.c_str(), is_output ? "output" : "input");
+-                continue;
+-            }
+-            domain_id_t dom = domain_id(clk, falling ? FALLING_EDGE : RISING_EDGE);
+-            DelayPair delay(ctx->getDelayFromNS(min_ns), ctx->getDelayFromNS(max_ns));
+-            for (auto &port : ci->ports) {
+-                NetInfo *pad_net = port.second.net;
+-                if (pad_net == nullptr)
++
++            std::istringstream references(attr->second.as_string());
++            std::string reference;
++            while (std::getline(references, reference, ';')) {
++                std::istringstream fields(reference);
++                std::string clock_name;
++                int falling = 0;
++                double min_ns = 0, max_ns = 0;
++                if (!(fields >> clock_name >> falling >> min_ns >> max_ns)) {
++                    log_warning("port '%s': malformed %s '%s', the port is not timed\n", ctx->nameOf(ci),
++                                (is_output ? id_out : id_in).c_str(ctx), reference.c_str());
+                     continue;
+-                // The buffer on the pad's net, and its pins away from the pad
+-                auto buffer_pins = [&](CellInfo *buf, IdString pad_pin) {
+-                    std::vector<std::pair<IdString, DelayPair>> pins;
+-                    for (auto &other : buf->ports) {
+-                        const bool away = is_output ? other.second.type == PORT_IN : other.second.type == PORT_OUT;
+-                        if (!away || other.second.net == nullptr || other.first == pad_pin)
+-                            continue;
+-                        DelayQuad arc;
+-                        bool has_arc = is_output ? ctx->getCellDelay(buf, other.first, pad_pin, arc)
+-                                                 : ctx->getCellDelay(buf, pad_pin, other.first, arc);
+-                        pins.emplace_back(other.first, has_arc ? arc.delayPair() : DelayPair(0));
++                }
++
++                if (ci->attrs.count(is_output ? id_fp_to : id_fp_from))
++                    continue;
++                NetInfo *clk = clock_net(ctx->id(clock_name));
++                IdString forwarded;
++                if (clk == nullptr && forwarded_by_name.count(ctx->id(clock_name))) {
++
++
++                    auto &fwd = forwarded_by_name.at(ctx->id(clock_name));
++                    DelayPair to_port(0);
++                    if (!forwarded_clock_path(fwd.first, clk, to_port)) {
++                        log_warning("port '%s': no clock net reaches port '%s' of the forwarded clock '%s' through "
++                                    "timed cells, so the port is not timed\n",
++                                    ctx->nameOf(ci), ctx->nameOf(fwd.first), clock_name.c_str());
++                        continue;
+                     }
+-                    return pins;
+-                };
++                    forwarded = fwd.first->name;
++                    forwarded_clock_delay[forwarded] = to_port;
++                    forwarded_clock_name[forwarded] = ctx->id(clock_name);
++                    if (fwd.second)
++                        falling = !falling;
++                }
++                if (clk == nullptr) {
++                    log_warning("port '%s': clock '%s' of its %s delay is none of this design's clocks, so the port "
++                                "is not timed\n",
++                                ctx->nameOf(ci), clock_name.c_str(), is_output ? "output" : "input");
++                    continue;
++                }
++                domain_id_t dom = domain_id(clk, falling ? FALLING_EDGE : RISING_EDGE);
++
++
++                const bool reference_is_ideal =
++                        forwarded == IdString() && !redefined_networks.empty() &&
++                        clock_sinks_by_name.at(ctx->id(clock_name)) == 0 && !clk->clkconstr->redefined &&
++                        redefined_networks.count(clock_root(clk->clkconstr.get()));
++
+                 if (!is_output) {
+-                    for (auto &usr : pad_net->users) {
+-                        if (usr.cell == ci)
+-                            continue;
+-                        for (auto &pin : buffer_pins(usr.cell, usr.port)) {
+-                            CellPortKey key(usr.cell->name, pin.first);
+-                            io_starts[key] = IoDelay{dom, delay, pin.second, ci->name};
+-                            ports.at(key).arrival[dom];
+-                            domains.at(dom).startpoints.emplace_back(key, IdString());
+-                        }
++                    auto from = exception_from_cell.find(ci->name);
++                    if (from != exception_from_cell.end()) {
++                        const bool full = ctx->timing_exceptions.at(from->second).through.empty();
++                        dom = tagged_domain(dom, 2 * from->second + (full ? 1 : 0));
+                     }
+-                } else if (pad_net->driver.cell != nullptr && pad_net->driver.cell != ci) {
+-                    CellInfo *buf = pad_net->driver.cell;
+-                    for (auto &pin : buffer_pins(buf, pad_net->driver.port)) {
+-                        CellPortKey key(buf->name, pin.first);
+-                        io_ends[key] = IoDelay{dom, delay, pin.second, ci->name};
+-                        ports.at(key).required[dom];
+-                        domains.at(dom).endpoints.emplace_back(key, IdString());
++                } else {
++                    auto to = exception_to_cell.find(ci->name);
++                    if (to != exception_to_cell.end())
++                        dom = tagged_domain(dom, -(to->second + 2));
++                }
++                if (reference_is_ideal)
++                    io_reference_is_ideal.insert(dom);
++                DelayPair delay(ctx->getDelayFromNS(min_ns), ctx->getDelayFromNS(max_ns));
++                for (auto &port : ci->ports) {
++                    NetInfo *pad_net = port.second.net;
++                    if (pad_net == nullptr)
++                        continue;
++
++                    auto buffer_pins = [&](CellInfo *buf, IdString pad_pin) {
++                        std::vector<std::pair<IdString, DelayPair>> pins;
++                        for (auto &other : buf->ports) {
++                            const bool away = is_output ? other.second.type == PORT_IN : other.second.type == PORT_OUT;
++                            if (!away || other.second.net == nullptr || other.first == pad_pin)
++                                continue;
++                            DelayQuad arc;
++                            bool has_arc = is_output ? ctx->getCellDelay(buf, other.first, pad_pin, arc)
++                                                     : ctx->getCellDelay(buf, pad_pin, other.first, arc);
++                            pins.emplace_back(other.first, has_arc ? arc.delayPair() : DelayPair(0));
++                        }
++                        return pins;
++                    };
++                    if (!is_output) {
++                        for (auto &usr : pad_net->users) {
++                            if (usr.cell == ci)
++                                continue;
++                            for (auto &pin : buffer_pins(usr.cell, usr.port)) {
++                                CellPortKey key(usr.cell->name, pin.first);
++                                io_starts[key].push_back(IoDelay{dom, delay, pin.second, ci->name, forwarded});
++                                ports.at(key).arrival[dom];
++                                domains.at(dom).startpoints.emplace_back(key, IdString());
++                            }
++                        }
++                    } else if (pad_net->driver.cell != nullptr && pad_net->driver.cell != ci) {
++                        CellInfo *buf = pad_net->driver.cell;
++                        for (auto &pin : buffer_pins(buf, pad_net->driver.port)) {
++                            CellPortKey key(buf->name, pin.first);
++                            io_ends[key].push_back(IoDelay{dom, delay, pin.second, ci->name, forwarded});
++                            ports.at(key).required[dom];
++                            domains.at(dom).endpoints.emplace_back(key, IdString());
++                        }
+                     }
+                 }
+             }
+@@ -2011,6 +2116,9 @@ DelayPair TimingAnalyser::clock_source_latency(const NetInfo *clock)
+     const NetInfo *net = clock;
+     pool<IdString> seen;
+     while (net != nullptr && net->driver.cell != nullptr && seen.insert(net->name).second) {
++
++        if (net->clkconstr != nullptr && net->clkconstr->redefined)
++            break;
+         CellInfo *drv = net->driver.cell;
+         const NetInfo *upstream = nullptr;
+         for (auto &port : drv->ports) {
+@@ -2039,12 +2147,115 @@ void TimingAnalyser::update_io_clock_latency()
+ {
+     io_clock_latency.clear();
+     for (auto *ios : {&io_starts, &io_ends})
+-        for (auto &io : *ios) {
+-            if (io_clock_latency.count(io.second.domain))
++        for (auto &entries : *ios)
++            for (auto &io : entries.second) {
++                if (io_clock_latency.count(io.domain))
++                    continue;
++                const NetInfo *clk = ctx->nets.at(domains.at(io.domain).key.clock).get();
++                io_clock_latency[io.domain] =
++                        io_reference_is_ideal.count(io.domain) ? DelayPair(0) : clock_source_latency(clk);
++            }
++    for (auto &fwd : forwarded_clock_delay) {
++        NetInfo *clk = nullptr;
++        DelayPair to_port(0);
++        if (forwarded_clock_path(ctx->cells.at(fwd.first).get(), clk, to_port))
++            fwd.second = to_port;
++    }
++}
++
++
++
++const TimingAnalyser::IoDelay *TimingAnalyser::find_io(const IoDelays &ios, const CellPortKey &key,
++                                                       domain_id_t dom) const
++{
++    auto found = ios.find(key);
++    if (found == ios.end())
++        return nullptr;
++    for (auto &io : found->second)
++        if (io.domain == dom)
++            return &io;
++    const ClockDomainKey &want = domains.at(dom).key;
++    for (auto &io : found->second) {
++        const ClockDomainKey &have = domains.at(io.domain).key;
++        if (have.clock == want.clock && have.edge == want.edge)
++            return &io;
++    }
++    return nullptr;
++}
++
++
++
++
++DelayPair TimingAnalyser::io_latency(const IoDelay &io) const
++{
++    if (io.forwarded == IdString())
++        return io_clock_latency.at(io.domain);
++    const DelayPair &to_port = forwarded_clock_delay.at(io.forwarded);
++    return DelayPair(-to_port.max_delay, -to_port.min_delay);
++}
++
++
++
++
++bool TimingAnalyser::forwarded_clock_path(const CellInfo *pad, NetInfo *&clock, DelayPair &delay) const
++{
++    delay = DelayPair(0);
++    clock = nullptr;
++    const NetInfo *net = nullptr;
++    for (auto &port : pad->ports)
++        if (port.second.net != nullptr && port.second.net->driver.cell != nullptr &&
++            port.second.net->driver.cell != pad)
++            net = port.second.net;
++    auto route = [&](const NetInfo *ni, const CellInfo *sink, IdString pin) -> delay_t {
++        const bool placed = ni->driver.cell != nullptr && ni->driver.cell->bel != BelId() && sink->bel != BelId();
++        return placed ? ctx->getNetinfoRouteDelay(ni, PortRef{const_cast<CellInfo *>(sink), pin}) : 0;
++    };
++    for (int hop = 0; net != nullptr && hop < 8; hop++) {
++        CellInfo *drv = net->driver.cell;
++        if (drv == nullptr)
++            return false;
++        IdString out = net->driver.port;
++        int clocks = 0;
++        TimingPortClass cls = ctx->getPortTimingClass(drv, out, clocks);
++        if (cls == TMG_REGISTER_OUTPUT && clocks > 0) {
++            TimingClockingInfo info = ctx->getPortClockingInfo(drv, out, 0);
++            NetInfo *clk = drv->getPort(info.clock_port);
++            if (clk == nullptr)
++                return false;
++            delay.min_delay += info.clockToQ.minDelay();
++            delay.max_delay += info.clockToQ.maxDelay();
++            if (with_clock_skew) {
++                delay_t d = route(clk, drv, info.clock_port);
++                delay.min_delay += d;
++                delay.max_delay += d;
++            }
++            clock = clk;
++            return true;
++        }
++        const NetInfo *upstream = nullptr;
++        for (auto &port : drv->ports) {
++            DelayQuad arc;
++            if (port.second.type != PORT_IN || port.second.net == nullptr ||
++                !ctx->getCellDelay(drv, port.first, out, arc))
+                 continue;
+-            const NetInfo *clk = ctx->nets.at(domains.at(io.second.domain).key.clock).get();
+-            io_clock_latency[io.second.domain] = clock_source_latency(clk);
++            delay.min_delay += arc.minDelay();
++            delay.max_delay += arc.maxDelay();
++            upstream = port.second.net;
++            const bool is_the_clock_net = upstream->clkconstr != nullptr;
++            if (!is_the_clock_net || with_clock_skew) {
++                delay_t d = route(upstream, drv, port.first);
++                delay.min_delay += d;
++                delay.max_delay += d;
++            }
++            if (is_the_clock_net) {
++                clock = ctx->nets.at(upstream->name).get();
++                return true;
++            }
++            break;
+         }
++        net = upstream;
++    }
++    return false;
+ }
+ 
+ CellInfo *TimingAnalyser::cell_info(const CellPortKey &key) { return ctx->cells.at(key.cell).get(); }
+diff --git a/common/kernel/timing.h b/common/kernel/timing.h
+index 5c47b1ec..95a49f97 100644
+--- a/common/kernel/timing.h
++++ b/common/kernel/timing.h
+@@ -159,9 +159,23 @@ struct TimingAnalyser
+         DelayPair delay;
+         DelayPair buffer;
+         IdString port;
++
++        IdString forwarded = IdString();
+     };
+-    dict<CellPortKey, IoDelay> io_starts, io_ends;
++
++    typedef dict<CellPortKey, std::vector<IoDelay>> IoDelays;
++    IoDelays io_starts, io_ends;
++    const IoDelay *find_io(const IoDelays &ios, const CellPortKey &key, domain_id_t dom) const;
+     dict<domain_id_t, DelayPair> io_clock_latency;
++
++
++    dict<IdString, DelayPair> forwarded_clock_delay;
++    dict<IdString, IdString> forwarded_clock_name;
++
++
++    pool<domain_id_t> io_reference_is_ideal;
++    bool forwarded_clock_path(const CellInfo *pad, NetInfo *&clock, DelayPair &delay) const;
++    DelayPair io_latency(const IoDelay &io) const;
+     void setup_io_delays();
+     void update_io_clock_latency();
+     DelayPair clock_source_latency(const NetInfo *clock);
+diff --git a/common/kernel/timing_log.cc b/common/kernel/timing_log.cc
+index d04947b3..a5a4f744 100644
+--- a/common/kernel/timing_log.cc
++++ b/common/kernel/timing_log.cc
+@@ -380,6 +380,14 @@ static void log_fmax(Context *ctx, TimingResult &result, bool warn_on_failure)
+             latency = stringf(", clock delay from its pad %.02f..%.02f ns",
+                               ctx->getDelayNS(path.clock_latency.min_delay),
+                               ctx->getDelayNS(path.clock_latency.max_delay));
++        if (path.reference_is_ideal)
++            latency = ", reference edge at the clock's port, the registers' clock is defined behind it and "
++                      "counts from its own net";
++        if (path.forwarded_clock != IdString())
++            latency = stringf(", against forwarded clock '%s', at its port %.02f..%.02f ns after the clock net's "
++                              "driver",
++                              path.forwarded_clock.c_str(ctx), ctx->getDelayNS(path.clock_latency.min_delay),
++                              ctx->getDelayNS(path.clock_latency.max_delay));
+         std::string msg = stringf("Max delay for %s %s -> %s (worst at %s%s): %.02f ns (%s at requirement %.02f ns, "
+                                   "slack %.02f ns)\n",
+                                   path.what.c_str(), ev_a.c_str(), ev_b.c_str(), path.endpoint.c_str(ctx),
+diff --git a/himbaechel/uarch/xilinx/pack.cc b/himbaechel/uarch/xilinx/pack.cc
+index bf63b867..1e9141c9 100644
+--- a/himbaechel/uarch/xilinx/pack.cc
++++ b/himbaechel/uarch/xilinx/pack.cc
+@@ -1751,7 +1751,14 @@ void XilinxImpl::pack()
+     packer.pack_cfg();
+     packer.pack_clocking();
+     packer.pack_gt();
+-    packer.generate_constraints();
++
++
++    const bool has_late_generated_clocks = !xdc_generated_clocks.empty();
++    packer.generate_constraints(!has_late_generated_clocks);
++    if (has_late_generated_clocks) {
++        apply_xdc_generated_clocks();
++        packer.generate_constraints();
++    }
+     apply_xdc_clock_exceptions();
+     packer.pack_muxfs();
+     packer.pack_carries();
+diff --git a/himbaechel/uarch/xilinx/pack.h b/himbaechel/uarch/xilinx/pack.h
+index 0ae5bf24..efa5c937 100644
+--- a/himbaechel/uarch/xilinx/pack.h
++++ b/himbaechel/uarch/xilinx/pack.h
+@@ -167,7 +167,7 @@ struct XilinxPacker
+     BelId find_bel_with_short_route(WireId source, IdString beltype, IdString belpin);
+     bool try_preplace(CellInfo *cell, IdString port);
+     void preplace_unique(CellInfo *cell);
+-    void generate_constraints();
++    void generate_constraints(bool warn_unconstrained = true);
+ 
+     // Cell creating
+     CellInfo *create_cell(IdString type, IdString name);
+diff --git a/himbaechel/uarch/xilinx/pack_clocking.cc b/himbaechel/uarch/xilinx/pack_clocking.cc
+index dbb51fa0..d1d12547 100644
+--- a/himbaechel/uarch/xilinx/pack_clocking.cc
++++ b/himbaechel/uarch/xilinx/pack_clocking.cc
+@@ -762,7 +762,7 @@ double float_or_default(CellInfo *ci, IdString p, double def)
+ }
+ } // namespace
+ 
+-void XilinxPacker::generate_constraints()
++void XilinxPacker::generate_constraints(bool warn_unconstrained)
+ {
+     log_info("Generating derived timing constraints...\n");
+     auto MHz = [&](delay_t a) { return 1000.0 / ctx->getDelayNS(a); };
+@@ -804,6 +804,32 @@ void XilinxPacker::generate_constraints()
+     // A clock made from another one keeps that one's primary, so paths between the two are timed
+     auto primary_of = [](const ClockConstraint &c) { return c.master != IdString() ? c.master : c.name; };
+ 
++
++
++
++
++
++    auto root_of = [](const ClockConstraint &c) {
++        return c.network != IdString() ? c.network : (c.master != IdString() ? c.master : c.name);
++    };
++    auto note_redefinition = [&](NetInfo *to, const ClockConstraint &incoming) {
++        ClockConstraint &own = *to->clkconstr;
++        const bool is_a_user_primary =
++                user_constrained.count(to->name) && own.master == IdString() && own.name != IdString();
++        if (!is_a_user_primary || own.redefined || incoming.name == IdString())
++            return;
++        const IdString incoming_root = root_of(incoming);
++        const bool is_the_same_clock =
++                own.name == incoming.name || own.name == incoming_root || root_of(own) == incoming_root;
++        if (is_the_same_clock)
++            return;
++        own.network = incoming_root;
++        own.redefined = true;
++        log_info("    clock '%s' is defined on net %s inside the network of clock '%s': from this net on it replaces "
++                 "'%s', its delay counts from this net, and the two are timed as related clocks\n",
++                 own.name.c_str(ctx), to->name.c_str(ctx), incoming_root.c_str(ctx), incoming.name.c_str(ctx));
++    };
++
+     auto set_constraint = [&](CellInfo *ci, IdString port, std::unique_ptr<ClockConstraint> constr) {
+         if (!ci->ports.count(port))
+             return;
+@@ -817,6 +843,7 @@ void XilinxPacker::generate_constraints()
+                 log_warning("    Overriding derived constraint of %.1f MHz on net %s with user-specified constraint of "
+                             "%.1f MHz.\n",
+                             MHz(constr->period.min_delay), to->name.c_str(ctx), MHz(to->clkconstr->period.min_delay));
++            note_redefinition(to, *constr);
+             return;
+         }
+         to->clkconstr = std::move(constr);
+@@ -839,6 +866,7 @@ void XilinxPacker::generate_constraints()
+                             "%.1f MHz.\n",
+                             MHz(delay_t(from->clkconstr->period.minDelay() / ratio)), to->name.c_str(ctx),
+                             MHz(to->clkconstr->period.minDelay()));
++            note_redefinition(to, *from->clkconstr);
+             return;
+         }
+         to->clkconstr = std::unique_ptr<ClockConstraint>(new ClockConstraint());
+@@ -1022,6 +1050,25 @@ void XilinxPacker::generate_constraints()
+         }
+     }
+ 
++
++    dict<IdString, IdString> redefined_in;
++    for (auto &net : ctx->nets) {
++        const ClockConstraint *c = net.second->clkconstr.get();
++        if (c != nullptr && c->redefined)
++            redefined_in[c->name] = c->network;
++    }
++    if (!redefined_in.empty())
++        for (auto &net : ctx->nets) {
++            ClockConstraint *c = net.second->clkconstr.get();
++            if (c == nullptr || c->network != IdString())
++                continue;
++            auto found = redefined_in.find(primary_of(*c));
++            if (found != redefined_in.end())
++                c->network = found->second;
++        }
++    if (!warn_unconstrained)
++        return;
++
+     // A clock with no constraint is timed at the default target and the
+     // report says PASS at that frequency. Say so, once per net, while the
+     // flip-flops still carry their clock on port C (pack_ffs runs later).
+diff --git a/himbaechel/uarch/xilinx/xdc.cc b/himbaechel/uarch/xilinx/xdc.cc
+index cb82718c..8e82942d 100644
+--- a/himbaechel/uarch/xilinx/xdc.cc
++++ b/himbaechel/uarch/xilinx/xdc.cc
+@@ -62,6 +62,35 @@ static bool glob_match(const std::string &name, const std::string &pat)
+     return p == pat.size();
+ }
+ 
++
++
++static std::unique_ptr<ClockConstraint> generated_clock_constraint(Context *ctx, const ClockConstraint *master,
++                                                                   double divide_by, double multiply_by,
++                                                                   double duty_cycle, bool invert,
++                                                                   const std::vector<int> &edges, double &period)
++{
++    const bool has_three_edges = edges.size() == 3;
++    double master_period = ctx->getDelayNS(master->period.minDelay());
++    period = master_period * divide_by / multiply_by;
++    double high = period * duty_cycle / 100.0;
++    double offset = ctx->getDelayNS(master->offset);
++    if (has_three_edges) {
++        period = (edges.at(2) - edges.at(0)) * master_period / 2;
++        high = (edges.at(1) - edges.at(0)) * master_period / 2;
++        offset += (edges.at(0) - 1) * master_period / 2;
++    }
++    if (invert)
++        offset += high;
++    auto constr = std::make_unique<ClockConstraint>();
++    constr->period = DelayPair(ctx->getDelayFromNS(period));
++    constr->high = DelayPair(ctx->getDelayFromNS(high));
++    constr->low = DelayPair(ctx->getDelayFromNS(period - high));
++    constr->offset = ctx->getDelayFromNS(offset);
++    constr->master = master->master != IdString() ? master->master : master->name;
++    constr->network = master->network;
++    return constr;
++}
++
+ void XilinxImpl::parse_xdc(const std::string &filename)
+ {
+     auto in = open_ifstream_and_log_error(filename, "XDC file");
+@@ -371,8 +400,9 @@ void XilinxImpl::parse_xdc(const std::string &filename)
+     };
+     // The cells that a name or glob selects; NAME == compares the whole name, so a '*' there is
+     // not a wildcard.  With -hierarchical a name without a '/' is also matched at any level.
+-    auto match_cells = [&](const std::string &pattern, const bool is_exact, const bool hier,
+-                           std::vector<CellInfo *> &cells) {
++    auto match_cells_as_written = [&](const std::string &pattern, const bool is_exact, const bool hier,
++                                      std::vector<CellInfo *> &cells) {
++        const size_t before = cells.size();
+         build_cell_names();
+         const bool is_glob = !is_exact && pattern.find_first_of("*?") != std::string::npos;
+         const bool any_level = hier && pattern.find('/') == std::string::npos;
+@@ -389,6 +419,42 @@ void XilinxImpl::parse_xdc(const std::string &filename)
+             if (hit && seen.insert(entry.second->name).second)
+                 cells.push_back(entry.second);
+         }
++        return int(cells.size() - before);
++    };
++
++
++
++
++
++    auto match_cells = [&](const std::string &pattern, const bool is_exact, const bool hier,
++                           std::vector<CellInfo *> &cells) {
++        if (match_cells_as_written(pattern, is_exact, hier, cells) > 0)
++            return;
++        std::string slashed = pattern;
++        std::replace(slashed.begin(), slashed.end(), '.', '/');
++        if (slashed != pattern) {
++            const int found = match_cells_as_written(slashed, is_exact, hier, cells);
++            if (found > 0) {
++                log_info("XDC: no cell is named '%s' as written; %d cell(s) taken as '%s' (the '.' after a "
++                         "generate block read as '/') (on line %d)\n",
++                         pattern.c_str(), found, slashed.c_str(), lineno);
++                return;
++            }
++        }
++        const size_t slash = slashed.rfind('/');
++        const std::string scope = slash == std::string::npos ? std::string() : slashed.substr(0, slash + 1);
++        const std::string leaf = slash == std::string::npos ? slashed : slashed.substr(slash + 1);
++        const bool could_be_an_rtl_name = !leaf.empty() && leaf.back() != '*' && leaf.find("_reg") == std::string::npos;
++        if (!could_be_an_rtl_name)
++            return;
++        const size_t bit = leaf.back() == ']' ? leaf.rfind('[') : std::string::npos;
++        const std::string with_reg =
++                scope + (bit == std::string::npos ? leaf + "_reg" : leaf.substr(0, bit) + "_reg" + leaf.substr(bit));
++        std::vector<CellInfo *> registers;
++        if (match_cells_as_written(with_reg, is_exact, hier, registers) > 0)
++            log_warning("XDC: no cell is named '%s'; the register is '%s' (Vivado adds \"_reg\" to a register's "
++                        "name and matches no cell without it either), so nothing is taken (on line %d)\n",
++                        pattern.c_str(), with_reg.c_str(), lineno);
+     };
+     // A query such as [get_cells -hier -filter {NAME =~ *sync*} {a_reg b_reg}]: its kind and
+     // patterns.  The patterns of [get_clocks] are kept as text, for the clocks only exist after
+@@ -563,7 +629,8 @@ void XilinxImpl::parse_xdc(const std::string &filename)
+             clocks.push_back(XdcClockPattern{f.first, q.include_generated});
+         return clocks;
+     };
+-    // The cells a -from/-to/-through list names: cells as they are, ports and pins by their cell
++
++
+     auto query_endpoint_cells = [&](const XdcQuery &q) {
+         std::vector<CellInfo *> cells;
+         if (q.kind == "get_cells")
+@@ -571,6 +638,10 @@ void XilinxImpl::parse_xdc(const std::string &filename)
+         else if (q.kind == "get_pins")
+             for (auto &pin : query_pins(q))
+                 cells.push_back(pin.first);
++        else if (q.kind == "get_ports")
++            for (IdString port : query_ports(q))
++                if (ctx->cells.count(port))
++                    cells.push_back(ctx->cells.at(port).get());
+         return cells;
+     };
+     // The -from, -through and -to of a path exception: clocks, or cells (a pin's cell for -from and -to),
+@@ -580,7 +651,7 @@ void XilinxImpl::parse_xdc(const std::string &filename)
+                                   const std::vector<std::string> &through, const std::string &to) {
+         const char *what = pe.ex.name.c_str();
+         auto side = [&](const std::string &sel, std::vector<XdcClockPattern> &clocks, std::vector<IdString> &cells,
+-                        const char *which) {
++                        std::vector<IdString> &ports, const char *which) {
+             if (sel.empty())
+                 return true;
+             XdcQuery q = parse_query(sel, what);
+@@ -596,44 +667,125 @@ void XilinxImpl::parse_xdc(const std::string &filename)
+                 for (CellInfo *ci : found)
+                     cells.push_back(ci->name);
+                 if (found.empty())
+-                    log_warning("%s: %s %s matches no cell, so it is NOT applied\n", what, which, sel.c_str());
++                    log_warning("%s: %s %s matches no cell, so it is NOT applied%s\n", what, which, sel.c_str(),
++                                sel.find("_reg") != std::string::npos
++                                        ? " (a register is found by the name of the net on its Q; if synthesis "
++                                          "kept another name of that net, use that one)"
++                                        : "");
+                 return !found.empty();
+             }
+-            log_warning("%s: %s %s is NOT applied: only clocks, cells and pins are taken\n", what, which,
++            if (q.kind == "get_ports") {
++
++                std::vector<CellInfo *> found = query_endpoint_cells(q);
++                for (CellInfo *ci : found) {
++                    cells.push_back(ci->name);
++                    ports.push_back(ci->name);
++                }
++                if (found.empty())
++                    log_warning("%s: %s %s matches no port, so it is NOT applied\n", what, which, sel.c_str());
++                return !found.empty();
++            }
++            log_warning("%s: %s %s is NOT applied: only clocks, cells, pins and ports are taken\n", what, which,
+                         sel.c_str());
+             return false;
+         };
+-        if (!side(from, pe.from_clocks, pe.from_cells, "-from") || !side(to, pe.to_clocks, pe.to_cells, "-to"))
++        if (!side(from, pe.from_clocks, pe.from_cells, pe.from_ports, "-from") ||
++            !side(to, pe.to_clocks, pe.to_cells, pe.to_ports, "-to"))
+             return false;
+         if (through.size() > 1)
+             log_warning("%s: %d -through lists are taken as one (a path through any of their pins)\n", what,
+                         int(through.size()));
++        int through_net_pins = 0;
+         for (const std::string &sel : through) {
+             XdcQuery q = parse_query(sel, what);
+             if (!q.supported)
+                 return false;
+-            const size_t before = pe.through.size();
++            const size_t before = pe.through.size() + through_net_pins;
+             if (q.kind == "get_pins") {
+                 for (auto &pin : query_pins(q))
+                     pe.through.emplace_back(pin.first->name, pin.second);
+             } else if (q.kind == "get_nets") {
+-                for (NetInfo *ni : query_nets(q))
+-                    for (auto &usr : ni->users)
+-                        pe.through.emplace_back(usr.cell->name, usr.port);
++                for (NetInfo *ni : query_nets(q)) {
++                    pe.through_nets.push_back(ni->name);
++                    through_net_pins += int(ni->users.entries());
++                }
+             } else {
+                 log_warning("%s: -through %s is NOT applied: only pins and nets are taken\n", what, sel.c_str());
+                 return false;
+             }
+-            if (pe.through.size() == before) {
++            if (pe.through.size() + through_net_pins == before) {
+                 log_warning("%s: -through %s matches no pin, so it is NOT applied\n", what, sel.c_str());
+                 return false;
+             }
+         }
+-        log_info("%s: %d -from cell(s), %d -through pin(s), %d -to cell(s)\n", what, int(pe.from_cells.size()),
+-                 int(pe.through.size()), int(pe.to_cells.size()));
++        const int port_count = int(pe.from_ports.size() + pe.to_ports.size());
++        log_info("%s: %d -from cell(s), %d -through pin(s), %d -to cell(s)%s\n", what, int(pe.from_cells.size()),
++                 int(pe.through.size()) + through_net_pins, int(pe.to_cells.size()),
++                 port_count > 0 ? stringf(" (%d of them port(s))", port_count).c_str() : "");
+         return true;
+     };
+ 
++
++
++
++
++
++    auto clock_pin_nets = [&](const XdcQuery &q, const std::string &target, const std::string &clock_name,
++                              bool &refused) {
++        std::vector<NetInfo *> nets, order;
++        dict<IdString, std::vector<std::pair<CellInfo *, IdString>>> pins_by_net;
++        for (auto &pin : query_pins(q)) {
++            NetInfo *ni = pin.first->getPort(pin.second);
++            if (ni == nullptr)
++                continue;
++            if (!pins_by_net.count(ni->name))
++                order.push_back(ni);
++            pins_by_net[ni->name].push_back(pin);
++        }
++        for (NetInfo *ni : order) {
++            const auto &pins = pins_by_net.at(ni->name);
++            bool has_the_driver = false;
++            for (auto &pin : pins)
++                has_the_driver = has_the_driver || (ni->driver.cell == pin.first && ni->driver.port == pin.second);
++            if (has_the_driver) {
++                nets.push_back(ni);
++                continue;
++            }
++            const bool names_every_load = pins.size() >= size_t(ni->users.entries());
++            if (names_every_load) {
++                log_info("create_clock: %s is every load of net '%s', the clock is on that net (on line %d)\n",
++                         target.c_str(), ni->name.c_str(ctx), lineno);
++                nets.push_back(ni);
++                continue;
++            }
++            std::vector<NetInfo *> buffer_outputs;
++            for (auto &pin : pins) {
++                const std::string &type = pin.first->type.str(ctx);
++                const bool is_a_clock_buffer = type == "BUFG" || type == "BUFGCTRL" || type == "BUFH" ||
++                                               type == "BUFHCE" || type == "BUFR" || type == "BUFIO" ||
++                                               type == "BUFMR" || type == "BUFMRCE";
++                NetInfo *out = is_a_clock_buffer && pin.first->ports.count(id_O) ? pin.first->getPort(id_O) : nullptr;
++                if (out != nullptr)
++                    buffer_outputs.push_back(out);
++            }
++            if (buffer_outputs.size() == pins.size()) {
++                log_info("create_clock: %s is a clock buffer's input, the clock is on the buffer's output net "
++                         "'%s' (on line %d)\n",
++                         target.c_str(), buffer_outputs.front()->name.c_str(ctx), lineno);
++                nets.insert(nets.end(), buffer_outputs.begin(), buffer_outputs.end());
++                continue;
++            }
++            refused = true;
++            log_warning("create_clock: %s names %d of the %d load pin(s) of net '%s'. Vivado would start clock "
++                        "'%s' at those pins only and leave the other loads on the net's own clock; here a clock "
++                        "belongs to a whole net, so the clock is NOT created (on line %d). For a tighter "
++                        "requirement on those registers use set_max_delay -from / -to them.\n",
++                        target.c_str(), int(pins.size()), int(ni->users.entries()), ni->name.c_str(ctx),
++                        clock_name.c_str(), lineno);
++        }
++        return nets;
++    };
++
+     while (std::getline(in, line)) {
+         ++lineno;
+         // Trim comments, from # until end of the line
+@@ -889,14 +1041,17 @@ void XilinxImpl::parse_xdc(const std::string &filename)
+                                               target.compare(0, 9, "[get_nets") == 0;
+                 const bool names_a_glob = target.find_first_of("*?{") != std::string::npos;
+                 std::vector<NetInfo *> dest_loc;
++                bool pin_target_refused = false;
+                 if (is_a_plain_query && !names_a_glob)
+                     dest_loc = get_nets(target);
+                 else {
+                     XdcQuery q = parse_query(target, "create_clock");
+-                    if (q.supported)
++                    if (q.supported && q.kind == "get_pins")
++                        dest_loc = clock_pin_nets(q, target, clock_name, pin_target_refused);
++                    else if (q.supported)
+                         dest_loc = query_nets(q);
+                 }
+-                if (dest_loc.empty())
++                if (dest_loc.empty() && !pin_target_refused)
+                     log_warning("create_clock: target %s matched nothing, so the %.3f ns constraint "
+                                 "was NOT applied (on line %d). The clock domain keeps the default "
+                                 "target and will be reported as meeting timing at that default.\n",
+@@ -974,9 +1129,77 @@ void XilinxImpl::parse_xdc(const std::string &filename)
+                             lineno);
+                 goto nextline;
+             }
++
++
++
++            std::vector<std::string> net_targets;
++            for (const std::string &target : targets) {
++                XdcQuery q = parse_query(target, "create_generated_clock");
++                std::vector<IdString> out_ports;
++                if (q.supported && q.kind == "get_ports")
++                    for (IdString port : query_ports(q))
++                        if (ctx->ports.at(port).type != PORT_IN && ctx->cells.count(port))
++                            out_ports.push_back(port);
++                if (out_ports.empty()) {
++                    net_targets.push_back(target);
++                    continue;
++                }
++                const bool edges_are_the_masters =
++                        edges.empty() || (edges.at(0) == 1 && edges.at(1) == 2 && edges.at(2) == 3);
++                const bool is_one_to_one = divide_by == multiply_by && duty_cycle == 50 && edges_are_the_masters;
++                if (!is_one_to_one) {
++                    log_warning("create_generated_clock on output port %s: only a clock forwarded one to one "
++                                "(-multiply_by 1 or -divide_by 1, with or without -invert) is taken; the clock is "
++                                "NOT created (on line %d)\n",
++                                target.c_str(), lineno);
++                    continue;
++                }
++                for (IdString port : out_ports) {
++                    const std::string name = clock_name.empty() ? port.str(ctx) : clock_name;
++                    ctx->cells.at(port)->attrs[ctx->id("NEXTPNR_FORWARDED_CLOCK")] =
++                            stringf("%s %d", name.c_str(), invert ? 1 : 0);
++                    log_info("create_generated_clock: clock '%s' is the clock forwarded through port '%s'%s; port "
++                             "delays against it are timed from that port (on line %d)\n",
++                             name.c_str(), port.c_str(ctx), invert ? ", inverted" : "", lineno);
++                }
++            }
++            if (net_targets.empty())
++                goto nextline;
++            targets = net_targets;
+             XdcQuery source_query = parse_query(source, "create_generated_clock");
+             std::vector<NetInfo *> sources = source_query.supported ? query_nets(source_query) : std::vector<NetInfo *>{};
+             const ClockConstraint *master = sources.size() == 1 ? sources.front()->clkconstr.get() : nullptr;
++            if (master == nullptr && sources.size() == 1) {
++
++
++                XdcGeneratedClock late;
++                late.name = clock_name;
++                late.source_text = source;
++                late.source_net = sources.front()->name;
++                late.divide_by = divide_by;
++                late.multiply_by = multiply_by;
++                late.duty_cycle = duty_cycle;
++                late.invert = invert;
++                late.edges = edges;
++                late.lineno = lineno;
++                for (const std::string &target : targets) {
++                    XdcQuery q = parse_query(target, "create_generated_clock");
++                    std::vector<NetInfo *> nets = q.supported ? query_nets(q) : std::vector<NetInfo *>{};
++                    if (nets.empty())
++                        log_warning("create_generated_clock: target %s matched nothing, so the clock is NOT created "
++                                    "(on line %d)\n",
++                                    target.c_str(), lineno);
++                    for (NetInfo *n : nets)
++                        late.target_nets.push_back(n->name);
++                }
++                if (!late.target_nets.empty()) {
++                    log_info("create_generated_clock: the source %s has no clock of its own on net '%s'; the clock "
++                             "is made once the clocks behind the buffers are known (on line %d)\n",
++                             source.c_str(), sources.front()->name.c_str(ctx), lineno);
++                    xdc_generated_clocks.push_back(late);
++                }
++                goto nextline;
++            }
+             if (master == nullptr) {
+                 log_warning("create_generated_clock: the source %s is not one net with a clock (create_clock comes "
+                             "first), so the clock is NOT created (on line %d)\n",
+@@ -1012,6 +1235,7 @@ void XilinxImpl::parse_xdc(const std::string &filename)
+                     constr->offset = ctx->getDelayFromNS(offset);
+                     constr->name = ctx->id(clock_name.empty() ? n->name.str(ctx) : clock_name);
+                     constr->master = master->master != IdString() ? master->master : master->name;
++                    constr->network = master->network;
+                     log_info("create_generated_clock: clock '%s' of %.3f ns on net '%s', from clock '%s' (on line "
+                              "%d)\n",
+                              constr->name.c_str(ctx), period, n->name.c_str(ctx), constr->master.c_str(ctx), lineno);
+@@ -1113,7 +1337,9 @@ void XilinxImpl::parse_xdc(const std::string &filename)
+             if (!fq.supported || !tq.supported)
+                 goto nextline;
+             auto is_clocks = [](const XdcQuery &q) { return q.kind.empty() || q.kind == "get_clocks"; };
+-            auto is_cells = [](const XdcQuery &q) { return q.kind == "get_cells" || q.kind == "get_pins"; };
++            auto is_cells = [](const XdcQuery &q) {
++                return q.kind == "get_cells" || q.kind == "get_pins" || q.kind == "get_ports";
++            };
+             const bool is_a_path_exception =
+                     !through.empty() || (!fq.kind.empty() && !tq.kind.empty() && (is_cells(fq) || is_cells(tq)));
+             if (is_a_path_exception) {
+@@ -1133,14 +1359,6 @@ void XilinxImpl::parse_xdc(const std::string &filename)
+                 xdc_clock_exceptions.push_back(ex);
+                 goto nextline;
+             }
+-            const bool touches_only_ports = (fq.kind.empty() || fq.kind == "get_ports") &&
+-                                            (tq.kind.empty() || tq.kind == "get_ports");
+-            if (touches_only_ports) {
+-                log_info("set_false_path: paths to and from ports are not timed here, so this changes nothing (on "
+-                         "line %d)\n",
+-                         lineno);
+-                goto nextline;
+-            }
+             const bool one_side_cells = (is_cells(fq) && tq.kind.empty()) || (fq.kind.empty() && is_cells(tq));
+             if (!one_side_cells) {
+                 log_warning("set_false_path -from %s -to %s is NOT applied: only clocks to clocks, or cells on one "
+@@ -1153,12 +1371,13 @@ void XilinxImpl::parse_xdc(const std::string &filename)
+             IdString tag = ctx->id(is_to ? "NEXTPNR_FALSE_PATH_TO" : "NEXTPNR_FALSE_PATH_FROM");
+             for (CellInfo *ci : cells)
+                 ci->attrs[tag] = std::string("1");
++            const bool names_ports = (is_to ? tq : fq).kind == "get_ports";
+             if (cells.empty())
+-                log_warning("set_false_path: %s matches no cell, so it is NOT applied (on line %d)\n",
+-                            (is_to ? to : from).c_str(), lineno);
++                log_warning("set_false_path: %s matches no %s, so it is NOT applied (on line %d)\n",
++                            (is_to ? to : from).c_str(), names_ports ? "port" : "cell", lineno);
+             else
+-                log_info("set_false_path: no path %s %d cell(s) is timed (on line %d)\n", is_to ? "to" : "from",
+-                         int(cells.size()), lineno);
++                log_info("set_false_path: no path %s %d %s is timed (on line %d)\n", is_to ? "to" : "from",
++                         int(cells.size()), names_ports ? "port(s)" : "cell(s)", lineno);
+         } else if (cmd == "set_max_delay" || cmd == "set_min_delay") {
+             // set_max_delay [-datapath_only] <ns> [-from <sel>] [-through <sel>]... [-to <sel>]
+             XdcPathException pe;
+@@ -1206,7 +1425,7 @@ void XilinxImpl::parse_xdc(const std::string &filename)
+             // analysis
+             const bool is_input = cmd == "set_input_delay";
+             std::string clock;
+-            bool fall = false, only_max = false, only_min = false, got_value = false;
++            bool fall = false, only_max = false, only_min = false, got_value = false, add_delay = false;
+             double value = 0;
+             std::vector<std::string> targets;
+             for (int c = 1; c < int(arguments.size()); c++) {
+@@ -1232,7 +1451,7 @@ void XilinxImpl::parse_xdc(const std::string &filename)
+                 else if (a == "-min")
+                     only_min = true;
+                 else if (a == "-add_delay")
+-                    continue;
++                    add_delay = true;
+                 else if (is_number && !got_value) {
+                     value = v;
+                     got_value = true;
+@@ -1265,24 +1484,46 @@ void XilinxImpl::parse_xdc(const std::string &filename)
+                     if (!ctx->cells.count(port))
+                         continue;
+                     CellInfo *ci = ctx->cells.at(port).get();
++
++
++
+                     double min_ns = value, max_ns = value;
+                     auto found = ci->attrs.find(id_delay);
+-                    if (found != ci->attrs.end() && (only_max || only_min)) {
+-                        std::istringstream old(found->second.as_string());
+-                        std::string old_clock;
+-                        int old_fall = 0;
+-                        double old_min = 0, old_max = 0;
+-                        const bool same_reference = (old >> old_clock >> old_fall >> old_min >> old_max) &&
+-                                                    old_clock == clock && bool(old_fall) == fall;
+-                        if (same_reference) {
+-                            min_ns = only_max ? old_min : value;
+-                            max_ns = only_min ? old_max : value;
++                    std::string kept;
++                    bool same_reference_found = false, dropped_another = false;
++                    if (found != ci->attrs.end()) {
++                        std::istringstream entries(found->second.as_string());
++                        std::string entry;
++                        while (std::getline(entries, entry, ';')) {
++                            std::istringstream old(entry);
++                            std::string old_clock;
++                            int old_fall = 0;
++                            double old_min = 0, old_max = 0;
++                            const bool same_reference = (old >> old_clock >> old_fall >> old_min >> old_max) &&
++                                                        old_clock == clock && bool(old_fall) == fall;
++                            if (same_reference) {
++                                same_reference_found = true;
++                                if (only_max || only_min) {
++                                    min_ns = only_max ? old_min : value;
++                                    max_ns = only_min ? old_max : value;
++                                }
++                            } else if (add_delay)
++                                kept += entry + ";";
++                            else
++                                dropped_another = true;
+                         }
+                     }
+-                    if (found != ci->attrs.end() && !only_max && !only_min)
++                    const bool replaces_a_whole_delay = found != ci->attrs.end() && !only_max && !only_min &&
++                                                        (same_reference_found || dropped_another);
++                    if (replaces_a_whole_delay)
+                         log_warning("%s: '%s' replaces the earlier delay of port '%s' (on line %d)\n", cmd.c_str(),
+                                     target.c_str(), port.c_str(ctx), lineno);
+-                    ci->attrs[id_delay] = stringf("%s %d %.6f %.6f", clock.c_str(), fall ? 1 : 0, min_ns, max_ns);
++                    else if (dropped_another)
++                        log_warning("%s: '%s' replaces the delay of port '%s' against another clock edge; "
++                                    "-add_delay keeps both (on line %d)\n",
++                                    cmd.c_str(), target.c_str(), port.c_str(ctx), lineno);
++                    ci->attrs[id_delay] =
++                            kept + stringf("%s %d %.6f %.6f", clock.c_str(), fall ? 1 : 0, min_ns, max_ns);
+                     applied_ports++;
+                 }
+             }
+@@ -1396,7 +1637,8 @@ void XilinxImpl::parse_xdc(const std::string &filename)
+                 log_info("set_multicycle_path -hold: hold stays checked on the launch edge (on line %d)\n", lineno);
+                 goto nextline;
+             }
+-            if (!from_sel.empty() || !through_sel.empty()) {
++            const bool to_names_ports = to_sel.compare(0, 10, "[get_ports") == 0;
++            if (!from_sel.empty() || !through_sel.empty() || to_names_ports) {
+                 if (cycles < 1) {
+                     log_warning("ignoring set_multicycle_path without N of 1 or more (on line %d)\n", lineno);
+                     goto nextline;
+@@ -1599,6 +1841,11 @@ void XilinxImpl::parse_xdc(const std::string &filename)
+             pb_region->constr_bels = !pb_region->bels.empty();
+             log_info("resize_pblock: pblock '%s' has %d bel(s) (on line %d)\n", pb->region.c_str(ctx),
+                      int(pb_region->bels.size()), lineno);
++        } else if (cmd == "group_path") {
++            log_warning("group_path is NOT applied: it names a report group and (-weight) a placement priority in "
++                        "Vivado and changes no requirement; the paths keep their clock's requirement and "
++                        "criticality here (on line %d)\n",
++                        lineno);
+         } else {
+             log_warning("unsupported XDC command '%s' is NOT applied (on line %d)\n", cmd.c_str(), lineno);
+         }
+@@ -1982,6 +2229,42 @@ void XilinxImpl::apply_xdc_clock_exceptions()
+     }
+ }
+ 
++
++void XilinxImpl::apply_xdc_generated_clocks()
++{
++    for (const auto &late : xdc_generated_clocks) {
++        NetInfo *source = ctx->nets.count(late.source_net) ? ctx->nets.at(late.source_net).get() : nullptr;
++        const ClockConstraint *master = source != nullptr ? source->clkconstr.get() : nullptr;
++        if (master == nullptr) {
++            log_warning("create_generated_clock: the source %s (net '%s') carries no clock, also behind the "
++                        "buffers, so the clock is NOT created (on line %d)\n",
++                        late.source_text.c_str(), late.source_net.c_str(ctx), late.lineno);
++            continue;
++        }
++        for (IdString target : late.target_nets) {
++            NetInfo *n = ctx->nets.count(target) ? ctx->nets.at(target).get() : nullptr;
++            if (n == nullptr) {
++                log_warning("create_generated_clock: target net '%s' is gone after packing, so the clock is NOT "
++                            "created (on line %d)\n",
++                            target.c_str(ctx), late.lineno);
++                continue;
++            }
++            double period = 0;
++            auto constr = generated_clock_constraint(ctx, master, late.divide_by, late.multiply_by,
++                                                     late.duty_cycle, late.invert, late.edges, period);
++            constr->name = ctx->id(late.name.empty() ? n->name.str(ctx) : late.name);
++            const bool replaces_another_clock = n->clkconstr != nullptr && n->clkconstr->name != master->name &&
++                                                n->clkconstr->master != constr->master;
++            if (replaces_another_clock)
++                log_warning("create_generated_clock replaces the clock on net '%s' (on line %d)\n",
++                            n->name.c_str(ctx), late.lineno);
++            log_info("    create_generated_clock: clock '%s' of %.3f ns on net '%s', from clock '%s' (on line %d)\n",
++                     constr->name.c_str(ctx), period, n->name.c_str(ctx), constr->master.c_str(ctx), late.lineno);
++            n->clkconstr = std::move(constr);
++        }
++    }
++}
++
+ // The path exceptions' cells and pins after packing: a cell keeps its name, and a pin of a flip-flop or
+ // a LUT gets its packed name (C is CK, R/S/CLR/PRE are SR, I<n> is A<n+1>)
+ void XilinxImpl::apply_xdc_path_exceptions()
+@@ -2009,6 +2292,19 @@ void XilinxImpl::apply_xdc_path_exceptions()
+         };
+         take_cells(pe.from_cells, ex.from_cells);
+         take_cells(pe.to_cells, ex.to_cells);
++
++        for (const bool is_to : {false, true})
++            for (IdString port : is_to ? pe.to_ports : pe.from_ports) {
++                const IdString id_delay = ctx->id(is_to ? "NEXTPNR_OUTPUT_DELAY" : "NEXTPNR_INPUT_DELAY");
++                if (ctx->cells.count(port) && !ctx->cells.at(port)->attrs.count(id_delay))
++                    log_warning("%s: port '%s' has no %s, so no path %s it is timed and the exception has nothing "
++                                "to act on there%s\n",
++                                ex.name.c_str(), port.c_str(ctx), is_to ? "set_output_delay" : "set_input_delay",
++                                is_to ? "to" : "from",
++                                ex.kind == TimingException::FALSE_PATH
++                                        ? ""
++                                        : " (Vivado times such a path from the port without a delay)");
++            }
+         for (auto &pin : pe.through) {
+             if (!ctx->cells.count(pin.first))
+                 continue;
+@@ -2019,8 +2315,18 @@ void XilinxImpl::apply_xdc_path_exceptions()
+         const pool<IdString> named_from(pe.from_cells.begin(), pe.from_cells.end());
+         const pool<IdString> named_to(pe.to_cells.begin(), pe.to_cells.end());
+         const pool<std::pair<IdString, IdString>> named_through(pe.through.begin(), pe.through.end());
+-        const bool lost_some = ex.from_cells.size() < named_from.size() || ex.to_cells.size() < named_to.size() ||
+-                               ex.through.size() < named_through.size();
++        bool lost_some = ex.from_cells.size() < named_from.size() || ex.to_cells.size() < named_to.size() ||
++                         ex.through.size() < named_through.size();
++
++        for (IdString net : pe.through_nets) {
++            NetInfo *ni = ctx->nets.count(net) ? ctx->nets.at(net).get() : nullptr;
++            if (ni == nullptr || ni->users.empty()) {
++                lost_some = true;
++                continue;
++            }
++            for (auto &usr : ni->users)
++                ex.through.insert(std::make_pair(usr.cell->name, usr.port));
++        }
+         if (lost_some)
+             log_warning("%s: some of its cells or pins are gone after packing; the rest is applied\n",
+                         ex.name.c_str());
+diff --git a/himbaechel/uarch/xilinx/xilinx.h b/himbaechel/uarch/xilinx/xilinx.h
+index 347989d6..ff413c06 100644
+--- a/himbaechel/uarch/xilinx/xilinx.h
++++ b/himbaechel/uarch/xilinx/xilinx.h
+@@ -234,11 +234,30 @@ struct XilinxImpl : HimbaechelAPI
+         TimingException ex;
+         std::vector<XdcClockPattern> from_clocks, to_clocks;
+         std::vector<IdString> from_cells, to_cells;
++
++        std::vector<IdString> from_ports, to_ports;
++
++
++        std::vector<IdString> through_nets;
+         std::vector<std::pair<IdString, IdString>> through;
+         int lineno = 0;
+     };
+     std::vector<XdcPathException> xdc_path_exceptions;
+     void apply_xdc_path_exceptions();
++
++
++    struct XdcGeneratedClock
++    {
++        std::string name, source_text;
++        IdString source_net;
++        std::vector<IdString> target_nets;
++        double divide_by = 1, multiply_by = 1, duty_cycle = 50;
++        bool invert = false;
++        std::vector<int> edges;
++        int lineno = 0;
++    };
++    std::vector<XdcGeneratedClock> xdc_generated_clocks;
++    void apply_xdc_generated_clocks();
+     // set_clock_uncertainty and set_input_jitter, by clock, resolved with the clock exceptions
+     struct XdcClockSetting
+     {
+-- 
+2.53.0
+

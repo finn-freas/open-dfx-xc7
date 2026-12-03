@@ -11,6 +11,7 @@ from collections import Counter
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import edif_lib_fix
 import qor_bench
 import region
 import replay_dump
@@ -118,8 +119,9 @@ def write_vref_src(design, dry):
     if dry:
         return
     d.mkdir(parents=True, exist_ok=True)
-    subprocess.run([tool("yosys"), "-q", "-p", f"read_json {syn_json(design)}; delete t:$scopeinfo; "
+    subprocess.run([tool("yosys"), "-q", "-p", f"read_json {syn_json(design)}; delete t:$scopeinfo t:$print; "
                     f"write_edif -pvector bra {d / 'netlist.edf'}"], check=True)
+    edif_lib_fix.fix(d / "netlist.edf")
     (d / "top.txt").write_text(top_of(design) + "\n")
     (d / "mode.txt").write_text("vref\n")
     shutil.copy(xdc_of(design), d / "constraints.xdc")
@@ -135,15 +137,22 @@ def run_vivado(names, dry):
 def run_vivado_once(todo, dry):
     if not todo:
         return
-    log = CONFIG["win_out"] / f"vivado_{time.strftime('%Y%m%d_%H%M%S')}.log"
+    stamp = time.strftime('%Y%m%d_%H%M%S')
+    log = CONFIG["win_out"] / f"vivado_{stamp}.log"
+    tdir = CONFIG["win_out"] / "tcl_runs" / f"route_xtime.{stamp}.{os.getpid()}"
     cmd = ["cmd.exe", "/c", subprocess.check_output(["wslpath", "-w", str(CONFIG["vivado_bat"])], text=True).strip(),
-           "-mode", "batch", "-nojournal", "-log", wm(log), "-source", wm(CONFIG["win_src"] / "build_rte.tcl"),
+           "-mode", "batch", "-nojournal", "-log", wm(log), "-source", wm(tdir / "build_rte.tcl"),
            "-tclargs", wm(CONFIG["win_src"]), wm(CONFIG["win_out"])] + todo
     say(dry, f"vivado {' '.join(todo)} (log {log})")
     if dry:
         return
     CONFIG["win_out"].mkdir(parents=True, exist_ok=True)
-    shutil.copy(CONFIG["tcl"], CONFIG["win_src"] / "build_rte.tcl")
+    tdir.mkdir(parents=True)
+    import hashlib
+    with open(tdir / "tcl_md5.txt", "w") as mf:
+        for f in (CONFIG["tcl"], CONFIG["tcl"].parent / "mux_group.tcl"):
+            shutil.copy(f, tdir / f.name)
+            mf.write(f"{hashlib.md5((tdir / f.name).read_bytes()).hexdigest()}  {f.name}\n")
     import shlex
     done = " ".join(shlex.quote(str(CONFIG["win_out"] / n / "status.txt")) for n in todo)
     script = (f"export VIV_SLOT1_ONLY=1; source {shlex.quote(str(CONFIG['slot_helper']))}; vivado_acquire; cd /mnt/c/Users/finnf; "

@@ -31,7 +31,6 @@ The router is not constrained: a Region bounds bels only.
 
 Not compiled: written without boost/eigen available.
 
-Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
  himbaechel/uarch/xilinx/bram_place.cc   |   4 +-
  himbaechel/uarch/xilinx/pack.cc         |   4 +

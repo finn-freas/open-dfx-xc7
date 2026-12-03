@@ -17,6 +17,7 @@ import place_bench as pb
 import qor_bench
 import place_paths
 import place_compare as pc
+import exact_mode
 
 ROOT = qor_bench.ROOT
 EXACT = Path("/mnt/c/Users/finnf/open-dfx-xc7-vivado/build/exact")
@@ -37,6 +38,7 @@ def name(d, v, s):
 
 def vivado(n):
     st = EXACT / n / "status.txt"
+    exact_mode.seen(EXACT / n)
     if not st.exists() or not st.read_text().startswith("rc 0"):
         return None
     kv = {}

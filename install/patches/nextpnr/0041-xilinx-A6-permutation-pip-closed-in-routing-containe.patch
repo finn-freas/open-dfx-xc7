@@ -1,0 +1,52 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Finn Freas <finn.freas@gmail.com>
+Date: Tue, 10 Nov 2026 18:00:00 -0500
+Subject: [PATCH] xilinx: A6 permutation pip closed in routing-contained
+ pblocks
+
+is_routethru_closed_to_net (a LUT route-through in a routing-contained
+pblock is closed to a net that crosses the pblock's edge) applies the same
+rule to the A6 pin of a LUT taken for another logical input
+(-o lut-a6-perm): in a logic tile of such a pblock only a net whose driver
+and users are all members may take it.
+
+A later module build may put a cell on that LUT's 5LUT, which needs A6
+held high, while the replayed static route into the LUT (an input anchor)
+would still hold the pin; the module build then fails to route
+$PACKER_VCC_NET to A6.
+
+A net with a partition pin (-o partition-pins) is exempt: its locked route
+ends at the pin, and the part inside the pblock is routed again for every
+module. Designs without a routing-contained pblock are untouched.
+---
+ himbaechel/uarch/xilinx/xilinx.cc | 13 ++++++++++++-
+ 1 file changed, 12 insertions(+), 1 deletion(-)
+
+diff --git a/himbaechel/uarch/xilinx/xilinx.cc b/himbaechel/uarch/xilinx/xilinx.cc
+index 3c845d7f..8baacbcf 100644
+--- a/himbaechel/uarch/xilinx/xilinx.cc
++++ b/himbaechel/uarch/xilinx/xilinx.cc
+@@ -445,11 +445,22 @@ bool XilinxImpl::is_routethru_closed_to_net(PipId pip, const NetInfo *net) const
+     if (pblock_site_tiles.empty())
+         return false;
+     const auto &pip_data = chip_pip_info(ctx->chip_info, pip);
+-    if (pip_data.flags != PIP_LUT_ROUTETHRU)
++
++
++
++
++    bool a6_for_another_input = false;
++    if (pip_data.flags == PIP_LUT_PERMUTATION) {
++        const auto &extra_data = *reinterpret_cast<const XlnxPipExtraDataPOD *>(pip_data.extra_data.get());
++        a6_for_another_input = ((extra_data.pip_config >> 4) & 0xF) == 5 && (extra_data.pip_config & 0xF) != 5;
++    }
++    if (pip_data.flags != PIP_LUT_ROUTETHRU && !a6_for_another_input)
+         return false;
+     auto owner = pblock_site_tiles.find(pip.tile);
+     if (owner == pblock_site_tiles.end())
+         return false;
++    if (a6_for_another_input && net != nullptr && partition_pin_wires.count(net->name))
++        return false;
+     const bool driver_is_a_member =
+             net != nullptr && net->driver.cell != nullptr && net->driver.cell->region == owner->second;
+     if (!driver_is_a_member)

@@ -12,6 +12,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import place_bench as pb
+import exact_mode
 
 EXACT = Path("/mnt/c/Users/finnf/open-dfx-xc7-vivado/build/exact")
 GP = pb.ROOT / "build" / "dpf" / "gp"
@@ -19,6 +20,7 @@ GP = pb.ROOT / "build" / "dpf" / "gp"
 
 def viv(name, period=5.0, key="wns"):
     s = EXACT / name / "slack.txt"
+    exact_mode.seen(EXACT / name)
     if not s.exists():
         return None
     kv = dict(l.split(None, 1) for l in s.read_text().splitlines() if " " in l)

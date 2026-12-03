@@ -1,6 +1,190 @@
 # Where to resume (updated 2026-11-06 night, long run)
 
+## STATE 2026-11-22 - start here
+- Master head 296075d (decode cache keyed on the bitstream sha256). NOT pushed; GitHub master is the user's 114c041.
+  Older sections below are history; where they disagree with this block, this block wins.
+- Master gained since 2026-11-11:
+  - `synrel`, the synthesis correctness release (docs/wip/synth-release.md);
+  - nextpnr patches 0048 and 0049 (docs/wip/release-0048.md);
+  - `stalefasm`: a timing failure or a killed nextpnr no longer passes on a re-run;
+  - `svfe`: default `[project] frontend = "auto"` (docs/wip/sv-frontend.md);
+  - patch 0050, opt-in hold model, and the hold fix `[build] hold_fix = true`; installed 2026-11-22 17:13
+    (docs/wip/release-0050.md, last section);
+  - `brameq`: bits equivalence merges RAMB36 halves that differ only by buffer LUTs (docs/wip/brameq.md);
+  - the bit2netlist decode cache keyed on the bitstream sha256.
+- Verdict rule in force: placement options are judged with the `xr` exact import (Vivado routes). Routing or
+  timing-model options need the FAITHFUL full import (`flow/full_import.sh`: our placement, our routing, Vivado
+  timer), counting only FAITHFUL / FAITHFUL_FMAX runs. Per design, per source naming, full wns beside wns_noicap,
+  5 seeds (seed spread about +-7 %), paired t >= 2 and no design below baseline.
+- Known correctness item: release default builds are not hold-clean under Vivado's timer on our routes on roughly
+  half the runs (worst -135 ps). `hold_fix` is opt-in and not default-ready: our model still flags runs Vivado calls
+  clean, it is skipped for `ofx dfx`, hft_tick is unjudged. Do not claim hardware readiness.
+- Not adopted, kept opt-in on their own nextpnr branches with result files: cal3 (build/cal3/cal3-results.txt),
+  xmux (build/xmux/xmux-results.txt), BRAM address cascade cap (build/casc/casc-results.txt), `casc=1`,
+  static-slicem, est-long-exit (build/rtest/NOTE.txt).
+- In progress on 2026-11-22 (each has build/<tag>/NOTE.txt):
+  - hftimp: a valid faithful import for hft_tick;
+  - holdres: hold-model residuals, toward a default;
+  - rgap: the -3.4 % routing gap, our routes vs Vivado's on the same placement.
+- Queued: `timing` + `ctl2d` synthesis feature release and a product table through `ofx build`; routed-timer-informed
+  candidate selection for crp; region-aware hold fix for DFX.
+- Machine rules: the WSL VM has 16 GB. On 2026-11-22 it hung when one script started 13 decodes at once: one heavy
+  process per agent, `make -j4` at most. Vivado only through `vivado/vivado_slot.sh` (max 4 at once, `VIV_SLOTS=4`).
+  Helpers `build/vivwd/watchdog.sh` and `dropcache.sh` (root) must be running, started detached (`setsid nohup`).
+
 ## RESUMED 2026-11-10 evening (user: "continue where we left off", long run) - start here
+- SYNTHESIS TIMING MAPPING, round 2 (2026-11-11 ~20:15, synth-gap round-2 agent, docs/wip/synth-gap.md ROUND 2 VERDICT
+  + section 7): `[build] synth_depth = "timing"` is now an OPT-IN value (recipe sgrtnw7: syn2 without `&scorr; &sweep`,
+  `&if -t`, `abc9 -W 700 -maxlut 6`, 2150 ps delay box on every block RAM data output during abc9; files
+  ofx/synth_depth/abc_timing.abc + ramdly_*). The default `auto` is UNCHANGED, no release regression run. Bench (bare
+  names, cal2 stack): +8.2 % over nine designs (t 5.0, n 30) but bram -0.31 % at n = 6 (t -2.0; sgrtn -0.41 %).
+  Product check through `ofx build` on the 0047 stack (xf import, 2 source namings x 3 seeds, vs today's auto):
+  rv_soc +9.9 % (t 2.3), rv_mul +5.3 % (t 3.6), hft_tick +0.5 %, rv_big -1.3 % (t -0.9), bram -0.2 % (forced); with
+  dsp_pipeline rv_mul +14.9 %, rv_big +10.0 %: the rule fails on rv_big (and bram without a gate). The depth-model
+  gate (keep the old mapping unless the model gains > 0.05 ns) is a draft, docs/drafts/ofx-synth-timing-auto.patch.
+  End to end, MHz, 3-seed means, release 0047, rtl-root naming (today's auto -> timing; Vivado alone): rv_soc
+  140.2 -> 145.0 (171.0), bram 152.5 -> 152.5 (173.7), rv_big 103.4 -> 103.6 (178.7; dsp_pipeline 128.8 -> 141.6),
+  rv_mul 99.6 -> 105.7 (172.4; dsp_pipeline 134.6 -> 154.5), hft_tick 116.6 -> 116.0 (142.3). Function (strict
+  checker, flow/synth_timing_equiv.py after e901e6d): unbounded proofs vs stock on rv_soc, rv_mul, rv_big (both
+  dsp_pipeline settings), hft_tick, bram, aes, serv, sha512; axi_xbar simulated, not proven (strict miter undecided; 20 cycles bounded + 102400 random
+  500-cycle sequences clean);
+  firmware lockstep and the 438-register hft_tick bench PASS. What a default needs: synth-gap.md section 7.
+- RELEASE PATCH 0047 + ofx default `[build] crit_reroute` (2026-11-11 ~19:45, r47 agent, docs/wip/release-0047.md):
+  `install/patches/nextpnr/0047-router2-post-route-critical-re-route-router2-opt-cri.patch`, TREE a8ea2af6 (worktree
+  build/src/nextpnr-r47, branch rel47 d493c819). `--router2-opt critReroute=3`: after routing, the worst-slack
+  connections are routed again for minimum delay over free wires (bounded, deterministic; keep threshold
+  `critRerouteKeepGain`, default 0; outmuxMain experiment removed). ofx appends it with placer_tuning, NOT in `ofx dfx`
+  (rv_ppt DFX build with it failed pr_check / native_check in an uncontrolled harness run: open). Evidence on the
+  0046 stack (crp + repair), Vivado timer, faithful full import: +4.28 % (sd 3.74, t 3.4, n 9 certified pairs), seed
+  means rv_soc +2.2, bram +8.3, rv_big +1.2, rv_mul +5.8 %, no pair below; own timer 15 points +4.7 % (hft_tick +12.9).
+  Keep threshold: own timer 30 / 60 / 100 ps = -0.01 / -0.16 / -0.46 %, Vivado check dropped at the wrap-up -> 0.
+  Run time 2-12 s (3 M budget kept; LiteX ddr / eth 4-5 s). Installed binary 3f7cea47: no option = 0046 FASM, crp +
+  repair = 0046 FASM (5 / 5 each), on = measured runs 8 / 8. Release regression all stages PASS (logs
+  ~/ofx-test/regress/logs-0047-main, logs-0047-dc). Commits a806637, 3af76a8. Repo prefix NOT relinked; not pushed.
+  Side findings: placer_static first-step nondeterminism seen twice (hft_tick, bram s1); router2's RAMB36 address
+  routes at 5-6 ns (pass brings them to ~1 ns) = a main-router defect to look at.
+- BENCH VS PRODUCT (2026-11-11 ~16:45, bp agent, docs/wip/bench-vs-product.md): `ofx build` and the benches got
+  different netlists for ONE flow reason: ofx gives yosys absolute source paths, every bench reads bare names in the
+  source dir; yosys names cells after the path and ABC9 maps the same logic differently (a synthesis seed). Same yosys
+  binary (the 0046 "older yosys" reading was wrong), same script (ofx's script with bench naming = every bench netlist
+  exactly). Cost: +0.30 % on average for the bench naming (t 0.21, n 15), single points up to 15 %; a third naming beat
+  both on rv_soc / hft_tick. Plus by design: every rv_mul bench row uses dsp_pipeline (product 102.1 vs quoted 131.6
+  MHz); plus the chipdb file (cal2 vs the installed tuned twin: one route tie, hft_tick s2). Product today (Vivado,
+  s1-3 means, MHz): rv_soc 132.5, bram 151.8, rv_big 105.9, rv_mul 102.1, hft_tick 113.1. Fix: flow/build_openxc7.py
+  --rtl-root (committed, additive) + docs/drafts/ofx-rtl-root.patch (ofx/cli.py, for the release agents): `ofx build`
+  then gives the bench netlists (15 / 15) and the bench FASM (11 / 12). Bench side: flow/ofx_netlist.py. Synthesis
+  verdicts need >= 2 namings x 3 seeds (synth-gap.md told).
+- EXACT-IMPORT FIX (2026-11-11 ~15:45, exact-import-fix agent, docs/wip/exact-import-fix.md): the refused placements
+  of the exact import (rv_big 17-20 = a CARRY4 chain cascade, hft_tick 8-11, others 1-2) came from the place_cell
+  ORDER (a cell placed before a driver / sink in its own slice needs an extra site pin), plus a small LUT-RAM class
+  (flip-flop on xX of an unread RAM32M port with GND data). New opt-in mode xf (vivado/build_rte.tcl: LUTs -> F7/F8
+  -> CARRY4 -> rest, retries, xf_ram_tie): `bash flow/exact_xf.sh --run <exact name>` -> build/exact/xf_<name>
+  (selected by the source's xf.flag, or RTE_XF=1). 30/30 imports sk_crp + sk_cr x 5 designs x s1-3: 0 refused,
+  0 moved. Fmax xf vs old +0.03 % (sd 0.62, n 30), rv_big +0.08 %: old numbers stay valid. sk_cr vs sk_crp on xf
+  +2.72 % (t 3.5, n 15; old +2.32 %, t 3.4). Default UNCHANGED (agents were mid-measurement); recommended: make xf
+  the default. flow/pk_t3.py skips imports whose status.txt is not rc 0; PK_XF=1 reads xf_ names.
+- RELEASE PATCH 0046 + ofx default `[build] crit_bel_repair` (2026-11-11 ~15:30, release-0046 agent,
+  docs/wip/release-0046.md): `install/patches/nextpnr/0046-xilinx-critical-bel-repair-after-placement-o-crit-be.patch`,
+  TREE bf01e773 (worktree build/src/nextpnr-pcr46, branch rel46 c9a5b481 = 1f359a7f with a release message).
+  `-o crit-bel-repair[=THR[,RULES[,RADIUS]]]` (default 0,7,6): after sa-refine / crp, critical cells leave the 5LUT /
+  x5FF / shared-LUT positions of a slice. `ofx` appends it wherever `crit_replace` is on (never without crp: alone it
+  lost on bram); old installs get a note. Evidence (docs/wip/cal2-release.md task B): +2.3 % over the committed
+  release (t 3.4, n 15, every seed mean up). Installed binary (8871b225): FASM = installed 0045 without the option and
+  with crp=8 (5 + 5 designs), = the measured sk_cr runs with crp + repair (6 / 6). No chipdb change. Release regression
+  all stages PASS on fresh builds (logs ~/ofx-test/regress/logs-0046-full). Product check: `ofx build`'s own nextpnr
+  command on the bench netlists = sk_cr / sk_full FASM; on today's netlists (older yosys made the bench ones) hft_tick
+  on vs `crit_bel_repair = false` -2.1 / +7.3 / -1.1 % (mean +1.4), rv_soc s1 +0.05 %. DFX: the pass stays out of
+  partitions by its own rules (pblock members never move, EXCLUDE_PLACEMENT, skipped when replayed), as measured.
+  Commits 0624da6 (patch, TREE, docs/install.md), b19330d (ofx default, defaults_noop, docs, notes). Repo prefix NOT
+  relinked; not pushed. docs/wip/pcr-adopt.md is untracked (another agent's note, marked RELEASED). Next in line:
+  release 0047 (router re-route, docs/wip/release-0047.md) builds on this head.
+- COLLECTED 2026-11-11 ~12:45 (collection agent; results left by agents stopped by the 08:15 disk-full; Vivado timer,
+  exact import, % vs cb_all2 same seed). Nothing adopted.
+  - elfPlace GP queue (docs/wip/elfplace-audit.md "COLLECTED"): 13 variants screened, 8 failed, 4 not qualified
+    (rv_mul -5..-9 % each), el_alms / el_almt3 not measured; only el_ilrkb has no point below -2 % (+5.0 / +1.3 /
+    +0.9, rv_big s2 import not exact) - open, needs its 3-seed table. No new runs made.
+  - crp group mode (docs/wip/carry-macro.md): seed 1 only, depth 2 -0.2 % vs plain crp at the same window, depth 3
+    -3.9 %: NOT adopted (incomplete, n 1); `crp=8` stays the release default.
+  - packing (docs/wip/packing-decomposition.md "Collected 2026-11-11"): nfree confirmed +9.5 % (t 6.6, n 12);
+    crossover control npN2g loses as much as npVg (crossovers cannot separate positions / packing); 26 missing
+    imports run: wlpass=2 +0.8 % (t 0.5, n 14), pincap/pinw -0.2 % (n 13), wlspan -0.6 % (n 14): none adopted.
+    Draft docs/drafts/nextpnr-lut-pin-sort.patch regenerated (same content as the two pinsort commits).
+  - selective repair (docs/wip/pcr-selective.md VERDICT): no selective form beats the unmodified repair on cal2
+    (CAP 100 -6.6 % hft_tick s2; WINDOW 1000 = crp alone on the CPUs, -2.2 % rv_mul s2); decision rests on sk_cr vs sk_crp.
+  - Excluded: rv_mul pk_pin s2 (disk full, rc 1; flow/pk_t3.py still counts it), rv_big s2 of el_ilrkb / el_kb /
+    pk_pin / pk_ws / pk_wp (20-23 refused placements vs 4). Stale claims of finished agents cleared (2 exact, 14 fimp).
+- RELEASE PATCH 0045 "cal2" + `ofx dfx` default `[dfx] stack = "auto"` (2026-11-11, cal2-release agents,
+  docs/wip/cal2-release.md): `install/patches/nextpnr/0045-xilinx-timer-calibration-against-Vivado-routed-LUT-i.patch`,
+  TREE fc8d270e: nextpnr's timer calibrated against Vivado (routed delay of LUT inputs, `-o system-jitter=NS` default
+  0.050 = Vivado's default 35 ps clock uncertainty, `-o arc-dump`, generator class `SITE_CARRY`). The TUNED chipdb
+  takes the cal2 inputs (`route-timing-xc7a50t.json`, `lut-pin-delay-xc7a50t.txt`, new
+  `cell-timing-tuned-xc7a50t.json`), `[chipdb-sha256-tuned]` xc7a50t = 795bcabe (pristine-meta twin 59914138 =
+  build/tmr/chipdb-cal2); stock / ofx / cal chipdbs unchanged. Evidence: nextpnr's Fmax 0.94-0.97 of Vivado's on the
+  same routes (was 0.83-0.91); builds steered by it +5.4 % under Vivado's timer (exact import, 15 pairs, t 2.7, no
+  design below, docs/wip/cal2-qor.md); the installed binary gives the measured stk binary's FASM. Release regression
+  all stages PASS on FRESH builds: install, series, revalidate (invocation 1), noop, defaults (invocation 2), ofx, cli
+  47/0, smoke, smoke_rvpr, identity (invocation 3, after the crash; build/stk/regress_rerun2.log). `ofx dfx`: `[dfx]
+  stack = "auto"` is the default (release stack when one partition, no variant / timed, partpins anchors / auto,
+  xc7a35t-1, an install with 0039 / 0041 / 0045; else the old variants; ofx prints the choice): rv_pr now meets its
+  10 ns clock on the release stack at seeds 1-3 (anchor flow 119.8-122.2 MHz, was 89.6-94.8), native_check 20/0 and
+  30/0, verify 10/0. flow/xdc5_check.sh runs with `-o system-jitter=0` (37/37). Repo prefix NOT relinked; not pushed.
+- REGRESSION HARNESS FIX (2026-11-11): the noop, defaults, smoke, smoke_rvpr, identity and revalidate stages of
+  `install/release_regress.sh` skip every build whose output exists, so the 0041-0044 regressions compared builds of
+  earlier runs in those stages. Each now moves its work dir to `<dir>.prev` first (`REGRESS_KEEP_WORK=1` keeps it).
+  All formerly stale stages rebuilt fresh on 0045 gave the same verdicts as their last fresh runs: no hidden failure.
+- DISK-FULL INCIDENT (2026-11-11 ~08:15): Windows C: filled up (WSL disk file growth + build bulk) and took WSL down
+  mid-regression; the repo passed git fsck, no uncommitted file was truncated. Guard since commit 83abcba:
+  `ofx/npwait.sh` and `vivado/vivado_slot.sh` hold NEW jobs while C: has less than `OFX_MIN_FREE_GB` (default 25) GB
+  free (0 disables); `build/vivwd/prune.sh` removes derived bulk of finished runs and logs C: free to
+  `build/vivwd/disk.log`. Every agent: `df -BG /mnt/c` before big steps, delete its own derived bulk (`*.frames`,
+  `*.bit`, `conn_*.db`, `.prev` work dirs) once a run has passed.
+- RELEASE PATCH 0044 + ofx default `crit_replace` (2026-11-11 ~06:00, crp-adopt agent, docs/wip/crp-adopt.md):
+  `install/patches/nextpnr/0044-xilinx-sa-refine-critical-cell-re-placement-crp-ROUN.patch`, TREE 62c9e7c1: sa-refine
+  key `crp=ROUNDS`, the critical-cell re-placement of the carry-macro agent isolated from its experiments (no
+  hifo-pull, no diagnostics / chain / group modes). `ofx` appends `crp=8` to the placer_tuning sa-refine argument
+  (`[build] crit_replace`, default true; also the opt-in `[dfx] stack = "release"`; `crit_replace = false` turns it
+  off; an install whose nextpnr lacks it gets a note and the old arguments). Evidence: Vivado timer exact import
+  +1.8 % (15 runs, no design below); without the key FASM = the 0042 release binary on 5 designs; with it FASM = the
+  measured cm_crp runs (and the installed 0001-0044 binary = the same); deterministic; rv_soc firmware 11/11 on
+  seeds 1-3; DFX anchor seeds 1-3 pr_check 6/6, native_check 19/0, `ofx dfx` release stack verify 10/0.
+  `install/release_regress.sh` all stages PASS (build/crp/regress_A.log, regress_B.log; 0043 stage logs in
+  ~/ofx-test/regress/logs-0043). Repo prefix NOT relinked. Old full import (pk_full.sh, not faithful) s1-2 x 3
+  designs: +1.1 % mean, no systematic loss; faithful import pairs are an open item.
+- FULL IMPORT (2026-11-11, full-import agent, docs/wip/full-import.md): `flow/pk_full.sh` and `build_rrt.tcl`
+  numbers are NOT the bitstream's timing (estimated / Vivado-routed nets, mis-timed sites). The faithful import is
+  `bash flow/full_import.sh -t <tag with fimp> <exact name>`: per-net verified, `verdict.txt` says FAITHFUL /
+  FAITHFUL_FMAX (quote) or INVALID* (do not quote); `python3 flow/fimp_cmp.py [VARIANT]` tables. Deterministic (same
+  bitstream twice: identical). rv_soc cb2_cdi s1 = 104.0 MHz (old full import 114.8). Also: 904 of 993 exact imports
+  in build/exact have 1-21 cells refused by place_cell (`python3 flow/place_check.py`); placement-faithful exact
+  import: `FIMP_ROUTES=free bash flow/full_import.sh -t fimpfN <exact name>`.
+- RELEASE PATCH 0043 (2026-11-11 ~03:10, xdc5 agent; user-approved fix): `install/patches/nextpnr/0043-xilinx-timing-
+  cells-with-an-inverted-clock-launch-an.patch`, TREE c331c2c9. A cell that inverts its clock (flip-flop
+  IS_C_INVERTED / FD*_1, LUT RAM / SRL write clock, block RAM port clocks, DSP48E1) is timed on the falling edge; it
+  was timed as rising-edge, so rising-to-falling paths were checked against the whole period. An INV in front of a
+  flip-flop's clock is folded into the register. No chipdb change (shas = pinned). `install/release_regress.sh` all
+  stages PASS (`build/xdc5/regress_rel43_full.log`; 0042's stage logs in `~/ofx-test/regress/logs-0042`), no
+  reference build has an inverted clock (0 of 2306 netlist modules, `flow/negedge_count.py`), so no result moved;
+  `flow/negedge_check.sh` 22 / 22 and `flow/xdc5_check.sh` 37 / 37 on the installed binary; Vivado agrees (5.000 /
+  10.000 / 5.000 on x_neg_pairs). Notes docs/drafts/nextpnr-negedge-ff-timing.md, docs/wip/xdc5.md. Repo prefix NOT
+  relinked. Open from it: SRL16E data pin and SRL / LUT RAM outputs have no timing arcs (chipdb generator work).
+- RELEASE PATCH 0042 (2026-11-11 ~02:15, xdc5 agent): `install/patches/nextpnr/0042-xilinx-timing-clocks-on-pins-
+  redefined-clocks-forwar.patch`, TREE b146bc93. XDC timing forms that were ignored or mis-timed: create_clock on a
+  pin, a clock defined on the pad and again behind the BUFG, create_generated_clock on a forwarded-clock output port,
+  `-add_delay`, Vivado's generate-scope cell names, `-from/-to [get_ports]`, `-through [get_nets]` after packing.
+  No chipdb change (all four chipdb shas = the pinned ones). `install/release_regress.sh` all stages PASS
+  (`build/xdc5/regress_rel_full.log`, OFX_MAX_NEXTPNR=8; the 0041 stage logs are in `~/ofx-test/regress/logs-0041`),
+  `flow/xdc5_check.sh` 37 / 37 on the installed binary, Vivado references agree on requirement and edge pair
+  (docs/xdc-coverage.md "xdc5"). The repo prefix was NOT relinked (`install/link_repo.sh` by hand when the benches
+  allow). Note docs/wip/xdc5.md. Next from the same agent: patch 0043, falling-edge clocking in the timer
+  (docs/drafts/nextpnr-negedge-ff-timing.md), its own regression.
+- RELEASE 0040 / 0041 DONE 2026-11-10 night (docs/wip/release-0040.md): nextpnr patches 0040 (CARRY4 DI timing arcs,
+  every chipdb sha changed: stock 742df034, tuned c71918eb; nightly values kept as `[chipdb-sha256-nightly]`) and
+  0041 (A6 permutation pip closed in routing-contained pblocks), TREE 776985f6, release regression PASS on the test
+  install `~/ofx-test/prefix` (logs build/rel0040/regress_full.log, regress_smoke.log). `ofx dfx` got
+  `[dfx] stack = "release"`, opt-in: on nextpnr's timer the release stack misses rv_pr's 10 ns clock at seeds 1-3
+  (94.02 / 89.57 / 94.82 MHz; Vivado's timer 112.6-120.1 on the 0039 placements), so the default stays on the old
+  variants (phase 17 section 6.2b). Open: chipdb shas of the five large dies; DFX seed retries; the repo's own
+  toolchain is NOT linked to the new install (by hand, after the benches: see the note's "Relink").
 - 7 agents, each keeps its own note current (read these first after an abrupt stop):
   replication / FF split -> docs/wip/replication.md; Vivado-calibrated delay table -> docs/wip/delay-table.md;
   packing / legaliser gap decomposition on the exact import (new) -> docs/wip/packing-decomposition.md;
@@ -11,7 +195,108 @@
   behind the full release regression (draft docs/drafts/nextpnr-carry-di-arcs.patch, worktree build/src/nextpnr-cb2rel).
   If the delay table and the packing decomposition both come back flat: stop option tuning and tell the user that the
   remaining gap needs a structural packing / legalisation change.
-- Still waiting on the user: pushes (none since 099c2ee).
+- Status 2026-11-10 ~15:30. FINISHED (reports in their notes): synthesis area (c_unit / cu_rep -4.6 / -6.3 % LUTs vs
+  Vivado, not adopted until the exact import: `flow/synth_area_exact.py` run in progress, log build/qor/synarea/logs/vx1.log;
+  draft docs/drafts/ofx-synth-area.patch); Bambu HLS (c5f1c23, docs/hls.md table); replication split (NOT adopted, mean
+  +0.1 %); EQY `ofx check equiv` (f78175f, docs/equiv.md; open: vhdl_mixed synth, RAMB36 <-> 2x RAMB18 in bits);
+  DFX (fa603c9: release-stack exact table, partition pins stay opt-in, Vivado's own DFX build measured; the anchor flow
+  does NOT build on the release stack without docs/drafts/nextpnr-a6perm-pblock.patch).
+  STILL RUNNING: delay table, packing decomposition, elfPlace audit (8th agent, docs/wip/elfplace-audit.md).
+- Yardstick (packing agent, 73c4ea9): about half of the exact-import gap is nextpnr's LUT pin locks; lock-free, cb_all2
+  placement is 90 / 96 / 91 / 82 % of Vivado (rv_soc / bram / rv_big / rv_mul, seed 1). Quote the lock-free form for
+  any share-of-Vivado statement about placement (`flow/pk_mix.py ... --tags nfree`).
+- Next release change (one regression for both): carry-DI chipdb arcs + nextpnr-a6perm-pblock as 0040, then move the
+  `ofx dfx` variants onto the release binary. Only after the delay-table and packing agents report.
+- Status 2026-11-10 ~17:15. Packing agent reported (a5ede41, docs/wip/packing-decomposition.md): LUT pin choice is
+  54 / 57 / 54 / 18 % of the cb_all2 gap (rv_soc / bram / rv_big / rv_mul); `-o lut-pin-sort` (post-route pin order by
+  slack, draft docs/drafts/nextpnr-lut-pin-sort.patch) is +6.5 % exact import (t 4.0, n 12) and +5.2 % full import, but
+  bram -2..-3 % in the full import: NOT adopted; the agent was resumed to restrict it to near-critical LUTs (would be
+  0042), then nfree seeds 2-3, crossover controls, BEL variants. Positions vs packing are not separable by crossovers.
+  Delay table: main result -1.9 % (34451ad), arc-adapt variants in the Vivado queue, no final report yet.
+  Release agent started: patches 0040 (carry-DI arcs) + 0041 (a6perm-pblock), full install/release_regress.sh in
+  ~/ofx-test, then `ofx dfx` defaults; its note is docs/wip/release-0040.md. It must not relink the repo prefix; do
+  that by hand after the delay-table / elfPlace / packing benches are done.
+- USER PRIORITY 2026-11-10 evening: "our goal is as low latency as possible in the builds we make". Read as: shortest
+  critical path / highest Fmax under Vivado's timer comes first; area, power and build time are adopted only when they
+  do not cost Fmax, and build time may be spent for Fmax (seeds, post-route passes). Supersedes "weighted about equally"
+  below.
+- Status 2026-11-10 ~20:40. Delay table FINAL: NOT adopted (cfa308b, docs/wip/delay-table.md). Table halves the
+  path-delay error (18.9 -> 9.7 %) but no variant wins on the exact import; rv_mul loses in every one; arc-adapt
+  +1.7 % on seeds 1-3 reversed on seeds 4-6 (-3.9 %). So global-placement / delay-model option tuning is closed; the
+  open levers are LUT pins (lut-pin-sort, packing agent), cost-based legaliser, post-placement optimisation. If the
+  table is revisited: refit on lock-free imports first (the calibration arcs carry the pin-lock penalty, +63 ps/arc).
+  Trap: flow/xroute.py caches exports in build/exact/src/<name>; re-running a variant under the same name times the
+  OLD placement. The PC slept 18:05-20:28 (agents "stalled", resumed). New agents: hft_tick benchmark
+  (docs/wip/hft-bench.md), low-latency I/O (docs/wip/low-latency-gaps.md, docs/low-latency-roadmap.md).
+  Before the next push ALSO check history: commit 0fadab5's delay-table.md line 4 names the private file's path;
+  verify the publish branch does not carry it (publish tree and `git log -p publish | grep`).
+- OVERNIGHT 2026-11-10 21:30 (user: "keep working ... if you finish one thing start another ... i'll tell you when to
+  stop"). Ten agents, each with a note; after an abrupt stop read these and resume from their "Resume commands":
+  release 0040/0041 + regression -> docs/wip/release-0040.md (commits pending; `ofx dfx` default stays on the old
+  variants, release stack as an explicit option); LUT pin swap + cost-based legaliser + DP moves ->
+  docs/wip/packing-decomposition.md; GP candidate variants + interleaved loop + HeAP screen -> docs/wip/elfplace-audit.md;
+  rv_mul operand registers / critical-cell re-placement -> docs/wip/carry-macro.md (carry-macro itself: stopped by
+  measurement, 6bc0955); positional replication -> docs/wip/replication.md (new section); LUT pairing + slice fill ->
+  docs/wip/lut-pairing.md; router post-route critical re-route (full import) -> docs/wip/router-reroute.md; synthesis
+  for depth / retiming / absorption / fanout duplication -> docs/wip/synthesis-depth.md; hft_tick benchmark ->
+  docs/wip/hft-bench.md (5995243); GT timing arcs, RGMII compare -> docs/wip/low-latency-gaps.md,
+  docs/low-latency-roadmap.md. Plus the synth-area exact check (build/qor/synarea/logs/vx1.log; then
+  `python3 flow/synth_area.py suite ...` as noted above).
+  Queue when something finishes: (1) adopt whatever passed (own commit, release regression if it touches the stack);
+  (2) run every adopted/near-miss variant on hft_tick; (3) lock-free ("nfree") seeds 2-3 as the placement yardstick;
+  (4) `ofx ip gt` attribute calculator (low-latency roadmap G5); (5) EQY open items (vhdl_mixed, RAMB36<->2xRAMB18,
+  DSP bits); (6) roadmap rows not "ok". Vivado: 3 slots only (a 4th was offered to the user, not approved).
+  Keep-awake: a background PowerShell holds an execution-state request (no setting changed); AC sleep timeout is
+  already "never", so the 18:05 sleep was lid/manual. Private inputs stay untracked (see memory notes).
+- Status 2026-11-10 ~23:50. RELEASE DONE: patches 0040 (carry-DI arcs) + 0041 (a6perm-pblock) committed 45f365d
+  behind a passing regression (d468aee: `[dfx] stack = "release"` opt-in; default unchanged because rv_pr at 10 ns
+  misses on nextpnr's timer while Vivado's timer reads 110-120 MHz). Relink of the repo prefix NOT run (command in
+  docs/wip/release-0040.md; do it only when no bench uses the old toolchain as control).
+  MEASUREMENT: single-seed screens do not decide anything. Paired sd of exact-import differences is ~5 % per run; a
+  "route again, change nothing" control moves the full import by -4.9..+1.3 %. Rule from now: 3-seed means (12 runs
+  per variant), route-again controls for anything measured on the full import, hft_tick as a fifth design (its seeds
+  agree within 3 %). Not adopted so far: area adjustment (+0.6 %, 24 runs), delay table, carry macro (stopped by
+  measurement), legal-cost=3. Open with a lead: pin swap psx10 (bram +5.5, rv_soc -0.3, rv_mul 0.0 seed 1, full),
+  legal-cost=5 negative-slack form (+5.7 / -2.2 / -5.0 / +7.1 seed 1), hifo-pull + critical-cell re-placement for
+  rv_mul's operand registers (lost in global placement: driver_crit_fanout=5 cuts the timing pull on wide nets).
+  hft_tick baseline: ours 109.3 / 110.6 / 112.6 MHz vs Vivado 132.0 (18.1 vs 15.2 ns tick-to-trade).
+  Low-latency I/O: GT tiles = Vivado on 3 designs, `-o gt-timing` / `-o io-timing` drafts, `ofx ip gt` calculator
+  (5fc0ce3). Elf GP screen queue left running autonomously (build/elf/chain9.sh; collect with build/elf/pct.py).
+  Infra tonight: 4th Vivado slot (lock4, >= 5500 MB), general hung-launcher watchdog build/vivwd/watchdog.sh,
+  RTE_NET_DELAYS=0 (+WSLENV) halves a slot-hold; bulk dump test pending (build/ndtest). New agents: XDC gaps
+  (docs/wip/xdc5.md), timer accuracy vs Vivado (docs/wip/timer-accuracy.md).
+- Status 2026-11-11 ~01:50. User: "from now on you're in charge, don't ask for my approval unless it is very
+  important"; new agents run on Opus 5.5 (Fable coordinates). Falling-edge register timing bug (IS_C_INVERTED not
+  read) approved as release patch 0043 after 0042 (xdc5), each behind its own regression: docs/wip/xdc5.md.
+  Not adopted: critical-sinks replication cb2_kmy4 (+1.09 %, t 1.1, 15 runs); one-sided hifo-pull (rv_mul loses);
+  pin swap heading for "safe, no gain". Timer bug found: route calibration ~0.2 ns per arc too slow (LUT pin delay
+  double-counted) -> docs/wip/timer-accuracy.md, chipdb build/tmr/chipdb-cal2. New agent: worst-path replication in
+  the oracle's shape on the release tree (docs/wip/replication.md top section, flow/wpr_bench.py).
+  Infra: WSL page cache was holding ~8 GB that Windows counted as used (slots 3-4 gated shut): root loop
+  build/vivwd/dropcache.sh (stop: touch build/vivwd/DC_STOP); 5th slot vivado.lock5 at >= 6500 MB (bee924a).
+- Status 2026-11-11 ~03:20. RELEASE: 0042 (XDC timing forms, b96a29c) and 0043 (falling-edge clocking, 14edb00)
+  committed, each behind a full passing regression; TREE c331c2c9. Repo prefix still not relinked.
+  FIRST GAINS THAT PASS THE RULE: (1) crp = critical-cell re-placement after sa-refine (`sa-refine=...:crp=8`):
+  +1.8 % (t 2.3, n 15, no design below cb_all2), being isolated and adopted by an Opus agent (docs/wip/crp-adopt.md);
+  (2) synthesis: `syn2` depth preset rv_soc +16.3 %, rv_mul +9.0 %, bram +0.7 %; `dsp_pipeline` rv_big +12.6 %;
+  being completed and adopted (docs/wip/synth-depth-adopt.md, draft docs/drafts/ofx-synth-depth.patch). NOTE: Vivado's
+  own synthesis is far shallower (3 logic levels vs our 9 on rv_soc / rv_mul), so "share of Vivado" on Vivado P&R of
+  OUR netlist flatters us; the end-to-end table against Vivado's full flow is being produced by that agent.
+  TIMER: cal2 draft brings same-route path error +907 -> +34 ps, ours/Vivado Fmax 0.83-0.91 -> 0.96-1.01
+  (docs/wip/timer-accuracy.md); Opus agent measures builds steered by it (docs/wip/cal2-qor.md).
+  YARDSTICK: the full import (flow/pk_full.sh) is NOT the bitstream's timing (8-15 % of nets, nearly all leaving
+  through an xMUX pin, are rejected by Vivado and estimated); Opus agent builds a verified one
+  (docs/wip/full-import.md). Pin swap psx10 verdict (+1.0 %, t 1.5, n 12) is therefore provisional.
+  rv_mul agent final (432d7a6): operand registers are lost in global placement; every pull form loses (-8..-18 %);
+  crp group mode built, its Vivado runs still queued: read with `bash build/cmac/p2.sh cm_crpi2 cm_crpi3 cm_crpw5 cm_crp`.
+  Other Opus agents: worst-path replication (docs/wip/replication.md top), LUT-RAM / SRL timing arcs + yosys DSP
+  clock-polarity bug (docs/wip/lutram-arcs.md). Still on their original agents: packing (legal-cost seeds 2-3, pslice),
+  LUT pairing (docs/wip/lut-pairing.md), elf GP queue (build/elf/chain9.sh).
+  Infra: vivado_slot.sh is now first-come-first-served (tickets in build/vivwd/tickets, 2e773e5).
+- Infra fixed today: vivado_slot.sh 10 s poll + 45 s gap after release; npwait default cap 6; publish_strip cap from env;
+  stale build/qor/place/gp/vq/names.txt set aside (qor_suite yielded to it forever).
+- Pushed 2026-11-10 ~13:30: GitHub master 47242ce = master 65f6348 (1 push today). Before the next push remove the
+  private file's path from .gitignore (use a pattern) and from docs/wip/delay-table.md line 4.
 
 ## WRAP-UP 2026-11-10 afternoon (user asked to wrap up)
 - Committed today (local only, nothing pushed): e4a5125 release placer stack 0033-0039 + placer_tuning default;

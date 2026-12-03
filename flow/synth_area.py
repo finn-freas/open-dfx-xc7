@@ -611,9 +611,168 @@ def cmd_compare(a):
     (CONFIG["out"] / "compare.json").write_text(json.dumps(res, indent=1) + "\n")
 
 
+def cmd_suite(a):
+    """Open-flow runs of the recipes on the QoR suite (flow/qor_suite.py open --variant sa_<recipe> --synth <script>):
+    nextpnr's LUT BELs / Fmax (nextpnr timer) per design, and Vivado's timer on the exact import of the same
+    placement (qor_suite.py vivado --modes placed) where that has been run."""
+    suite = ROOT / "build" / "qor_suite"
+    vout = CONFIG["vivado_out"] / "qor_suite"
+    print("| design | " + " | ".join(f"{v}: LUT BELs / Fmax nextpnr per seed (mean) / Fmax Vivado timer per seed (mean) / synth s"
+                                     for v in a.variants) + " |")
+    print("|---" * (1 + len(a.variants)) + "|")
+    rel = collections.defaultdict(lambda: collections.defaultdict(list))
+    for d in a.designs:
+        per = {}
+        for v in a.variants:
+            runs = {}
+            for f in sorted((suite / d / "open" / f"sa_{v}").glob("*/result.json")):
+                r = json.loads(f.read_text())
+                if not r.get("ok"):
+                    continue
+                vf = None
+                for g in sorted(vout.glob(f"{d}__placedx_sa_{v}_{f.parent.name}/run*/result.txt")):
+                    kv = dict(ln.split(" ", 1) for ln in g.read_text().splitlines() if " " in ln)
+                    if kv.get("rc", "").strip() == "0" and kv.get("wns") is not None:
+                        vf = round(1000.0 / (float(kv["period"]) - float(kv["wns"])), 2)
+                runs[r["seed"]] = {"lut": r["util_nextpnr"].get("SLICE_LUTX"), "fmax": r["fmax_nextpnr"], "vfmax": vf,
+                                   "synth": r["stage_s"].get("synth")}
+            per[v] = runs
+        cols = []
+        for v in a.variants:
+            runs = per[v]
+            if not runs:
+                cols.append("-")
+                continue
+            m = {}
+            for k in ("fmax", "vfmax"):
+                seeds = sorted(set.intersection(*[{s for s, x in per[w].items() if x[k]} for w in a.variants if per[w]]))
+                m[k] = statistics.mean(runs[s][k] for s in seeds) if seeds else None
+                m[k + "_txt"] = (" ".join(f"{runs[s][k]:.2f}" for s in seeds) + f" ({m[k]:.2f})") if seeds else "-"
+            s0 = min(runs)
+            m["lut"] = runs[s0]["lut"]
+            base = cols and per[a.variants[0]]
+            for k in ("lut", "fmax", "vfmax"):
+                if v != a.variants[0] and m[k] and first.get(k):
+                    rel[v][k].append(m[k] / first[k])
+            if v == a.variants[0]:
+                first = m
+            cols.append(f"{m['lut']} / {m['fmax_txt']} / {m['vfmax_txt']} / {runs[s0]['synth']}")
+        print(f"| {d} | " + " | ".join(cols) + " |")
+    for v in a.variants[1:]:
+        print(f"{v} vs {a.variants[0]}: " + ", ".join(
+            f"{k} {100.0 * (statistics.geometric_mean(xs) - 1):+.1f}% (n={len(xs)}, min {100.0 * (min(xs) - 1):+.1f}, max {100.0 * (max(xs) - 1):+.1f})"
+            for k, xs in rel[v].items()))
+
+
+def cmd_delay(a):
+    """ABC's own numbers from the cached yosys logs: Del of the last &if pass (ps in the abc9 delay model: LUT and box
+    delays plus the -W wire delay) / LUT levels of the final mapping, and whether every `&verify` of the run reported
+    equivalence. A model delay, not an Fmax."""
+    print("| design | " + " | ".join(f"{v} Del ps / lev" for v in a.variants) + " |")
+    print("|---" * (1 + len(a.variants)) + "|")
+    rel = collections.defaultdict(list)
+    ver = collections.Counter()
+    for d in a.designs:
+        row, first = [], None
+        for v in a.variants:
+            with contextlib.redirect_stdout(io.StringIO()):
+                log = Path(synth(d, v, True)["json"]).parent / "yosys.log"
+            t = log.read_text(errors="replace") if log.exists() else ""
+            dels = re.findall(r"ABC: A:\s+Del =\s*(\d+(?:\.\d+)?)", t)
+            levs = re.findall(r"ABC: Mapping \(K=\d+\)\s*:.*?lev =\s*(\d+)", t)
+            if not dels:
+                row.append("-")
+                continue
+            ver[v, "runs"] += 1
+            nv = t.count("+ &verify")
+            ver[v, "ok"] += nv >= 1 and nv == t.count("Networks are equivalent")
+            de = float(dels[-1])
+            first = de if first is None else first
+            rel[v].append(de / first)
+            row.append(f"{de:.0f} / {levs[-1] if levs else '-'}")
+        print(f"| {d} | " + " | ".join(row) + " |")
+    for v in a.variants:
+        xs = rel[v]
+        if xs and v != a.variants[0]:
+            print(f"{v} vs {a.variants[0]}: Del geometric mean {100.0 * (statistics.geometric_mean(xs) - 1):+.1f}% "
+                  f"(n={len(xs)}, min {100.0 * (min(xs) - 1):+.1f}, max {100.0 * (max(xs) - 1):+.1f})")
+        print(f"{v}: ABC &verify equivalent in {ver[v, 'ok']} of {ver[v, 'runs']} logs")
+
+
+def cmd_pairs(a):
+    """LUT sites after an estimated LUT6_2 pairing (pair_luts, pairs sharing >= 1 input, <= 5 distinct inputs): LUT
+    cells - pairs, for each variant's `from` netlist. Variants must be pairing variants (hl1, cu_hl1). An estimate;
+    the packers of nextpnr and Vivado decide the real number."""
+    print("| design | " + " | ".join(f"{VARIANTS[v]['from']}: LUT cells / pairs / est. sites" for v in a.variants) + " |")
+    print("|---" * (1 + len(a.variants)) + "|")
+    rel = collections.defaultdict(list)
+    for d in a.designs:
+        row, first = [], None
+        for v in a.variants:
+            with contextlib.redirect_stdout(io.StringIO()):
+                m = synth(d, v, False)
+            if not m.get("ok"):
+                row.append("-")
+                continue
+            sites = m["cells"]["lut"] - m["pairing"]["pairs"]
+            first = sites if first is None else first
+            rel[v].append(sites / first)
+            row.append(f"{m['cells']['lut']} / {m['pairing']['pairs']} / {sites}")
+        print(f"| {d} | " + " | ".join(row) + " |")
+    for v in a.variants[1:]:
+        xs = rel[v]
+        print(f"{VARIANTS[v]['from']} vs {VARIANTS[a.variants[0]]['from']}: est. sites geometric mean "
+              f"{100.0 * (statistics.geometric_mean(xs) - 1):+.1f}% (n={len(xs)}, min {100.0 * (min(xs) - 1):+.1f}, max {100.0 * (max(xs) - 1):+.1f})")
+
+
+def cells_sig(js):
+    j = json.loads(Path(js).read_text())
+    tops = [m for m in j["modules"].values() if m.get("attributes", {}).get("top")]
+    cells = [c for c in (tops[0] if tops else next(iter(j["modules"].values())))["cells"].values() if c["type"] != "$scopeinfo"]
+    return (collections.Counter((c["type"], json.dumps(c.get("parameters", {}), sort_keys=True)) for c in cells),
+            sum(1 for c in cells if re.fullmatch(r"LUT[1-6]|INV", c["type"])))
+
+
+def cmd_ofx_check(a):
+    """ofx [build] synth_area (ofx/defaults.py): with the option off the yosys netlist has the cells of this file's
+    `base` netlist, with it on those of `c_unit` (same multiset of cell type + parameters), built through the ofx
+    synthesis script with the release plugins of --prefix and the flow's yosys. NATIVE designs only."""
+    sys.path.insert(0, str(ROOT))
+    from ofx import defaults
+    if "synth_area" not in defaults.CONFIG["defaults"]:
+        sys.exit("ofx has no synth_area option: apply docs/drafts/ofx-synth-area.patch first (not adopted, see "
+                 "docs/wip/synthesis-area.md)")
+    plugins = Path(a.prefix).expanduser() / defaults.CONFIG["plugins"]
+    out = CONFIG["out"] / "ofx_chk"
+    out.mkdir(parents=True, exist_ok=True)
+    ok = True
+    for d in a.designs:
+        src, top, rtl, _, _, _, _ = design_info(d)
+        files = " ".join(f.name for f in rtl)
+        for name, ref, extra in (("off", "base", {}), ("on", "c_unit", {"synth_area": True})):
+            scr, _ = defaults.synth_script(dict(defaults.options({}), **extra), src / "constraints.xdc", plugins)
+            if ("abc9_lut" in scr) != (name == "on"):
+                ok = False
+                print(f"FAIL {d} {name}: script")
+            js = out / f"{d}_{name}.json"
+            r = subprocess.run([tool("yosys"), "-q", "-l", str(out / f"{d}_{name}.log"), "-p",
+                                f"read_verilog -sv {files}; {scr.replace('{top}', top)}; write_json {js}"], cwd=src,
+                               capture_output=True, text=True)
+            with contextlib.redirect_stdout(io.StringIO()):
+                rj = synth(d, ref, True)["json"]
+            same = r.returncode == 0 and Path(rj).exists() and cells_sig(js)[0] == cells_sig(rj)[0]
+            ok &= same
+            print(f"{'PASS' if same else 'FAIL'} {d} synth_area {name}: LUT {cells_sig(js)[1] if r.returncode == 0 else '-'}, "
+                  f"synth_area.py {ref}: LUT {cells_sig(rj)[1] if Path(rj).exists() else '-'}, same cells: {same}")
+    print("ALL PASS" if ok else "SOME FAIL")
+    sys.exit(0 if ok else 1)
+
+
 def main():
     ap = argparse.ArgumentParser(description="yosys synthesis area variants vs default and Vivado (docs/wip/synthesis-area.md)")
-    ap.add_argument("cmd", choices=["synth", "table", "vivado-prep", "report", "script", "equiv", "compare"])
+    ap.add_argument("cmd", choices=["synth", "table", "vivado-prep", "report", "script", "equiv", "compare", "suite", "delay",
+                                    "pairs", "ofx-check"])
+    ap.add_argument("--prefix", default="~/ofx-test/prefix-cb2", help="ofx-check: release install with the yosys plugins")
     ap.add_argument("--exclude", nargs="*", default=[], help="compare: designs left out of the geometric mean")
     ap.add_argument("--checks", nargs="+", default=["struct", "seq"])
     ap.add_argument("--designs", nargs="+", default=CONFIG["designs"])
@@ -635,6 +794,14 @@ def main():
         cmd_equiv(a, dry)
     elif a.cmd == "compare":
         cmd_compare(a)
+    elif a.cmd == "suite":
+        cmd_suite(a)
+    elif a.cmd == "delay":
+        cmd_delay(a)
+    elif a.cmd == "pairs":
+        cmd_pairs(a)
+    elif a.cmd == "ofx-check":
+        cmd_ofx_check(a)
     elif a.cmd == "script":
         for d in a.designs:
             for v in a.variants:

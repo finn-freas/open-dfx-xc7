@@ -39,6 +39,7 @@ Built offline so far: xc7a35t, xc7a100t, xc7s50, xc7z020 (PL) and xc7a200t (see 
 | `ofx build [--run]` | synth, place and route, bitstream into `build/impl/` | `flow/build_openxc7.py` |
 | `ofx report [--dfx]` | utilisation and Fmax from the nextpnr logs | |
 | `ofx timing [--dfx] [--build DIR] [--paths N] [--hold] [--from G] [--to G]` | Vivado-style timing summary: check_timing, WNS/TNS/WHS/THS with endpoint counts, clock summary, intra- and inter-clock tables, exceptions, ignored and unconstrained paths, slack histograms, the N worst paths with every cell and net delay (see "Timing reports") | nextpnr `--report` JSON (`--report-paths`, docs/drafts/nextpnr-timing-report.patch) |
+| `ofx check equiv [--from synth\|bits\|all] [--gold auto\|rtl\|coarse] [--negctl] [--seq] [--run]` | formal equivalence with EQY: RTL vs the yosys netlist (`synth`), the yosys netlist vs the netlist decoded from the bitstream (`bits`); registers cut by name so the proof is combinational, hard blocks cut and their parameters compared, `--negctl` requires an inverted LUT to be caught; PROVEN / FAILED / TIMEOUT per mode in `build/equiv/<mode>/summary.txt` (docs/equiv.md) | `flow/equiv.py`, `flow/bit2netlist.sh` |
 | `ofx program [--flash] [--board B] [--run]` | load the bitstream | openFPGALoader (oss-cad-suite) |
 | `ofx boot [--qemu] [--sim] [--run]` | Zynq: U-Boot SPL `boot.bin` (ps7_init), FIT with the PL bitstream and the `[zynq]` app, SD image, OpenOCD JTAG script; `--qemu` boots it in QEMU, `--sim` replays the app's M_AXI_GP0 accesses on the PL (RTL and bitstream netlist) (see "Zynq-7000") | `flow/zynq_boot.py`, `flow/ps7init.py`, `flow/zynq_pl_sim.py`, `flow/zynq_app_trace.py` |
 | `ofx ip clk --in MHz --out F[@phase][/duty%] ... [--primitive MMCM\|PLL\|auto] [--run]` | Clocking Wizard: MMCME2/PLLE2 parameters for the part's speed grade, Verilog with clk_wiz ports, XDC (see docs/ip.md) | `ofx/ip_clk.py` |
@@ -95,8 +96,11 @@ rms = { xor = "rm/rm_core_xor.v", andn = "rm/rm_core_andn.v" }
 | `part` | full part, e.g. `xc7a100tcsg324-1`; overrides the board's part |
 | `sources` | Verilog/SystemVerilog (`.v`, `.sv`) and VHDL (`.vhd`, `.vhdl`) files of the static design, relative to `ofx.toml` (VHDL: see the VHDL section) |
 | `vhdl_std`, `vhdl_units`, `vhdl_generics` | VHDL options (see the VHDL section) |
+| `frontend` | SystemVerilog front end of `ofx build`: `"auto"` (default) synthesizes with yosys' built-in parser (`read_verilog -sv`) and, only when that run fails while reading or elaborating the sources, synthesizes again with the yosys-slang plugin (`read_slang -DYOSYS --ignore-timing --single-unit --ignore-assertions`: the macros and delay handling of the built-in parser, assertions dropped as Vivado synthesis drops them); a design the built-in parser reads gets exactly the netlist it got before. The build prints one `frontend:` line saying which front end read the design and why, and keeps the choice in `build/impl/frontend.json` (the failed built-in run's log in `yosys_builtin.log`). `"builtin"` / `"slang"` force one front end, as does `ofx build --frontend ...` (the command line wins). The rtl-root check (an `` `include `` or `$readmem` file found elsewhere in the rtl root) runs with the front end that reads the design. A build yosys-slang read is rebuilt when the plugin's bytes change (`OFX_SLANG_PLUGIN=/path/slang.so` selects another plugin build; `"slang"` keys the build on its sha256, `"auto"` cleans the build directory when `frontend.json` names other bytes). docs/sv-frontend.md |
+| `slang_args` | extra `read_slang` options (yosys-slang only), e.g. `["--allow-use-before-declare"]` |
+| `include_dirs`, `defines` | include directories (relative to `ofx.toml`) and macros (`NAME` or `NAME=VALUE`) for either front end |
 | `constraints` | XDC files, concatenated in order |
-| `seed` | nextpnr seed (default 1) |
+| `seed` | nextpnr seed (default 1); `ofx dfx build` passes it to every DFX place and route (`build_pr_native.py --seed`, candidate builds seed + 1000 k), and a DFX build made with another seed is not reused |
 | `seeds` | `"auto"` (default) or `"auto:N"`: place and route `seed` alone, and only when it misses timing (worst clock below its target) or fails, also seeds `seed`+1 .. `seed`+N-1 (N default 3) and keep the best; a number N: always place and route seeds `seed` .. `seed`+N-1; `1`: one seed, no `seeds/` directory. The seeds run in parallel (up to `OFX_SEED_JOBS`, default 4, at once) and the one with the best routed Fmax (worst clock relative to its target) is kept; the runs are in `build/impl/seeds/`, the choice in `seeds.json`. Best of 3 raised Vivado-timed Fmax by 2.8 % on average over rv_soc / bram / rv_big / rv_mul (exact placement import, every 3-of-6-seed subset), best of 4 by 3.7 %; each extra seed costs one more nextpnr run |
 | `build_dir` | default `build` |
 
@@ -116,6 +120,7 @@ and `OFX_FREQ_MHZ`. Unset, every script keeps its old defaults (xc7a35tcsg324-1,
 |---|---|
 | `partpins` | `"auto"` (default): automatic partition pins, `build_pr_native.py` `main_auto`, variant `partpin2` (docs/phase14). `"anchors"`: anchor LUT shell, variant `router` (docs/phase8) |
 | `variant` | override the nextpnr variant (a key of `build_pr_native.py` `variants`) |
+| `stack` | `"auto"` (default): `"release"` when the project can use it (one partition, no `variant` / `timed` set, `partpins` `"anchors"` or `"auto"`, and `ofx/defaults.py` `dfx_release` allows it: an ofx release install whose nextpnr has patches 0039 / 0041 and the cal2 timer of patch 0045, an xc7a35t-1 or xc7a50t-1 part (one die: the same calibrated chipdbs), `placer_tuning` on), else `"variants"`; `ofx dfx build` prints which one and why. `"variants"`: the variants above (HeAP, stock chipdb). `"release"`: the install's nextpnr on the release placer stack (static placer, `placer_tuning` arguments with `crit_replace`'s `crp=8` unless `[build] crit_replace = false` or the install's nextpnr predates patch 0044, and with `crit_bel_repair`'s `-o crit-bel-repair` when crp is on, unless `[build] crit_bel_repair = false` or the nextpnr predates patch 0046, and with `crit_reroute`'s `--router2-opt critReroute=3` unless `[build] crit_reroute = false` or the nextpnr predates patch 0047 (since release 0048; before, `ofx dfx` left it off); `[build]` nextpnr options, tuned chipdb), builds in `build/dfx/release/`; needs an install with nextpnr patches 0039 and 0041, an xc7a35t-1 part and one partition. The critical-cell re-placement and the critical-bel repair run in the full build of the first module only (the replayed builds skip both) and move no pblock member: on rv_pr the repair marks nothing at 10 ns; forced to act (threshold 6000 ps) it changed the bel of 227 static cells, moved 0 module cells and 0 static cells into the region, pr_check 6 / 6, native_check 20 / 0 (docs/wip/cal2-release.md). Default since patch 0045: on the cal2 tuned chipdb the release stack meets rv_pr's 10 ns clock on nextpnr's timer at seeds 1, 2 and 3 in every configuration (anchor flow xor / andn / add 121.95 / 122.16 / 119.82 MHz, rot 103.38 / 110.74 / 105.44; `ofx dfx build` of examples/rv_pr passes its timing gate at seed 1, verify 10 PASS; dfx_vhdl 268-283 MHz; rv_ppt modules and greybox 103-114 MHz at seeds 1-3; only its first greybox candidate `grey_s_cf0` misses at seed 3, 95.78; since release 0048 the greybox and module candidates of a `timed` build are built with `--timing-allow-fail` and the flow keeps the fastest one that meets timing, so such a miss no longer ends the build before the next candidate (there `grey_s_cu0`, 121.70); it stops only when no candidate meets timing, naming each one's failing clock), so no seed retry is needed (docs/wip/cal2-release.md). Before 0045 it read 94.02 / 89.57 / 94.82 MHz (FAIL) where Vivado's timer read the same stack at 112.6-120.1 MHz (docs/phase17-dfx-quality.md §6.2b) |
 | `rar` | partials with `--reset-after-reconfig` (refused unless the region covers whole clock-row columns) |
 | `compress` | partials with `--compress` |
 | `decoupler` | adds `designs/common/dfx_decoupler.v` to the static sources and runs its proof in `ofx dfx verify`, with the partition's port widths |
@@ -169,18 +174,23 @@ Vivado's timer (`flow/release_bench.py`, variants `rel_new` and `rel_qor*`) has 
 |---|---|---|---|
 | `hardblock_timing` | `true` (0.1) | nextpnr `-o hardblock-timing`: DSP48E1, ICAPE2 and RAMB36E1 pins are timed (otherwise those paths are untimed) | off = no-op (noop_check); on: blinky `.frames` identical; on the qor designs every blind placement replayed under the honest timer is equal or slower than the hardblock-timing placement (rv_soc +12.9 %, rv_mul +1.7 %, rv_big +3.6 %, bram +10.0 %, fir -1.5 %, 3 seeds, nextpnr timer; `install/hardblock_regress.py`, docs/release-0.1.md) |
 | `dsp_cascade` | `true` | nextpnr `-o dsp-cascade-place`: DSP48E1 PCOUT->PCIN chains placed along the chipdb cascade wires | on = `.frames` identical to off on designs without a long chain (Finding 9: 5 designs; release binary: blinky, rv_soc in `install/defaults_noop.py`); FIR places only with it |
-| `dsp_pipeline` | `false` | yosys: `xilinx_dsp_qor -pipeline` (plugin) instead of synth_xilinx's `xilinx_dsp` | changes the netlist of every multiplier design; equivalence by random simulation only, and the FIR is slower in Vivado's P&R with it (215.75 -> 205.68 MHz, Finding 8) |
+| `dsp_pipeline` | `true` | yosys: `xilinx_dsp_qor -pipeline` (plugin, install/patches/yosys 0001 + 0004-0008) instead of the default path's `xilinx_dsp_init`: registers already in the design move into DSP48E1 stages (split A/B input registers merged into AREG/BREG, a register after an adder tree of DSP outputs moved into PREG; no stage added). The two-register A/B cascade (a fabric delay line into ACASCREG/BCASCREG = 2 cascades, which changes a FIR) is not part of it: opt-in key `dsp_pipeline_cascade = true` (`-pipeline-cascade`, patch 0008). On by default only when the plugin directory has `xilinx_dsp_qor.default-safe` holding the sha256 of the `xilinx_dsp_qor.so` present (written by install.sh next to the fixed plugin) and that plugin has patch 0008; otherwise the default is off with a note. `dsp_pipeline = true` set in `[build]` without the marker is refused: the plugin of releases up to 0047 asserts on diffeq2, moves a register across a constant 1 (power-up value), packs a moved register into the PREG of an inverted-clock DSP and drops a pre-adder a shared register still needs (docs/wip/synth-release.md); set with a plugin older than 0008 it still includes the cascade. With it, synth_depth `"auto"` keeps the depth mapping on netlists with block RAM and DSP48E1. Not applied to `ofx dfx` builds | strict power-up proofs off vs on (partial register correspondence, DSP48E1 modelled): rv_mul, rv_big (both namings, product netlists), raygentop; vexriscv by lockstep simulation; fir's netlist is unchanged (identical yosys JSON), designs without DSP48E1 too (identical netlist and FASM: rv_soc, bram). Vivado timer, xr exact import of `ofx build`, 2 namings x 3 seeds: rv_mul +34.4 % (t 23.5), rv_big +23.2 % (t 15.5), every pair up (docs/wip/dsp-pipeline-default.md). wide_const shape simulation-only |
+| `synth_depth` | `"auto"` | yosys: synth_xilinx's LUT mapping step (`map_luts`) runs abc9 with arrival times (`abc9.xaiger 1`), a flat 200 ps LUT model, 450 ps per net and ABC `&syn2` before the mapper (files in `ofx/synth_depth/`); flip-flops, carry chains, memories and DSPs are mapped as before. `"auto"`: after the yosys stage the depth netlist is kept only if it has block RAM and, when it has DSP48E1, `dsp_pipeline` is on; otherwise yosys runs again with the stock mapping (one extra yosys run; `ofx_defaults.json` records the choice as `synth_auto`). Where `"auto"` keeps the depth mapping, yosys runs once more with the `"timing"` mapping described below and a two-part gate decides: the timing netlist replaces the depth one only when the placement-free depth model (`ofx/depth_model.py`: mean arrival of the 50 worst register / hard-block endpoints) puts it more than 0.05 ns (`synth_gate_ns`) earlier; otherwise the depth netlist stays byte for byte. `<impl>/synth_auto.txt` records the netlist kept, its mapping (stock / depth / timing) and the seconds the further syntheses and the model took (rv_soc 10-11 s, rv_mul 13 s, raygentop 18 s, mkdelayworker 21 s, rv_big 26 s); an unchanged build keeps that netlist without synthesizing again, so a project does not change mapping between runs without a change of its sources or plan. The timing script, the gate constants and the depth model's delay constants are part of the plan, hence of the build key. The helpers that mirror `ofx build` (flow/ofx_netlist.py, dsp_pipeline_check.py, dsp_mul_lockstep.py, frontend_identity.py) take the same decision (defaults.auto_mapping). Netlists without block RAM, and with DSP48E1 while `dsp_pipeline` is off, never reach the gate (their netlists are byte-identical to before), an explicit `synth_depth` value skips it, and `ofx dfx` builds keep the stock mapping (flow/build_pr_native.py never reads `synth_depth`). `true` / `false` force it; `false` belongs to the all-off set. `"timing"` (opt-in): the same step as recipe `sgrtnw7` of docs/wip/synth-gap.md: ABC without `&scorr; &sweep`, `&if -t` (each output keeps its own arrival time during area recovery instead of the global maximum), no LUT7 / LUT8 (`abc9 -maxlut 6`), 700 ps per net, and every block RAM data output behind a 2150 ps delay box for the time of the abc9 run (the RAM clock-to-out ABC does not see otherwise; files `abc_timing.abc`, `ramdly_*` in `ofx/synth_depth/`). The boxes are removed after abc9 and every RAM cell keeps its parameters; the RAMB36E1 cascade / ECC-inject inputs the stock netlist leaves unconnected are connected to constant x, which nextpnr reads as unconnected | Vivado timer, exact import of the cb_all2 placement, 3 seeds paired against the current recipe: rv_soc +16.3 % (t 5.2), bram +0.7 %, rv_mul +9.0 % (`dsp_pipeline` on both sides), rv_big +7.7 % over `dsp_pipeline` alone (+21.2 % over the plain default) but -4.7 % without it, hft_tick (no block RAM) -2.0 % (t -3.9): `auto` keeps the mapping exactly where it gained. Function: firmware lockstep simulation (rv_soc, rv_mul, rv_big), sequential proof (bram), gate-level simulation and EQY on hft_tick and the QoR suite (docs/wip/synth-depth-adopt.md). LUT cells: rv_soc +3.1 %, rv_mul +0.4 %, rv_big -0.1 %, bram -1.0 %; on designs without block RAM (where `auto` keeps the stock mapping) up to +28.5 % (aes). `"timing"`: Vivado timer, `ofx build` on the release-0047 stack (placement-complete exact import), 2 source namings x 3 seeds, paired against `auto`: rv_soc +9.9 % (t 2.3), rv_mul +5.3 % (t 3.6; with `dsp_pipeline` +14.9 %), rv_big -1.3 % (t -0.9; with `dsp_pipeline` +10.0 %), hft_tick +0.5 %, bram -0.2 %; QoR suite (stock control, 3 seeds) aes +11.4, axi_xbar +27.0, serv +9.5, sha512 +6.2 %. Forced on every netlist it is not the default (rv_big and bram below `auto` on their means, docs/wip/synth-gap.md, round 2); `"auto"` uses it behind the gate: Vivado timer, xr exact import of `ofx build` (release 0053, dsp_pipeline on), 2 source namings x 3 seeds, gated timing against the depth mapping: rv_soc +9.9 % (t 2.3), rv_mul +9.5 % (t 3.8), rv_big +8.1 % (t 4.8), pooled +9.2 % (t 5.5, n 18); fresh designs (chosen on the default netlist only, importer branch xrram): raygentop +8.0 % (t 2.8, n 6), mkdelayworker naming a +1.4 % (t 1.1, n 6; naming b keeps the depth mapping); all 30 changed points +7.4 % (t 5.8, 26 up / 4 down); unchanged by construction: bram (model 5.755 = 5.755 ns), hft_tick and every netlist without block RAM, vexriscv, spree, mkdelayworker naming b (docs/wip/release-timing-default.md). Function: every non-LUT / MUXF / CARRY4 cell identical to stock in type and parameters on the bench designs, aes, serv, sha512 (axi_xbar: 24 of 3021 flip-flops fewer, as with the depth mapping), ABC `&verify`, unbounded sequential proofs against stock (register correspondence) on rv_soc, rv_mul, rv_big, hft_tick, bram, aes, serv, sha512 (axi_xbar: simulated, not proven: strict miter undecided, 20 cycles bounded + 102400 random 500-cycle sequences clean), firmware lockstep on the CPUs, 438-register gate-level bench on hft_tick |
 | `async_reg` | `true` | yosys: `xilinx_asyncreg -xdc <the project XDC>` (plugin) after flatten: ASYNC_REG flip-flops are kept as flip-flops | JSON identical to plain synth_xilinx on designs without ASYNC_REG (blinky, rv_soc in `install/defaults_noop.py`); x_async_* match Vivado (3 FDRE, no SRL) |
 | `clkbuf_keep_buffer_inputs` | `false` | yosys: `clkbufmap_gapfix` instead of `clkbufmap` (BUFIO/BUFR inputs stay on the unbuffered clock) | not a no-op: rv_soc's netlist differs only in the inserted BUFG's `$auto$` name, which changes nextpnr's hash order and the bitstream; fixes bufio_iddr and oserdes; bufr then stops on a hold violation (`install/defaults_noop.py --candidates`, docs/release-0.1.md) |
 | `carry_di_bypass` | `false` | nextpnr `-o carry-di-bypass` (release patch 0031): a CARRY4 DI comes in through the slice X pin (AX..DX) instead of a feed-through LUT, and the S LUT may be a LUT6, as in Vivado | off = no-op; on: `.frames` identical on fir (no carry chain; `install/defaults_noop.py`); slices -6 to -16 %; Fmax with the exact placement import (flow/exact_src.py, Vivado timer, 3 seeds, paired): rv_soc -3.6 %, bram +1.3 %, rv_mul -0.3 %, rv_big -1.3 % (mean -1.0 %), so opt-in. The earlier +1.7 % came from the placed mode, which drops nextpnr's feed-through LUTs and leaves the LUT-RAMs and LUT pins to Vivado (Finding 15, round 3) |
-| `cell_timing` | `"stub"` | `auto`: the calibrated chipdb (`cal/chipdb-xc7a50t.bin`) for xc7a35t*-1 parts; `stub`: never | changes placement everywhere; Vivado's timer on the calibrated placements is better on 4 designs and worse on bram (155.09 -> 149.88), one seed each (Finding 10) |
+| `cell_timing` | `"stub"` | `auto`: the calibrated chipdb (`cal/chipdb-xc7a50t.bin`) for xc7a35t*-1 and xc7a50t*-1 parts (one die); `stub`: never | changes placement everywhere; Vivado's timer on the calibrated placements is better on 4 designs and worse on bram (155.09 -> 149.88), one seed each (Finding 10) |
+| `placer_tuning` | `true` | with the static placer on an xc7a35t*-1 or xc7a50t*-1 part: the tuned chipdb (`tuned/chipdb-xc7a50t.bin`: cell + route calibration, LUT A6 permutation pips and pin delays; since patch 0045 the cal2 timing data, which puts nextpnr's Fmax at 0.94-0.97 of Vivado's on the same placement and gave +5.4 % under Vivado's timer, docs/install.md) and `ofx/defaults.py` `placer_tuning_args` (anchored start, target utilisation 1.0, `sa-refine` with the route-calibrated arc model, `lut-a6-perm`, `lut6-first`, fitted static-placer delay; release patches 0033-0039) | Vivado timer +2.6 % over the stack before it (6 seeds x 4 designs, docs/wip/placement-global.md); `false` (or another part, or `placer = "heap"`) = the build without it |
+| `crit_replace` | `true` | with `placer_tuning`: appends `crp=8` (`crit_replace_key`) to the `sa-refine` argument, the critical-cell re-placement pass of release patch 0044: after the annealing, up to 8 rounds take the cells within 0.3 ns of the critical slack, worst first, try each at every legal position near it, near its connections and near its worst neighbours (alone, with its LUT + flip-flop pair, or its whole slice swapped), and keep a move only if nextpnr's own timing analysis shows the worst and the 0.5 % slack no worse; 2-8 s. It does not run in replayed builds (`-o preplaced` / `-o prerouted`), does not move pblock members and moves nothing into an EXCLUDE_PLACEMENT pblock. Turn it off with `crit_replace = false` | Vivado timer, exact placement import, 3 seeds x 5 designs: +1.8 % mean over the stack without it (t 2.3, n 15), no design below on its seed mean (rv_soc +1.4, bram +2.9, rv_big +2.7, rv_mul +1.5, hft_tick +0.4 %); `false` gives the stack's arguments unchanged (`install/defaults_noop.py`); docs/wip/crp-adopt.md |
+| `crit_bel_repair` | `true` | with `crit_replace` (never without it): appends `-o crit-bel-repair` (`crit_bel_repair_args`), the critical-bel repair of release patch 0046, which runs after sa-refine and its crp pass. Cells with negative setup slack on the placement estimate leave the secondary positions of a slice, whose xMUX exit Vivado routes 50-320 ps slower: a critical LUT goes off the 5LUT and off a physical LUT shared with a LUT of another cluster, a critical flip-flop off the x5FF, by moving to the primary bel of its letter, swapping halves, or moving the less critical cell to the nearest legal bel within 6 tiles; from then on these rules are part of the slice's validity. A design that meets its clock on the placement estimate is left alone. It does not run in replayed builds (`-o preplaced` / `-o prerouted`), does not move pblock members, fixed cells, LUT RAM / SRL, and moves nothing into an EXCLUDE_PLACEMENT pblock. An install whose nextpnr predates 0046 keeps the old arguments with a note; `crit_bel_repair = false` turns it off | Vivado timer, exact placement import, 3 seeds x 5 designs: +2.3 % over crp alone (sd 2.6, t 3.4, n 15), every seed mean up (rv_soc +3.4, bram +0.7, rv_big +0.5, rv_mul +2.9, hft_tick +4.1 %); +3.1 % over the stack without both (t 5.1). Without crp it loses on bram (-0.3 %), hence the coupling. `false` gives the crit_replace stack unchanged (`install/defaults_noop.py`); docs/wip/cal2-release.md (task B), docs/wip/release-0046.md |
+| `crit_reroute` | `true` | with `placer_tuning`: appends `--router2-opt critReroute=3` (`crit_reroute_args`), the post-route critical re-route of release patch 0047 (independent of `crit_replace`). Once routing is legal, per round the worst 5 % of the timed sink pins (at most 400), most critical first, are ripped up one at a time and routed again for minimum delay over free wires or the net's own tree; a re-route is kept only when nextpnr's timing model rates it faster, nothing else moves, and the pass is undone if the worst slack ends worse; 3 rounds, at most 3 M search steps (deterministic), 2-12 s on the bench designs and 4-5 s on the LiteX DDR / Ethernet SoCs. Clock, constant, pre-routed, region-contained and partition-pin arcs are never re-routed, and a 6LUT output never newly leaves its slice through both pins. An install whose nextpnr predates 0047 keeps the old arguments with a note; `crit_reroute = false` turns it off. `ofx dfx` builds on the release stack use it too (since release 0048; before, `dfx_release` turned it off), and `crit_reroute = false` turns it off there as well: module builds have nothing it may re-route (region-contained and partition-pin arcs), and `ofx dfx build` + `verify` with and without it on rv_ppt seeds 1-4, rv_pr seeds 1-3 and dfx_vhdl passed every check, with no static pip in the region and no module pip outside it. It is no Fmax gain for DFX builds: the slowest configuration (a module build) stays as it was, +0.4 % mean on rv_ppt (docs/wip/release-0048.md) | Vivado timer, faithful full import (our routes, every net checked), paired on the seed against the crp + repair stack, 9 certified pairs: +4.3 % (sd 3.7, t 3.4), every design's seed mean up (rv_soc +2.2, bram +8.3, rv_big +1.2, rv_mul +5.8 %; no pair below); nextpnr's own timer on 15 points +4.7 % (hft_tick +12.9 %, not importable). Against crp alone: +5.1 % (docs/wip/router-reroute-adopt.md). `false` gives the crp + repair stack unchanged (`install/defaults_noop.py`); docs/wip/release-0047.md |
 | `placer` | `"auto"` | `auto`: `--placer static` at every size (0.1; was: up to 3000 cells, else heap); `static`, `heap` force one | upstream placer, no draft; Vivado's timer on the static placements is 3-34 % better than on heap placements on all 5 qor designs (Finding 7); LiteX DDR/eth SoCs equal within 2 % under Vivado's timer and HeAP does not route mc12_a100 (docs/wip/placement-global.md) |
 
-All options off (`hardblock_timing`, `dsp_cascade`, `dsp_pipeline`, `async_reg`, `clkbuf_keep_buffer_inputs`, `carry_di_bypass` false,
-`cell_timing = "stub"`, `placer = "heap"`) gives the plain flow: no yosys script change, no nextpnr argument and the
+All options off (`hardblock_timing`, `dsp_cascade`, `dsp_pipeline`, `async_reg`, `clkbuf_keep_buffer_inputs`, `carry_di_bypass`,
+`placer_tuning`, `crit_replace`, `crit_bel_repair`, `crit_reroute` false, `cell_timing = "stub"`, `placer = "heap"`) gives the plain flow: no yosys script change, no nextpnr argument and the
 default chipdb (`install/defaults_noop.py` checks this).
 
-Chipdb: the default `chipdb-<fabric>.bin` (identical to the openXC7 nightly's). The `ofx/` chipdb (with the XADC bel)
+Chipdb: the default `chipdb-<fabric>.bin` (the openXC7 nightly's plus the CARRY4 DI timing arcs of patch 0040). The `ofx/` chipdb (with the XADC bel)
 is used only when the yosys netlist has an XADC cell, because the extra bel changes placement of designs without one
 (docs/install.md, "prjxray-db and nextpnr-xilinx-meta additions"); the calibrated chipdb only with
 `cell_timing = "auto"`.
@@ -199,6 +209,160 @@ dsp_pipeline = true
 cell_timing = "auto"
 ```
 
+### Opt-in: late set / reset / enable into D (`ctl2d`)
+
+`ctl2d = true` in `[build]` runs ofx/ctl2d.py after the synthesis (and after the `synth_depth` redo and gate): a
+pin-aware placement-free model selects the flip-flops whose binding pin is S / R / CE within 1.0 ns of the worst
+endpoint, yosys runs again with their set / reset / enable unmapped into the D cone (`dffunmap -srst-only` /
+`-ce-only` before `map_ffs`, power-up value kept), a keep check and an accept check decide; the pass netlists stay in
+`<impl>/ctl2d/`. Flip-flops carrying async_reg, keep, dont_touch or IOB (on the cell or its Q wire) are never
+selected, and the enable of an asynchronous flip-flop (FDCE / FDPE) is never folded. With the key absent nothing
+changes: the plan, the build key and the netlist are those without it
+(checked on 9 designs x 2 namings, byte-identical yosys JSON). Its gain exists only on top of the timing mapping:
+Vivado timer, xr import, ctl2d on the gated timing netlist vs the gated timing netlist: rv_soc +3.5 %, rv_mul +3.9 %,
+rv_big +5.8 %, pooled +4.4 % (t 3.5, n 18; it changes 4 of the 7 timing design-namings and selects nothing on
+mkdelayworker and raygentop); on the depth / stock mapping of the default before 0053 (dsp_pipeline off) it gave
++0.58 % (t 0.82, n 30; docs/wip/ctl2d-product.md). Every changed netlist was proven (strict register correspondence, negative
+controls). Not applied to `ofx dfx` builds (a WARNING says so).
+
+### Hold fix (`hold_fix`): default warnings, `true` = failing verdict
+
+- `hold_fix` not set (the default, with an install whose nextpnr has `-o hold-warn`, on xc7a35t-1 / xc7a50t-1): the
+  hold model and the fix run (`-o hold-model -o hold-fix -o hold-fix-search -o hold-warn`); what the model leaves after
+  the fix is printed as warnings (count and the five worst; checks the model cannot bound are listed on their own)
+  and does not fail the build. It adds 0-30 s of nextpnr time on small designs and several minutes on designs
+  with many LUT-RAMs (hft_tick: about 3.6 -> 9-11 min for the whole build). On other parts, with an older
+  nextpnr and in `ofx dfx` builds it is off with a note.
+- `hold_fix = "warn"`: the same, set explicitly (refused with a nextpnr that lacks `-o hold-warn`).
+- `hold_fix = true`: the failing verdict described below (unchanged meaning).
+- `hold_fix = false`: no hold options at all, the build as before this default (identical FASM).
+- `hold_fix_budget = S` (opt-in, seconds, 0 = none; with the fix on): the fix starts no pass and places no buffer
+  once S seconds are used up; the flags left are then warnings and the routing is that of the last finished step.
+  There is no default cap. The fix's seconds and counts (detours, buffers, flags left, unbounded checks) are printed
+  in nextpnr.log ("Hold-fix summary:") and in the `ofx build` report ("hold fix:").
+- The fix checks setup after every pass, against the start of the fix: a pass after which a clock that met its
+  constraint misses it, a clock that missed it lost more than 20 ps of period, or the setup WNS over all paths
+  (between clocks, `set_max_delay`, I/O included) went from >= 0 to < 0 or fell by more than 20 ps, is undone (its
+  detours, buffers and reroute: the netlist and routing of before the pass come back) and the fix stops ("Hold-fix
+  pass N undone"). An undone build is the unfixed build as a netlist and routing; its FASM lines may come in another
+  order, so an identity check on such a build compares the sorted FASM lines or the frames (the FASM writer does not
+  sort and must not).
+- The fix aims at the 20 ps guard band (unchanged). A cross-clock-buffer hold violation that the timer reports
+  without a data path (e.g. BUFR to BUFG crossings) cannot be fixed: it stays a flag ("no arc outside one site on the
+  path" with `hold_fix = true`, a warning under the default form). This is a documented limit.
+- A buffer for a sink inside a pblock is placed inside that pblock (as its member) or not at all.
+- Under the default form the timing reports up to the end of routing are nextpnr's own (as without the model: the
+  same ERROR lines and exit status); the hold model comes in after routing and nothing it or the fix does raises an
+  error. A build with a real partition (prerouted / preplaced / partition pins, a pblock with CONTAIN_ROUTING,
+  partition pins or EXCLUDE_PLACEMENT) is not fixed and its model flags are warnings; a pblock that only places its
+  cells (e.g. a BUFR clock-region constraint) is fixed.
+- The model also checks a flip-flop fed only by an SRL / LUT-RAM read at a constant address; that start has no
+  measured setup clock-to-out (the setup report was unchanged on the measured runs).
+
+The rest of this section describes `hold_fix = true`.
+
+`hold_fix = true` in `[build]` turns on nextpnr `-o hold-model -o hold-fix` (release patch 0050, model refitted in
+0051). It is off by
+default and kept outside the defaults above, so a project that does not set it keeps its build key and its
+bitstream. Without it nextpnr's hold check on these parts is optimistic: it takes the slow-corner route delay as the
+shortest one, sees no clock skew between clock regions and uses stub hold times, so it reports no hold violation on
+builds that fail Vivado's hold check (faithful imports of release builds: 7 of 12 bench runs failed, down to
+-0.135 ns, all on paths that cross a clock region).
+
+- What it does: the hold model times hold the way Vivado's fast-corner check does on one BUFG: a lower bound of each
+  route's fast-corner delay per sink class, the clock skew between clock regions per capture site (flip-flop,
+  LUT-RAM, block RAM, DSP), Vivado's hold times, and every startpoint within 4 cells of the endpoint. The fix then
+  lengthens each flagged path, on the arc with the most setup slack, by a routing detour or a LUT1 feed-through
+  buffer, and skips an arc where the added delay would bring it within 50 ps of the worst setup slack. The log ends
+  with `Hold-fix: setup WNS ... before the fix, ... after.` (a warning if it got worse) and
+  `Hold-fix verdict: N hold violation(s) remain.`.
+- Guard band (since 0051): an endpoint counts as failing when the model's hold slack is below 20 ps, not below 0, and
+  the fix pads to that. The model was refitted in 0051 on faithful Vivado imports of the bench builds and its
+  per-endpoint margin on held-out seeds was as small as 5 ps, so the 20 ps stay until more than one die and one clock
+  buffer are measured. `ofx` passes no `-o hold-guard`, so the default 20 applies; nextpnr `-o hold-guard=0` gives
+  the zero-slack rule back.
+- Detour search (since 0054): with an install whose nextpnr has `-o hold-fix-search` (patch 0054), `hold_fix` also
+  passes it. When the fix's ordinary detour cannot reach the guard band, a bounded search over free wires looks for a
+  loop-free detour of the needed length (within the room the setup guard allows); a RAMB36 address pin's two halves
+  are detoured together or buffered. On the 20-run bench (4 designs x 5 seeds, 5 ns) runs whose model verdict fails
+  after the fix went from 8 to 3 and the one real Vivado hold failure of the 0053 fixer (rv_big seed 5, WHS -0.052 ns)
+  was removed (+0.109); hft_tick's flags left went from 410 / 571 / 325 to 15 / 41 / 7 (seeds 1-3). Vivado setup WNS
+  was equal on all 15 changed bench runs, setup TNS worse on 8 of them (up to 4 %, docs/wip/release-0054.md).
+- Verdict (with a nextpnr that has `-o hold-strict`): after the fix the build fails when a modelled hold endpoint has
+  model slack below 0, or below the guard band on an endpoint class whose measured model margin is under 20 ps (today:
+  ICAPE2 pins). Endpoints with model slack in [0, guard) on other classes are warnings: their count and the five worst
+  are printed. Endpoints the model cannot bound fail as before. The fix still aims at the guard band.
+  `hold_strict = true` (with `hold_fix`) restores failing below the guard band everywhere. Evidence: endpoint-level
+  comparison of the 20 fixed bench builds and hft_tick seed 1 against Vivado's hold dumps (30,430 endpoints, the model
+  above Vivado's slack on none, thinnest margin 5 ps on an ICAPE2 pin, 20 ps on every other class); on the bench the
+  failing runs go from 3 to 1.
+- Parts: xc7a35t-1 and xc7a50t-1 only (one die, where the skew was measured). `ofx build` refuses the key on any
+  other part and with a nextpnr that lacks `-o hold-model`.
+- The build fails when the model still flags an endpoint after the fix: nextpnr exits non-zero with
+  `ERROR: Hold/min time violation: N remain after hold-fix`, `ofx build` prints `seed N: failed (rc 1)`, and with
+  `seeds = "auto"` the next seeds are tried as for a seed that misses its clock (the build keeps the fastest seed
+  that passes, which can be slower than a dropped one). This is not rare: with 0051 at 5 ns on the bench (4 designs x
+  5 seeds) it happened on 10 of 20 runs (1 to 11 endpoints left; 4 of them only because of the guard band; with
+  0050: 7 of 12 runs). Of the 6 such builds checked in Vivado, 5 were hold-clean and one (rv_mul seed 1) had a real
+  violation, on the endpoint the model had flagged. The model is
+  conservative on purpose (at its closest 5 ps below Vivado's slack on held-out seeds, about 170-200 ps at the
+  median), and the guard band adds 20 ps.
+- "Clean" means clean by this conservative model. It is not a Vivado sign-off; check hold in Vivado where it
+  matters.
+- An endpoint the model cannot bound is reported as a hold violation (`hold not modelled for ...`) and never fixed,
+  so the build fails: a capture clock driven by anything but a BUFG (BUFR, BUFH, BUFIO, BUFMR, fabric), launch and
+  capture on two clock nets (also two BUFGs of one MMCM), a path from an input port or a clockless startpoint. A
+  design whose LUT-RAMs are written across a clock region row on many paths cannot be fixed and fails too (hft_tick:
+  2598 flagged endpoints with 0050; with 0051's model at a 0 ps guard 1372 flagged and 325 left after the fix, mostly
+  LUT-RAM inputs that get no detour; not run with the 20 ps guard).
+- DFX: `ofx dfx build` does not apply it (the fix is not region-aware) and prints a warning saying so; check the
+  hold timing of a DFX design in Vivado.
+
+Evidence (docs/wip/hold-release.md, docs/wip/release-0050.md): on 12 bench runs (bram, rv_big, rv_mul, rv_soc x 3
+seeds, 5 ns clock) every build with `hold_fix` is hold-clean in Vivado (faithful import, WHS +0.046 to +0.098 ns)
+and its Vivado Fmax is unchanged to the picosecond. At a clock the design meets, `ofx build` of the bench's block-RAM
+design at 7 ns gives 144.51 MHz with and without `hold_fix` (7 detours, 1 buffer, 0 left), qor_rv_soc at 8 ns
+128.09 MHz both ways (16 detours, 1 buffer); in Vivado (faithful import of the bench build of the block-RAM design at
+7 ns, seed 1) the build has 2 failing hold endpoints without the fix (WHS -0.033 ns) and none with it
+(WHS +0.113 ns), setup met in both. With 0051 (docs/wip/release-0051.md): on the 20 bench runs the fix's setup WNS
+and nextpnr Fmax are unchanged on all 20; in 11 faithful imports of these builds no build the model passes fails in
+Vivado (5 pass in both, WHS +0.066 to +0.103 ns), 5 that the model fails are hold-clean in Vivado, and the one
+Vivado failure (rv_mul seed 1, WHS -0.101 ns) is on the endpoint the model flags, so that build fails; the Vivado
+setup WNS of every imported build equals that of the same seed built without the guard. `ofx build` of the block-RAM design at 7 ns: 144.51 MHz, 7 detours + 4 buffers, 0 left.
+
+### Clock crossings (with a nextpnr that has the clock-crossing check)
+
+- Every build warns about register-to-register paths between two clocks of one source that nextpnr times without
+  their clock insertion difference: a clock and a clock derived from it through an MMCM / PLL (or two such derived
+  clocks), and two clock nets of one pad through different plain buffers (BUFG and BUFR / BUFH / BUFIO, two BUFRs).
+  Measured on xc7a35t-1: an MMCM / PLL output is -2.9 to +4.6 ns away from its input clock, and on a BUFG -> BUFR
+  crossing Vivado's setup slack was 1.69 ns below nextpnr's. Setup and hold on those endpoints are not signed off:
+  nextpnr's slack lines for these clock pairs say NOT SIGNED OFF instead of PASS, and `ofx build` / `ofx report` /
+  `ofx timing` repeat the warning and list each such clock pair.
+- Not covered by the warning: clocks whose path starts in the fabric (a divider register, a gated clock), two pads
+  with their own create_clock (nextpnr does not relate them and times no path between them; Vivado times them as
+  "unsafe"), and pairs the design declares asynchronous (below).
+- Run time: the search walks the fan-in cone of every register input, before placement and again before routing;
+  on the largest bench design (hft_tick) the two took 0.026 and 0.023 s of a 231 s nextpnr run.
+- With `hold_fix`, crossings the hold model cannot bound are counted per clock-buffer pair; they fail the build.
+- A crossing the design declares asynchronous is listed apart with its reason and never fails: "by constraint"
+  (`set_clock_groups -asynchronous`, `set_false_path` or `set_max_delay -datapath_only` between the clocks or to the
+  capture cell) or "by attribute" (an ASYNC_REG capture flip-flop). Treating an ASYNC_REG capture flip-flop as a
+  declaration is our policy; Vivado and other tools time such paths unless a constraint says otherwise.
+
+### Opt-in: late set / reset / enable into D (`ctl2d`, experimental)
+
+`ctl2d = true` in `[build]` runs one or two more yosys passes after the synthesis: a placement-free model picks the
+flip-flops whose set / reset or enable pin is the late one on the design's worst paths, and those get their set /
+reset / enable folded into the D logic (`dffunmap` before synth_xilinx's map_ffs step, each with its power-up value
+kept as INIT). A flip-flop stays changed only if the model says it got faster, and the result is used only if the
+model's worst path does not get worse; otherwise the build keeps its first netlist. Off by default and outside the
+defaults, so a project that does not set it keeps its build key and bitstream; the passes are kept in
+`build/impl/ctl2d/`. Not applied by `ofx dfx build`.
+Evidence (docs/wip/ctl2d-product.md): every netlist it changed is proven equivalent from power-up, but on today's
+defaults it is not faster: Vivado timer, 5 designs x 2 namings x 3 seeds, +0.58 % (t 0.82); it changes the netlist
+only on 2 of the 5 designs.
+
 The XDC and primitive drafts in the release nextpnr (XDC timing commands, ASYNC_REG/IOB/I/O delays/exceptions,
 DIFF_TERM, FIFO, XADC, BUFH, IO buffer parameters, MMCM/PLL ties and unused outputs, ICAPE2/DNA_PORT enables) have
 no option: they are in the binary for every flow. ICAPE2 designs therefore need the release prjxray-db (installed in
@@ -210,6 +374,16 @@ the same prefix).
 nextpnr's `--report` JSON. The per-endpoint parts need nextpnr with docs/drafts/nextpnr-timing-report.patch and
 `--report-paths N`; set `[timing] nextpnr` and `report_paths` in ofx.toml (variant `timrep`,
 build/nextpnr-build/timrep). Without them `ofx timing` prints the Fmax lines as before and says what is missing.
+
+Clock uncertainty: since nextpnr patch 0045 every constrained clock carries Vivado's default system jitter
+(`-o system-jitter=0.050`, i.e. 35 ps of setup uncertainty between two clocks without input jitter, the value
+Vivado reports as "Clock Uncertainty 0.035"); an XDC `set_system_jitter` overrides it (`set_system_jitter 0` turns
+it off, as nextpnr's `-o system-jitter=0` does). A uniform uncertainty shifts every setup slack by
+the same amount: on the static placer + router2 flow the builds were bit-identical with and without it (15 / 15
+cal2 builds, 12 / 12 on the release chipdb), and the noop stage's HeAP / DFX builds (blinky, rv_soc, rv_pp, rv_ppa,
+rv_ppt) are unchanged; only the reported Fmax / slack moves (e.g. 8.202 -> 8.167 ns). Post-route reports and the SDF
+also carry the routed delay of LUT inputs now (before 0045 an estimate, on average 0.3-0.4 ns below the routed value
+where they differed), so `ofx sim --sdf` sees longer LUT-input interconnect delays.
 
 ```
 ofx timing [--paths N] [--hold] [--from GLOB] [--to GLOB] [--list K] [--build DIR] [--dfx]

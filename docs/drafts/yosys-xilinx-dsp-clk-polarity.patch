@@ -1,0 +1,213 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Finn Freas <finn.freas@gmail.com>
+Date: Wed, 11 Nov 2026 02:26:39 -0500
+Subject: [PATCH] xilinx_dsp: keep a register out of a DSP48E1 that captures on
+ the other clock edge
+
+The register-absorption subpatterns required a rising-edge register but
+never looked at the DSP48E1's IS_CLK_INVERTED, so a rising-edge register
+was absorbed into a DSP clocked on the falling edge (and changed its
+active edge). They now require the register's CLK_POLARITY to equal the
+DSP's capture edge (rising for IS_CLK_INVERTED=0 or unset, falling for
+1): in xilinx_dsp (A/B/D/AD inputs, M/P outputs), xilinx_dsp_CREG and the
+ACOUT/BCOUT cascade register of xilinx_dsp_cascade (checked against the
+DSP whose pipeline register replaces it). A falling-edge register next to
+a DSP with IS_CLK_INVERTED=1 can now be absorbed as well.
+---
+ techlibs/xilinx/xilinx_dsp.pmg         | 19 ++++++++++++-------
+ techlibs/xilinx/xilinx_dsp_CREG.pmg    | 11 +++++++----
+ techlibs/xilinx/xilinx_dsp_cascade.pmg | 14 +++++++++-----
+ 3 files changed, 28 insertions(+), 16 deletions(-)
+
+diff --git a/techlibs/xilinx/xilinx_dsp.pmg b/techlibs/xilinx/xilinx_dsp.pmg
+index 6ec891290..87588aac8 100644
+--- a/techlibs/xilinx/xilinx_dsp.pmg
++++ b/techlibs/xilinx/xilinx_dsp.pmg
+@@ -55,6 +55,7 @@
+ pattern xilinx_dsp_pack
+ 
+ state <SigBit> clock
++state <bool> clkpol
+ state <SigSpec> sigA sigB sigC sigD sigM sigP
+ state <IdString> postAddAB postAddMuxAB
+ state <Cell*> ffAD ffA1 ffA2
+@@ -72,7 +73,7 @@ match dsp
+ 	select dsp->type.in(\DSP48E1)
+ endmatch
+ 
+-code sigA sigB sigC sigD sigM clock
++code sigA sigB sigC sigD sigM clock clkpol
+ 	auto unextend = [](const SigSpec &sig) {
+ 		int i;
+ 		for (i = GetSize(sig)-1; i > 0; i--)
+@@ -108,6 +109,8 @@ code sigA sigB sigC sigD sigM clock
+ 		sigM = P;
+ 
+ 	clock = port(dsp, \CLK, SigBit());
++
++	clkpol = !param(dsp, dsp->module->design->twines().find(RTLIL::escape_id("IS_CLK_INVERTED")), Const(0, 1)).as_bool();
+ endcode
+ 
+ // (2) Match the driver of the 'A' input to a possible $sdffe cell (ADREG)
+@@ -407,7 +410,7 @@ endcode
+ // Subpattern for matching against input registers, based on knowledge of the
+ //   'Q' input.
+ subpattern in_dffe
+-arg argQ clock
++arg argQ clock clkpol
+ 
+ code
+ 	dff = nullptr;
+@@ -432,8 +435,9 @@ endcode
+ 
+ match ff
+ 	select ff->type.in($dff, $dffe, $sdff, $sdffe)
+-	// DSP48E1 does not support clock inversion
+-	select param(ff, \CLK_POLARITY).as_bool()
++
++
++	filter param(ff, \CLK_POLARITY).as_bool() == clkpol
+ 
+ 	// Check that reset value, if present, is fully 0.
+ 	filter ff->type.in($dff, $dffe) || param(ff, \SRST_VALUE).is_fully_zero()
+@@ -473,7 +477,7 @@ endcode
+ //   (3) Match for a $dff cell (whose 'D' input is the 'D' argument, or the
+ //       output of the previous clock enable or reset $mux cells)
+ subpattern out_dffe
+-arg argD argQ clock
++arg argD argQ clock clkpol
+ 
+ code
+ 	dff = nullptr;
+@@ -485,8 +489,9 @@ endcode
+ 
+ match ff
+ 	select ff->type.in($dff, $dffe, $sdff, $sdffe)
+-	// DSP48E1 does not support clock inversion
+-	select param(ff, \CLK_POLARITY).as_bool()
++
++
++	filter param(ff, \CLK_POLARITY).as_bool() == clkpol
+ 
+ 	slice offset GetSize(port(ff, \D))
+ 	index <SigBit> port(ff, \D)[offset] === argD[0]
+diff --git a/techlibs/xilinx/xilinx_dsp_CREG.pmg b/techlibs/xilinx/xilinx_dsp_CREG.pmg
+index 49e79dd87..58a707ccb 100644
+--- a/techlibs/xilinx/xilinx_dsp_CREG.pmg
++++ b/techlibs/xilinx/xilinx_dsp_CREG.pmg
+@@ -25,6 +25,7 @@ pattern xilinx_dsp_packC
+ 
+ udata <std::function<SigSpec(const SigSpec&)>> unextend
+ state <SigBit> clock
++state <bool> clkpol
+ state <SigSpec> sigC sigP
+ state <Cell*> ffC
+ 
+@@ -43,7 +44,7 @@ match dsp
+ 	select nusers(port(dsp, \C, SigSpec())) > 1
+ endmatch
+ 
+-code sigC sigP clock
++code sigC sigP clock clkpol
+ 	unextend = [](const SigSpec &sig) {
+ 		int i;
+ 		for (i = GetSize(sig)-1; i > 0; i--)
+@@ -72,6 +73,7 @@ code sigC sigP clock
+ 		sigP = P;
+ 
+ 	clock = port(dsp, \CLK, SigBit());
++	clkpol = !param(dsp, dsp->module->design->twines().find(RTLIL::escape_id("IS_CLK_INVERTED")), Const(0, 1)).as_bool();
+ endcode
+ 
+ // (2) Match the driver of the 'C' input to a possible $dff cell (CREG)
+@@ -97,7 +99,7 @@ endcode
+ // Subpattern for matching against input registers, based on knowledge of the
+ //   'Q' input.
+ subpattern in_dffe
+-arg argQ clock
++arg argQ clock clkpol
+ 
+ code
+ 	dff = nullptr;
+@@ -122,8 +124,9 @@ endcode
+ 
+ match ff
+ 	select ff->type.in($dff, $dffe, $sdff, $sdffe)
+-	// DSP48E1 does not support clock inversion
+-	select param(ff, \CLK_POLARITY).as_bool()
++
++
++	filter param(ff, \CLK_POLARITY).as_bool() == clkpol
+ 
+ 	// Check that reset value, if present, is fully 0.
+ 	filter ff->type.in($dff, $dffe) || param(ff, \SRST_VALUE).is_fully_zero()
+diff --git a/techlibs/xilinx/xilinx_dsp_cascade.pmg b/techlibs/xilinx/xilinx_dsp_cascade.pmg
+index 587de4713..f6c4e6def 100644
+--- a/techlibs/xilinx/xilinx_dsp_cascade.pmg
++++ b/techlibs/xilinx/xilinx_dsp_cascade.pmg
+@@ -47,6 +47,7 @@ udata <std::function<SigSpec(const SigSpec&)>> unextend
+ udata <vector<std::tuple<Cell*,int,int,int>>> chain longest_chain
+ state <Cell*> next
+ state <SigBit> clock
++state <bool> clkpol
+ state <int> AREG BREG
+ 
+ // Variables used for subpatterns
+@@ -235,7 +236,7 @@ endcode
+ //     $dff-with-optional-clock-enable-or-reset and checking that the 'D' input
+ //     of this register is the same as the 'A' input of the previous DSP
+ //     TODO: Check for two levels of flops, instead of just one
+-code argQ clock AREG
++code argQ clock clkpol AREG
+ 	AREG = -1;
+ 	if (next && next->type.in(\DSP48E1)) {
+ 		Cell *prev = std::get<0>(chain.back());
+@@ -250,6 +251,7 @@ code argQ clock AREG
+ 			else {
+ 				argQ = unextend(port(next, \A));
+ 				clock = port(prev, \CLK);
++				clkpol = !param(prev, prev->module->design->twines().find(RTLIL::escape_id("IS_CLK_INVERTED")), Const(0, 1)).as_bool();
+ 				subpattern(in_dffe);
+ 				if (dff) {
+ 					if (!dff->type.in($sdff, $sdffe) && port(prev, \RSTA, State::S0) != State::S0)
+@@ -276,7 +278,7 @@ reject_AREG:	;
+ endcode
+ 
+ // (4) Same as (3) but for BCOUT -> BCIN cascade
+-code argQ clock BREG
++code argQ clock clkpol BREG
+ 	BREG = -1;
+ 	if (next) {
+ 		Cell *prev = std::get<0>(chain.back());
+@@ -291,6 +293,7 @@ code argQ clock BREG
+ 			else {
+ 				argQ = unextend(port(next, \B));
+ 				clock = port(prev, \CLK);
++				clkpol = !param(prev, prev->module->design->twines().find(RTLIL::escape_id("IS_CLK_INVERTED")), Const(0, 1)).as_bool();
+ 				subpattern(in_dffe);
+ 				if (dff) {
+ 					if (!dff->type.in($sdff, $sdffe) && port(prev, \RSTB, State::S0) != State::S0)
+@@ -357,7 +360,7 @@ endcode
+ // Subpattern for matching against input registers, based on knowledge of the
+ //   'Q' input.
+ subpattern in_dffe
+-arg argQ clock
++arg argQ clock clkpol
+ 
+ code
+ 	dff = nullptr;
+@@ -382,8 +385,9 @@ endcode
+ 
+ match ff
+ 	select ff->type.in($dff, $dffe, $sdff, $sdffe)
+-	// DSP48E1 does not support clock inversion
+-	select param(ff, \CLK_POLARITY).as_bool()
++
++
++	filter param(ff, \CLK_POLARITY).as_bool() == clkpol
+ 
+ 	// Check that reset value, if present, is fully 0.
+ 	filter ff->type.in($dff, $dffe) || param(ff, \SRST_VALUE).is_fully_zero()
+-- 
+2.53.0
+

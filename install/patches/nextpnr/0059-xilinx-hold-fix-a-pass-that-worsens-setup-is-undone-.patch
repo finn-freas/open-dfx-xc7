@@ -1,0 +1,413 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Finn Freas <finn.freas@gmail.com>
+Date: Tue, 24 Nov 2026 17:28:29 -0500
+Subject: [PATCH] xilinx: hold fix: a pass that worsens setup is undone (per
+ clock and all paths, 20 ps), buffers in the sink pblock, -o hold-fix-budget,
+ buffer counts and names
+
+Squash of these commits (build/rel56 rehearsal, source branch batch55r / dfxfix54):
+- 2d8c2180 xilinx: hold fix: a pass that makes a passing clock fail (or a failing one lose > 50 ps) is undone; buffers inside the sink pblock or none; -o hold-fix-budget; closing summary line; pass analyses print setup failures as warnings; wording of unbounded checks under hold-warn
+- c7df6687 xilinx: hold fix: an undone pass rebinds every net in its recorded wire order
+- 204f071a xilinx: hold fix: the buffer totals count the buffers placed, not those spliced and dropped for want of a bel
+- 60134aee xilinx: hold fix setup check: also the setup WNS over all paths (between clocks, set_max_delay, I/O); the loss limit is 20 ps
+- 955dc8d1 xilinx: hold fix: buffer names take a serial that never goes back (the placed-buffer count of fb98f642 / 204f071a reused a name after a buffer without a bel: createNet assertion)
+---
+ himbaechel/uarch/xilinx/hold_fix.cc | 245 +++++++++++++++++++++++++++-
+ himbaechel/uarch/xilinx/xilinx.cc   |   3 +
+ 2 files changed, 240 insertions(+), 8 deletions(-)
+
+diff --git a/himbaechel/uarch/xilinx/hold_fix.cc b/himbaechel/uarch/xilinx/hold_fix.cc
+index 1d1c9f03..5f37b1e9 100644
+--- a/himbaechel/uarch/xilinx/hold_fix.cc
++++ b/himbaechel/uarch/xilinx/hold_fix.cc
+@@ -27,6 +27,7 @@
+  */
+ 
+ #include <cctype>
++#include <chrono>
+ #include <map>
+ #include <queue>
+ 
+@@ -653,8 +654,10 @@ static DetourResult detour_arc_levels(Context *ctx, NetInfo *net, WireId sink_wi
+ // `origin`.  Binds and validates each candidate; a lone combinational LUT is
+ // legal in any otherwise-free 6-LUT bel, so this normally succeeds on the
+ // first ring.  Returns the chosen bel, or BelId() if none validated.
+-static BelId place_hold_buffer(XilinxImpl *impl, Context *ctx, CellInfo *buf, Loc origin)
++static BelId place_hold_buffer(XilinxImpl *impl, Context *ctx, CellInfo *buf, Loc origin, Region *region)
+ {
++
++    const bool in_pblock = region != nullptr && region->constr_bels;
+     auto try_tile = [&](int x, int y) -> BelId {
+         bool tile_on_grid = x >= 0 && y >= 0 && x < ctx->getGridDimX() && y < ctx->getGridDimY();
+         if (!tile_on_grid)
+@@ -668,6 +671,8 @@ static BelId place_hold_buffer(XilinxImpl *impl, Context *ctx, CellInfo *buf, Lo
+                 continue;
+             if (!ctx->checkBelAvail(bel))
+                 continue;
++            if (in_pblock && !region->bels.count(bel))
++                continue;
+             // Require the whole tile's slice bels free before hosting a buffer.
+             // A lone LUT shares physical input pins with its sibling 5-LUT
+             // (A1-A6) and slice control wires (SRUSEDMUX etc.) with the rest of
+@@ -689,8 +694,11 @@ static BelId place_hold_buffer(XilinxImpl *impl, Context *ctx, CellInfo *buf, Lo
+             if (!tile_free)
+                 continue;
+             ctx->bindBel(bel, buf, STRENGTH_STRONG);
+-            if (impl->isBelLocationValid(bel))
++            if (impl->isBelLocationValid(bel)) {
++                if (in_pblock)
++                    buf->region = region;
+                 return bel;
++            }
+             ctx->unbindBel(bel);
+         }
+         return BelId();
+@@ -849,6 +857,144 @@ void XilinxImpl::fixup_hold()
+     const delay_t wns_before = report_wns ? setup_wns() : 0;
+ 
+     int total_buffers = 0, total_detours = 0, total_short_zero = 0;
++
++
++    int buffer_serial = 0;
++    const auto fix_t0 = std::chrono::steady_clock::now();
++    auto fix_seconds = [&fix_t0]() {
++        return std::chrono::duration<double>(std::chrono::steady_clock::now() - fix_t0).count();
++    };
++
++
++    double budget = 0;
++    if (args.options.count("hold-fix-budget")) {
++        try {
++            budget = std::stod(args.options["hold-fix-budget"].as<std::string>());
++        } catch (...) {
++            log_error("hold-fix-budget: expected seconds\n");
++        }
++    }
++    bool budget_used_up = false;
++    auto over_budget = [&]() { return budget > 0 && fix_seconds() >= budget; };
++
++
++
++
++
++    constexpr delay_t SETUP_LOSS = 20;
++    const dict<IdString, ClockFmax> fmax_at_entry = ctx->timing_result.clock_fmax;
++    const delay_t wns_all_at_entry = bool(hold_model_hook.adjust) ? setup_wns() : 0;
++    struct Snapshot
++    {
++        pool<IdString> cells, nets;
++        dict<IdString, std::vector<std::pair<IdString, IdString>>> conns;
++        dict<IdString, std::vector<std::tuple<WireId, PipId, PlaceStrength>>> wires;
++    };
++    auto take_snapshot = [this]() {
++        Snapshot sn;
++        for (auto &c : ctx->cells) {
++            sn.cells.insert(c.first);
++            auto &v = sn.conns[c.first];
++            for (auto &pt : c.second->ports)
++                if (pt.second.net != nullptr)
++                    v.emplace_back(pt.first, pt.second.net->name);
++        }
++        for (auto &n : ctx->nets) {
++            sn.nets.insert(n.first);
++            auto &v = sn.wires[n.first];
++            for (auto &w : n.second->wires)
++                v.emplace_back(w.first, w.second.pip, w.second.strength);
++        }
++        return sn;
++    };
++    auto restore_snapshot = [this, &erase_net](const Snapshot &sn) {
++        for (auto &n : ctx->nets) {
++            std::vector<WireId> ws;
++            for (auto &w : n.second->wires)
++                ws.push_back(w.first);
++            for (WireId w : ws)
++                ctx->unbindWire(w);
++        }
++        std::vector<IdString> new_cells;
++        for (auto &c : ctx->cells)
++            if (!sn.cells.count(c.first))
++                new_cells.push_back(c.first);
++        for (IdString cn : new_cells) {
++            CellInfo *ci = ctx->cells.at(cn).get();
++            if (ci->bel != BelId())
++                ctx->unbindBel(ci->bel);
++            std::vector<IdString> ports;
++            for (auto &pt : ci->ports)
++                ports.push_back(pt.first);
++            for (IdString pt : ports)
++                ci->disconnectPort(pt);
++            ctx->cells.erase(cn);
++        }
++        for (auto &c : ctx->cells) {
++            CellInfo *ci = c.second.get();
++            dict<IdString, IdString> want;
++            for (auto &pn : sn.conns.at(c.first))
++                want[pn.first] = pn.second;
++            for (auto &pt : ci->ports) {
++                const IdString cur = pt.second.net ? pt.second.net->name : IdString();
++                auto it = want.find(pt.first);
++                const IdString tgt = it == want.end() ? IdString() : it->second;
++                if (cur == tgt)
++                    continue;
++                ci->disconnectPort(pt.first);
++                if (tgt != IdString())
++                    ci->connectPort(pt.first, ctx->nets.at(tgt).get());
++            }
++        }
++        std::vector<NetInfo *> new_nets;
++        for (auto &n : ctx->nets)
++            if (!sn.nets.count(n.first))
++                new_nets.push_back(n.second.get());
++        for (NetInfo *ni : new_nets)
++            erase_net(ni);
++
++        for (auto &nw : sn.wires) {
++            NetInfo *ni = ctx->nets.at(nw.first).get();
++            for (auto &w : nw.second) {
++                if (std::get<1>(w) == PipId())
++                    ctx->bindWire(std::get<0>(w), ni, std::get<2>(w));
++                else
++                    ctx->bindPip(std::get<1>(w), ni, std::get<2>(w));
++            }
++        }
++        ctx->assignArchInfo();
++        assign_cell_tags();
++    };
++
++    auto setup_broken = [this, &fmax_at_entry, &setup_wns, wns_all_at_entry]() {
++        for (auto &e : fmax_at_entry) {
++            auto it = ctx->timing_result.clock_fmax.find(e.first);
++            if (it == ctx->timing_result.clock_fmax.end())
++                continue;
++            const bool passed = e.second.achieved >= e.second.constraint;
++            const bool passes = it->second.achieved >= it->second.constraint;
++            const double lost_ns = 1.0e3 / it->second.achieved - 1.0e3 / e.second.achieved;
++            if ((passed && !passes) || (!passed && lost_ns > ctx->getDelayNS(SETUP_LOSS)))
++                return stringf("clock '%s' %.2f -> %.2f MHz (constraint %.2f)", e.first.c_str(ctx), e.second.achieved,
++                               it->second.achieved, e.second.constraint);
++        }
++        const delay_t none = std::numeric_limits<delay_t>::max();
++        if (wns_all_at_entry != none) {
++            const delay_t w = setup_wns();
++            const bool broke = wns_all_at_entry >= 0 ? w < 0 : w < wns_all_at_entry - SETUP_LOSS;
++            if (w != none && broke)
++                return stringf("the setup WNS over all paths %.3f -> %.3f ns", ctx->getDelayNS(wns_all_at_entry),
++                               ctx->getDelayNS(w));
++        }
++        return std::string();
++    };
++    int undone_pass = -1;
++
++
++    const IdString af_key = ctx->id("timing/allowFail");
++    const bool af_had = ctx->settings.count(af_key) != 0;
++    const Property af_was = af_had ? ctx->settings.at(af_key) : Property();
++    ctx->settings[af_key] = true;
+ 
+ 
+     dict<std::string, std::string> why_ep, why_tgt;
+@@ -865,6 +1011,17 @@ void XilinxImpl::fixup_hold()
+                 log_info("Hold-fix: no hold violations to fix.\n");
+             break;
+         }
++        if (over_budget()) {
++            budget_used_up = true;
++            log_warning("Hold-fix: the budget of %.0f s is used up before pass %d; the flags left are warnings.\n",
++                        budget, pass);
++            break;
++        }
++        const bool check_setup = bool(hold_model_hook.adjust);
++        const int totals_at_pass_start[3] = {total_detours, total_buffers, total_short_zero};
++        Snapshot before_pass;
++        if (check_setup)
++            before_pass = take_snapshot();
+ 
+         // Collect the unique violating sinks this pass, with the extra delay
+         // each needs.  For a min-delay violation the sum of the path segment
+@@ -962,7 +1119,8 @@ void XilinxImpl::fixup_hold()
+             targets.push_back({last_routing->net, last_routing->to.first, last_routing->to.second, extra, extra_max});
+         }
+         if (unmodelled > 0 && pass == 0)
+-            log_warning("Hold-fix: %d hold check(s) the hold model cannot bound, left as violations.\n", unmodelled);
++            log_warning("Hold-fix: %d hold check(s) the hold model cannot bound, left %s.\n", unmodelled,
++                        warn_mode_early ? "for the warnings below (-o hold-warn)" : "as violations");
+         if (guarded > 0)
+             log_warning("Hold-fix pass %d: %d violation(s) left: every arc of the short path would become setup "
+                         "critical with the added delay.\n",
+@@ -976,6 +1134,10 @@ void XilinxImpl::fixup_hold()
+         std::vector<Target> ft;
+         int detoured = 0, short_zero = 0;
+         for (const auto &t : targets) {
++            if (over_budget()) {
++                budget_used_up = true;
++                break;
++            }
+             bool target_still_exists = ctx->nets.count(t.net) && ctx->cells.count(t.sink_cell);
+             if (!target_still_exists)
+                 continue;
+@@ -1141,8 +1303,8 @@ void XilinxImpl::fixup_hold()
+             if (pin_wire != WireId())
+                 buffered_pins.insert({net->name, pin_wire});
+ 
+-            NetInfo *buf_out = ctx->createNet(ctx->idf("%s$holdbuf%d$net", net->name.c_str(ctx), total_buffers));
+-            CellInfo *buf = ctx->createCell(ctx->idf("%s$holdbuf%d", net->name.c_str(ctx), total_buffers), id_SLICE_LUTX);
++            NetInfo *buf_out = ctx->createNet(ctx->idf("%s$holdbuf%d$net", net->name.c_str(ctx), buffer_serial));
++            CellInfo *buf = ctx->createCell(ctx->idf("%s$holdbuf%d", net->name.c_str(ctx), buffer_serial), id_SLICE_LUTX);
+             buf->addInput(id_A1);
+             buf->addOutput(id_O6);
+             // Present the cell as a packed LUT1 identity buffer, exactly as the
+@@ -1198,11 +1360,42 @@ void XilinxImpl::fixup_hold()
+             pending.back().key = bkey;
+             touched_nets.insert(net->name);
+             total_buffers++;
++            buffer_serial++;
+         }
+         // 3. Place and reroute the feedthrough buffers (if any remained after
+         //    detours).  Detours have already re-bound their routing directly.
+         int placed = 0, failed = 0;
+         pool<IdString> unbuffered_nets;   // nets whose buffer did not land
++        if (!pending.empty() && over_budget()) {
++
++            budget_used_up = true;
++            log_warning("Hold-fix pass %d: the budget of %.0f s is used up; %zu buffer(s) not placed, the flags left "
++                        "are warnings.\n",
++                        pass, budget, pending.size());
++            for (auto &pp : pending) {
++                NetInfo *orig = pp.buf->getPort(id_A1);
++                NetInfo *bo = pp.buf->getPort(id_O6);
++                std::vector<std::pair<CellInfo *, IdString>> moved;
++                if (bo)
++                    for (auto &u : bo->users)
++                        moved.emplace_back(u.cell, u.port);
++                pp.buf->disconnectPort(id_A1);
++                pp.buf->disconnectPort(id_O6);
++                for (auto &m : moved) {
++                    m.first->disconnectPort(m.second);
++                    if (orig)
++                        m.first->connectPort(m.second, orig);
++                }
++                ctx->cells.erase(pp.buf->name);
++                if (bo)
++                    erase_net(bo);
++                total_buffers--;
++            }
++            pending.clear();
++            touched_nets.clear();
++            ctx->assignArchInfo();
++            assign_cell_tags();
++        }
+         if (!pending.empty()) {
+             // Reindex and re-tag so get_tags() (used by bindBel ->
+             // notifyBelChange and isBelLocationValid) sees the new cells.
+@@ -1212,13 +1405,14 @@ void XilinxImpl::fixup_hold()
+             // Place each buffer near its sink; on the rare failure, undo the
+             // splice so the netlist stays consistent.
+             for (auto &p : pending) {
+-                BelId bel = place_hold_buffer(this, ctx, p.buf, p.origin);
++                CellInfo *sink_ci = ctx->cells.count(p.sink_cell) ? ctx->cells.at(p.sink_cell).get() : nullptr;
++                BelId bel = place_hold_buffer(this, ctx, p.buf, p.origin, sink_ci ? sink_ci->region : nullptr);
+                 if (bel != BelId()) {
+                     placed++;
+                     continue;
+                 }
+                 failed++;
+-                why_tgt[p.key] = "no free LUT bel nearby for a buffer";
++                why_tgt[p.key] = "no free LUT bel nearby for a buffer (inside the sink pblock, if it has one)";
+                 // reconnect the sink to the original input net, drop the buffer
+                 NetInfo *orig = p.buf->getPort(id_A1);
+                 NetInfo *buf_out = p.buf->getPort(id_O6);
+@@ -1255,6 +1449,7 @@ void XilinxImpl::fixup_hold()
+                 if (no_buffer_is_left_on_this_net)
+                     touched_nets.erase(nn);
+             }
++            total_buffers -= failed;
+             const bool some_buffers_had_no_bel = failed != 0;
+             if (some_buffers_had_no_bel)
+                 log_warning("Hold-fix pass %d: %d buffer(s) had no free LUT bel nearby, skipped.\n", pass, failed);
+@@ -1343,6 +1538,24 @@ void XilinxImpl::fixup_hold()
+         total_detours += detoured;
+         log_info("Hold-fix pass %d: %d detour(s), %d feedthrough buffer(s); %zu hold violation(s) remain.\n", pass,
+                  detoured, placed, ctx->timing_result.min_delay_violations.size());
++        if (check_setup && (detoured > 0 || placed > 0 || short_zero > 0)) {
++            const std::string broken = setup_broken();
++            if (!broken.empty()) {
++                log_warning("Hold-fix pass %d undone: %s after it; the routing and netlist of before the pass are "
++                            "back and the fix stops.\n",
++                            pass, broken.c_str());
++                restore_snapshot(before_pass);
++                total_detours = totals_at_pass_start[0];
++                total_buffers = totals_at_pass_start[1];
++                total_short_zero = totals_at_pass_start[2];
++                undone_pass = pass;
++                timing_analysis(ctx, false , true , false ,
++                                true , true );
++                break;
++            }
++        }
++        if (budget_used_up)
++            break;
+         bool pass_changed_nothing = detoured == 0 && placed == 0 && short_zero == 0;
+         if (pass_changed_nothing)
+             break;
+@@ -1355,8 +1568,9 @@ void XilinxImpl::fixup_hold()
+ 
+ 
+ 
+-    const bool warn_mode = args.options.count("hold-warn") != 0;
++    const bool warn_mode = args.options.count("hold-warn") != 0 || budget_used_up;
+     const bool verdict_rule = report_wns && (warn_mode || !args.options.count("hold-strict"));
++    size_t sum_flags = 0, sum_below0 = 0, sum_unbounded = 0;
+     std::vector<std::tuple<IdString, IdString, delay_t>> band;
+     if (verdict_rule && warn_mode) {
+         hold_model_hook.verdict_guard = [](const CellInfo *, IdString) {
+@@ -1372,6 +1586,10 @@ void XilinxImpl::fixup_hold()
+         };
+         hold_model_hook.band = &band;
+     }
++    if (af_had)
++        ctx->settings[af_key] = af_was;
++    else
++        ctx->settings.erase(af_key);
+     if (anything_was_fixed) {
+         log_info("Hold-fix: %d detour(s) + %d feedthrough buffer(s) total; %zu hold violation(s) remain.\n",
+                  total_detours, total_buffers, ctx->timing_result.min_delay_violations.size());
+@@ -1425,6 +1643,12 @@ void XilinxImpl::fixup_hold()
+             std::vector<std::tuple<IdString, IdString, delay_t>> unbounded, bounded;
+             for (auto &x : uniq)
+                 (std::get<2>(x) <= -hold_unmodelled / 2 ? unbounded : bounded).push_back(x);
++            sum_flags = bounded.size();
++            sum_unbounded = unbounded.size();
++            sum_below0 = size_t(std::count_if(bounded.begin(), bounded.end(),
++                                              [](const std::tuple<IdString, IdString, delay_t> &x) {
++                                                  return std::get<2>(x) < 0;
++                                              }));
+             if (warn_mode)
+                 log_warning("Hold-fix: %zu endpoint(s) left below the %d ps guard band by the model (%zu below 0), not "
+                             "failing (-o hold-warn)%s\n",
+@@ -1486,6 +1710,11 @@ void XilinxImpl::fixup_hold()
+         for (auto &c : cls)
+             log_info("Hold-fix left:   %5d  %s\n", c.second, c.first.c_str());
+     }
++    log_info("Hold-fix summary: %.1f s, %d detour(s), %d buffer(s), %zu flag(s) left below the guard band (%zu below "
++             "0), %zu unbounded, %zu counted as violations%s%s\n",
++             fix_seconds(), total_detours, total_buffers, sum_flags, sum_below0, sum_unbounded, left,
++             budget_used_up ? "; budget used up" : "",
++             undone_pass >= 0 ? stringf("; pass %d undone (setup)", undone_pass).c_str() : "");
+     log_info("Hold-fix verdict: %zu hold violation(s) remain.\n", left);
+ 
+ 
+diff --git a/himbaechel/uarch/xilinx/xilinx.cc b/himbaechel/uarch/xilinx/xilinx.cc
+index 0e7be274..b06d0760 100644
+--- a/himbaechel/uarch/xilinx/xilinx.cc
++++ b/himbaechel/uarch/xilinx/xilinx.cc
+@@ -102,6 +102,9 @@ po::options_description XilinxImpl::getUArchOptions()
+     specific.add_options()("hold-fix", po::value<std::string>()->implicit_value(""),
+                            "after routing, fix hold-time (min-delay) violations: small deficits by a routing "
+                            "detour, larger ones by a feedthrough LUT; optional value sets the max passes (default 8)");
++    specific.add_options()("hold-fix-budget", po::value<std::string>(),
++                           "S: with -o hold-fix, start no pass and place no buffer once S seconds of the fix are used "
++                           "up; the flags left are then warnings (0 = no budget)");
+     specific.add_options()("hold-warn", "with -o hold-model -o hold-fix: what the model leaves below the guard band after "
+                            "the fix is a warning (count and the five worst); hold never fails the run");
+     specific.add_options()("hold-strict", "with -o hold-model -o hold-fix: the build fails on every endpoint left below the "

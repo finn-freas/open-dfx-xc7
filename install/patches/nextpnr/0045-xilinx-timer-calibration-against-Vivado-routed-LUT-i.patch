@@ -1,0 +1,272 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Finn Freas <finn.freas@gmail.com>
+Date: Wed, 11 Nov 2026 05:11:20 -0500
+Subject: [PATCH] xilinx: timer calibration against Vivado (routed LUT input
+ delay, system jitter, arc dump, carry hop)
+
+On the same placed and routed design the post-route timer read 10-17 %
+below Vivado's. Most of it was in the generator inputs (the LUT pin
+spread counted twice on every LUT input arc, the LUT cell delay taken
+as the mean of Vivado's two report values); those inputs are not part
+of this patch. The code changes needed to calibrate and to carry the
+calibrated values through are:
+
+- The routed delay of a LUT input after fixup_routing: a LUT input sits
+  on its physical pin, whose site wire the route never reached, so
+  getNetinfoRouteDelay fell back to the placement estimate and the SDF
+  and post-route reports showed an estimate. getArcDelayOverride now
+  returns the route to the physical pin's tile wire plus that pin's
+  permutation pip once fixup_routing has run. No pip is rebound; FASM
+  and routing are unchanged.
+
+- -o system-jitter=NS (default 0.050, Vivado's default system jitter;
+  0 = off; set_system_jitter in the XDC overrides it): a clock
+  uncertainty on every constrained clock with the formula already used
+  for XDC jitter (35 ps between two clocks without input jitter).
+
+- -o arc-dump=FILE: every routed arc with its pips, intrinsic and total
+  delay, taken before fixup_routing (what the timer used); diagnostic.
+
+- Generator: site-pip class SITE_CARRY (used when the cell-timing input
+  has site_pips.SITE_CARRY) for the three stub pips of the carry hop
+  CO3 -> COUT -> CIN, which Vivado times at 0; --lut-pin-delay values
+  down to -20 ps (the permutation pip then has 0 ps). With inputs that
+  do not use them the generated chipdb is byte-identical.
+---
+ himbaechel/uarch/xilinx/clock_tree.cc     | 65 +++++++++++++++++++++++
+ himbaechel/uarch/xilinx/gen/xilinx_gen.py | 18 +++++--
+ himbaechel/uarch/xilinx/xilinx.cc         | 45 +++++++++++++++-
+ himbaechel/uarch/xilinx/xilinx.h          |  2 +
+ 4 files changed, 126 insertions(+), 4 deletions(-)
+
+diff --git a/himbaechel/uarch/xilinx/clock_tree.cc b/himbaechel/uarch/xilinx/clock_tree.cc
+index 332fb8f8..9b298a89 100644
+--- a/himbaechel/uarch/xilinx/clock_tree.cc
++++ b/himbaechel/uarch/xilinx/clock_tree.cc
+@@ -39,6 +39,7 @@
+ // "-o clock-tree=force" uses the xc7vx485t's rates on an uncalibrated die,
+ // for measuring one.
+ 
++#include <cstdlib>
+ #include "log.h"
+ #include "nextpnr.h"
+ #include "xilinx.h"
+@@ -70,6 +71,13 @@ bool XilinxImpl::clock_rates_measured() const
+ 
+ void XilinxImpl::init_clock_tree()
+ {
++
++
++    std::string jitter = ctx->args.options.count("system-jitter")
++                                 ? ctx->args.options.at("system-jitter").as<std::string>()
++                                 : "0.050";
++    if (std::strtod(jitter.c_str(), nullptr) > 0 && !ctx->settings.count(ctx->id("timing/systemJitter")))
++        ctx->settings[ctx->id("timing/systemJitter")] = jitter;
+     std::string mode =
+             ctx->args.options.count("clock-tree") ? ctx->args.options.at("clock-tree").as<std::string>() : "on";
+     const bool mode_is_off = mode == "off";
+@@ -179,8 +187,65 @@ delay_t XilinxImpl::clock_tree_delay(BelId sink) const
+     return clock_tree_delay_at(x, y, is_bram_tile(sink));
+ }
+ 
++
++
++
++
++
++
++bool XilinxImpl::lut_input_route_delay(const NetInfo *net_info, const PortRef &sink, DelayQuad &delay) const
++{
++    if (net_info->wires.empty() || sink.cell == nullptr || net_info->driver.cell == nullptr)
++        return false;
++    const IdString driver_type = net_info->driver.cell->type;
++    if (driver_type == id_PSEUDO_GND || driver_type == id_PSEUDO_VCC)
++        return false;
++    WireId src_wire = ctx->getNetinfoSourceWire(net_info);
++    if (src_wire == WireId())
++        return false;
++    bool found = false;
++    DelayQuad result(std::numeric_limits<delay_t>::max(), std::numeric_limits<delay_t>::lowest());
++    for (auto dst_wire : ctx->getNetinfoSinkWires(net_info, sink)) {
++        if (net_info->wires.count(dst_wire))
++            return false;
++        PipId entry;
++        for (auto pip : ctx->getPipsUphill(dst_wire)) {
++            const bool is_permutation = chip_pip_info(ctx->chip_info, pip).flags == PIP_LUT_PERMUTATION;
++            if (is_permutation && net_info->wires.count(ctx->getPipSrcWire(pip))) {
++                entry = pip;
++                break;
++            }
++        }
++        if (entry == PipId())
++            return false;
++        DelayQuad d = ctx->getPipDelay(entry) + ctx->getWireDelay(dst_wire);
++        WireId cursor = ctx->getPipSrcWire(entry);
++        while (cursor != WireId() && cursor != src_wire) {
++            auto it = net_info->wires.find(cursor);
++            if (it == net_info->wires.end() || it->second.pip == PipId())
++                break;
++            d = d + ctx->getPipDelay(it->second.pip) + ctx->getWireDelay(cursor);
++            cursor = ctx->getPipSrcWire(it->second.pip);
++        }
++        if (cursor != src_wire)
++            return false;
++        d = d + ctx->getWireDelay(src_wire);
++        result.rise.min_delay = std::min(result.rise.min_delay, d.rise.min_delay);
++        result.rise.max_delay = std::max(result.rise.max_delay, d.rise.max_delay);
++        result.fall.min_delay = std::min(result.fall.min_delay, d.fall.min_delay);
++        result.fall.max_delay = std::max(result.fall.max_delay, d.fall.max_delay);
++        found = true;
++    }
++    if (!found)
++        return false;
++    delay = result;
++    return true;
++}
++
+ bool XilinxImpl::getArcDelayOverride(const NetInfo *net_info, const PortRef &sink, DelayQuad &delay) const
+ {
++    if (lut_inputs_fixed && lut_input_route_delay(net_info, sink, delay))
++        return true;
+     if (!ct_enabled)
+         return false;
+     const CellInfo *driver = net_info->driver.cell;
+diff --git a/himbaechel/uarch/xilinx/gen/xilinx_gen.py b/himbaechel/uarch/xilinx/gen/xilinx_gen.py
+index 6a6d89aa..3d5baf07 100644
+--- a/himbaechel/uarch/xilinx/gen/xilinx_gen.py
++++ b/himbaechel/uarch/xilinx/gen/xilinx_gen.py
+@@ -26,7 +26,17 @@ def route_pip_timing(pip, dst_name):
+         return base, int(pip.min_delay()*1000), int(pip.max_delay()*1000)
+     return f"{base}_{cls}", max(0, int(pip.min_delay()*1000) + add[0]), max(0, int(pip.max_delay()*1000) + add[1])
+ 
++def site_carry_class(name):
++
++
++
++    if name in ("CIN", "COUT", "COUTUSED") and "SITE_CARRY" in CELL_CAL.get("site_pips", {}):
++        return "SITE_CARRY"
++    return "SITE_NULL"
++
+ def slice_ff_bypass_class(bel_name, bel_pin):
++    if bel_name == "COUTUSED":
++        return site_carry_class(bel_name)
+     if "SLICE_FF_BYPASS" not in CELL_CAL.get("site_pips", {}):
+         return "SITE_NULL"
+     if bel_name[0] in "ABCD" and bel_name[1:] in ("FFMUX", "5FFMUX") and bel_pin in ("AX", "BX", "CX", "DX"):
+@@ -298,7 +308,8 @@ def import_tiletype(ch: Chip, tile: xilinx_device.Tile):
+             #     #    pip_type=NextpnrPipType.CONST_DRIVER)
+             #     pass
+             add_pip(lookup_site_wire(pin.site_wire()), pin.tile_wire().name(),
+-                pip_class=PipClass.SITE_EXIT, timing="SITE_NULL")
++                pip_class=PipClass.SITE_EXIT,
++                timing=site_carry_class(pn) if s.site_type() in ("SLICEL", "SLICEM") else "SITE_NULL")
+         else:
+             if s.site_type() in ("SLICEL", "SLICEM"):
+                 # Add permuation pseudo-pips for LUT inputs
+@@ -332,7 +343,8 @@ def import_tiletype(ch: Chip, tile: xilinx_device.Tile):
+                     return
+ 
+             add_pip(pin.tile_wire().name(), lookup_site_wire(pin.site_wire()),
+-                pip_class=PipClass.SITE_ENTRANCE, timing="SITE_NULL")
++                pip_class=PipClass.SITE_ENTRANCE,
++                timing=site_carry_class(pn) if s.site_type() in ("SLICEL", "SLICEM") else "SITE_NULL")
+ 
+     # TODO: ground/vcc
+     tile_wire_count = len(tt.wires)
+@@ -696,7 +708,7 @@ def main():
+     ch.timing.set_pip_class("DEFAULT", "SITE_NULL", delay=TimingValue(20))
+     if LUT_PIN_DELAY:
+         for j in range(1, 7):
+-            ch.timing.set_pip_class("DEFAULT", f"LUT_PIN_A{j}", delay=TimingValue(20 + LUT_PIN_DELAY[j - 1]))
++            ch.timing.set_pip_class("DEFAULT", f"LUT_PIN_A{j}", delay=TimingValue(max(0, 20 + LUT_PIN_DELAY[j - 1])))
+     for k, v in sorted(CELL_CAL.get("site_pips", {}).items()):
+         ch.timing.set_pip_class("DEFAULT", k, delay=TimingValue(*v))
+     # Stub bel timings. On virtex7 the LUT comb delay and the FF D/CK->Q
+diff --git a/himbaechel/uarch/xilinx/xilinx.cc b/himbaechel/uarch/xilinx/xilinx.cc
+index a578cb41..a492be86 100644
+--- a/himbaechel/uarch/xilinx/xilinx.cc
++++ b/himbaechel/uarch/xilinx/xilinx.cc
+@@ -74,6 +74,10 @@ po::options_description XilinxImpl::getUArchOptions()
+     po::options_description specific("Xilinx specific options");
+     specific.add_options()("fasm", po::value<std::string>(), "fasm bitstream output file");
+     specific.add_options()("xdc", po::value<std::string>(), "name of constraints file");
++    specific.add_options()("arc-dump", po::value<std::string>(),
++                           "after routing, write every routed net arc with its pips and their delays (ps): "
++                           "'A net driver_cell driver_port sink_cell sink_port total' then one 'P pip intrinsic total' "
++                           "per pip from sink to source; a diagnostic for calibrating the routing delays");
+     specific.add_options()("placement", po::value<std::string>(),
+                            "placement dump (JSON: cell -> tile/site/bel/type) for external LVS");
+     specific.add_options()("delay-matrix", po::value<std::string>(),
+@@ -112,6 +116,10 @@ po::options_description XilinxImpl::getUArchOptions()
+     specific.add_options()("holdbufs", po::value<std::string>(),
+                            "before placing, re-create the reference build's hold-fix feedthrough buffers listed in "
+                            "this file (scripts/routing_dump.py), so -o preplaced / -o prerouted replay them too");
++    specific.add_options()("system-jitter", po::value<std::string>(),
++                           "system jitter in ns for the clock uncertainty of constrained clocks, as Vivado's "
++                           "sqrt(2) * jitter / 2 (default 0.050 = Vivado's default, 35 ps; 0 = none; "
++                           "set_system_jitter in the XDC overrides it)");
+     specific.add_options()("clock-tree", po::value<std::string>(),
+                            "global clock insertion delay model: on (default; dies with measured clock delays only), "
+                            "off, or force (an uncalibrated die takes the xc7vx485t's); see clock_tree.cc");
+@@ -2053,9 +2061,44 @@ void XilinxImpl::postRoute()
+     // Insert feedthrough buffers on hold-violating arcs and reroute, before
+     // routing is finalised and FASM is written.  No-op unless -o hold-fix.
+     fixup_hold();
++    const ArchArgs &args = ctx->args;
++
++    if (args.options.count("arc-dump")) {
++        std::ofstream out(args.options["arc-dump"].as<std::string>());
++        for (auto &net : ctx->nets) {
++            NetInfo *ni = net.second.get();
++            if (ni->driver.cell == nullptr || ni->wires.empty())
++                continue;
++            if (ni->driver.cell->type == id_PSEUDO_GND || ni->driver.cell->type == id_PSEUDO_VCC)
++                continue;
++            WireId src_wire = ctx->getNetinfoSourceWire(ni);
++            for (auto &usr : ni->users) {
++                DelayQuad ovr;
++                const bool overridden = ctx->getArcDelayOverride(ni, usr, ovr);
++                out << "A\t" << ni->name.str(ctx) << "\t" << ni->driver.cell->name.str(ctx) << "\t"
++                    << ni->driver.port.str(ctx) << "\t" << usr.cell->name.str(ctx) << "\t" << usr.port.str(ctx)
++                    << "\t" << ctx->getNetinfoRouteDelay(ni, usr) << "\t" << (overridden ? 1 : 0) << "\t"
++                    << ni->users.entries() << "\n";
++                for (auto dst_wire : ctx->getNetinfoSinkWires(ni, usr)) {
++                    WireId cursor = dst_wire;
++                    out << "S\t" << ctx->nameOfWire(dst_wire) << "\n";
++                    while (cursor != WireId() && cursor != src_wire) {
++                        auto it = ni->wires.find(cursor);
++                        if (it == ni->wires.end() || it->second.pip == PipId())
++                            break;
++                        PipId pip = it->second.pip;
++                        auto pip_tmg = ctx->get_pip_timing(chip_pip_info(ctx->chip_info, pip));
++                        out << "P\t" << ctx->nameOfPip(pip) << "\t" << (pip_tmg ? int(pip_tmg->int_delay.slow_max) : -1)
++                            << "\t" << ctx->getPipDelay(pip).maxDelay() << "\n";
++                        cursor = ctx->getPipSrcWire(pip);
++                    }
++                }
++            }
++        }
++    }
+     fixup_routing();
++    lut_inputs_fixed = true;
+     ctx->assignArchInfo();
+-    const ArchArgs &args = ctx->args;
+     if (args.options.count("fasm")) {
+         write_fasm(args.options["fasm"].as<std::string>());
+     }
+diff --git a/himbaechel/uarch/xilinx/xilinx.h b/himbaechel/uarch/xilinx/xilinx.h
+index c94c31dd..3c6fa963 100644
+--- a/himbaechel/uarch/xilinx/xilinx.h
++++ b/himbaechel/uarch/xilinx/xilinx.h
+@@ -392,6 +392,8 @@ struct XilinxImpl : HimbaechelAPI
+     delay_t clock_tree_delay(BelId sink) const;
+     delay_t predict_clock_tree_delay(BelId src_bel, BelId dst_bel) const;
+     bool getArcDelayOverride(const NetInfo *net_info, const PortRef &sink, DelayQuad &delay) const override;
++    bool lut_input_route_delay(const NetInfo *net_info, const PortRef &sink, DelayQuad &delay) const;
++    bool lut_inputs_fixed = false;
+ 
+ 
+     struct HardblockTiming
+-- 
+2.53.0
+

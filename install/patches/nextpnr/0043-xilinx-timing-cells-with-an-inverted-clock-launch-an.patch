@@ -1,0 +1,192 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Finn Freas <finn.freas@gmail.com>
+Date: Wed, 11 Nov 2026 01:19:20 -0500
+Subject: [PATCH] xilinx: timing: cells with an inverted clock launch and
+ capture on the falling edge
+
+The clock edge of a cell's setup, hold and clock-to-out came from the
+timing arc alone (chipdb or hard-block table), which is the rising edge.
+A cell that inverts its clock pin was therefore timed as a rising-edge
+register: a path between a rising-edge register and it was checked
+against the whole period instead of half of it.
+
+getPortClockingInfo flips the edge (XilinxImpl::clock_pin_is_inverted)
+for
+ - a flip-flop with IS_C_INVERTED (FDRE_1 and the other FD*_1 after
+   packing, an inverter folded into C, or the netlist's attribute);
+ - the write port of a LUT RAM and the shift of an SRL with
+   IS_WCLK_INVERTED (the arcs the chipdb has for them);
+ - a block RAM port with IS_CLKARDCLK_INVERTED / IS_CLKBWRCLK_INVERTED;
+ - a DSP48E1 with IS_CLK_INVERTED (-o hardblock-timing).
+The timing analysis keys a domain by clock net and edge, so setup
+requirements, criticalities, reports and the SDF follow. Hold between
+the two edges of one clock is now checked, against the capture edge half
+a period before the launch edge.
+
+pack_inverters folds an INV in front of a flip-flop's C pin into the
+register (IS_C_INVERTED, or FD*_1 back to FD*), as it does for WCLK and
+the block RAM clocks and as Vivado does; the inverter was left as a LUT
+in the clock path and its output timed as a second rising-edge clock.
+
+A latch with an inverted gate is still timed like a rising-edge
+register; packing says so. The I/O logic cells (IDDR, ODDR, ISERDESE2,
+OSERDESE2) have no timing arcs in this tree. A design without an
+inverted clock pin is timed, placed and routed as before.
+---
+ common/kernel/timing.cc                     |  5 +++
+ himbaechel/uarch/xilinx/hardblock_timing.cc | 35 +++++++++++++++++-
+ himbaechel/uarch/xilinx/pack.cc             | 40 +++++++++++++++++++--
+ himbaechel/uarch/xilinx/xilinx.h            |  1 +
+ 4 files changed, 77 insertions(+), 4 deletions(-)
+
+diff --git a/common/kernel/timing.cc b/common/kernel/timing.cc
+index 510712be..e910bb5c 100644
+--- a/common/kernel/timing.cc
++++ b/common/kernel/timing.cc
+@@ -1781,6 +1781,11 @@ void TimingAnalyser::assign_pair_exceptions()
+         const bool one_clock = launch.clock == capture.clock && launch.edge == capture.edge;
+         if (one_clock) {
+             dp.has_hold_relationship = true;
++        } else if (launch.clock == capture.clock && lc != nullptr) {
++
++
++            dp.hold_relationship = -(launch.edge == RISING_EDGE ? lc->low.minDelay() : lc->high.minDelay());
++            dp.has_hold_relationship = true;
+         } else {
+             delay_t relationship;
+             if (clock_hold_relationship(ctx, launch.clock, launch.edge, capture.clock, capture.edge, relationship)) {
+diff --git a/himbaechel/uarch/xilinx/hardblock_timing.cc b/himbaechel/uarch/xilinx/hardblock_timing.cc
+index 78eecb89..41c8d811 100644
+--- a/himbaechel/uarch/xilinx/hardblock_timing.cc
++++ b/himbaechel/uarch/xilinx/hardblock_timing.cc
+@@ -196,6 +196,37 @@ bool XilinxImpl::getCellDelay(const CellInfo *cell, IdString fromPort, IdString
+     return true;
+ }
+ 
++
++
++
++
++
++
++
++
++bool XilinxImpl::clock_pin_is_inverted(const CellInfo *cell, IdString clock_port) const
++{
++    if (cell->type == id_SLICE_FFX)
++        return !cell->attrs.count(id_X_FF_AS_LATCH) && int_or_default(cell->params, id_IS_C_INVERTED, 0) == 1;
++    if (cell->type == id_SLICE_LUTX)
++        return bool_or_default(cell->params, id_IS_WCLK_INVERTED, false);
++    const char *param = nullptr;
++    if (cell->type.in(id_RAMB18E1_RAMB18E1, id_RAMB36E1_RAMB36E1)) {
++        const std::string &clk = clock_port.str(ctx);
++        if (clk.compare(0, 9, "CLKARDCLK") == 0)
++            param = "IS_CLKARDCLK_INVERTED";
++        else if (clk.compare(0, 9, "CLKBWRCLK") == 0)
++            param = "IS_CLKBWRCLK_INVERTED";
++    } else if (cell->type == id_DSP48E1_DSP48E1)
++        param = "IS_CLK_INVERTED";
++    if (param == nullptr)
++        return false;
++    for (auto &p : cell->params)
++        if (p.first.str(ctx) == param)
++            return bool_or_default(cell->params, p.first, false);
++    return false;
++}
++
+ TimingPortClass XilinxImpl::getPortTimingClass(const CellInfo *cell, IdString port, int &clockInfoCount) const
+ {
+     const HardblockTiming *t = hardblock_timing_of(cell);
+@@ -226,12 +257,14 @@ TimingClockingInfo XilinxImpl::getPortClockingInfo(const CellInfo *cell, IdStrin
+         TimingClockingInfo info = ctx->get_port_clocking_info_default(cell, port, index);
+         if (hardblock_timing_on && cell->type == id_RAMB36E1_RAMB36E1 && !cell->ports.count(info.clock_port))
+             info.clock_port = ramb36_clock_half(cell, port, info.clock_port);
++        if (clock_pin_is_inverted(cell, info.clock_port))
++            info.edge = info.edge == RISING_EDGE ? FALLING_EDGE : RISING_EDGE;
+         return info;
+     }
+     TimingClockingInfo info;
+     IdString bus = hardblock_bus(port);
+     info.clock_port = id_CLK;
+-    info.edge = RISING_EDGE;
++    info.edge = clock_pin_is_inverted(cell, id_CLK) ? FALLING_EDGE : RISING_EDGE;
+     auto s = t->setup.find(bus);
+     if (s != t->setup.end()) {
+         info.setup = s->second;
+diff --git a/himbaechel/uarch/xilinx/pack.cc b/himbaechel/uarch/xilinx/pack.cc
+index 1e9141c9..815472f8 100644
+--- a/himbaechel/uarch/xilinx/pack.cc
++++ b/himbaechel/uarch/xilinx/pack.cc
+@@ -1617,17 +1617,38 @@ void XilinxPacker::pack_inverters()
+     // Rewrite inverted clocks
+     for (auto &cell : ctx->cells) {
+         CellInfo *ci = cell.second.get();
++
++
++
++        const bool is_a_flipflop =
++                ci->type.in(id_FDRE, id_FDSE, id_FDCE, id_FDPE, id_FDRE_1, id_FDSE_1, id_FDCE_1, id_FDPE_1);
+         for (auto &port : ci->ports) {
+-            if (!port.first.in(id_WCLK, id_CLKARDCLK, id_CLKBWRCLK))
++            const bool is_a_flipflop_clock = is_a_flipflop && port.first == id_C;
++            if (!port.first.in(id_WCLK, id_CLKARDCLK, id_CLKBWRCLK) && !is_a_flipflop_clock)
+                 continue;
+             NetInfo *net = port.second.net;
+             if (!net || !net->driver.cell || net->driver.cell->type != id_INV)
+                 continue;
+             CellInfo *inv = net->driver.cell;
+-            bool already_inverted = bool_or_default(ci->params, ctx->idf("IS_%s_INVERTED", port.first.c_str(ctx)), false);
++            if (inv->getPort(id_I) == nullptr)
++                continue;
+             ci->disconnectPort(port.first);
+             ci->connectPort(port.first, inv->getPort(id_I));
+-            ci->params[ctx->idf("IS_%s_INVERTED", port.first.c_str(ctx))] = Property(already_inverted ? 0 : 1);
++            const bool is_a_falling_edge_type = ci->type.in(id_FDRE_1, id_FDSE_1, id_FDCE_1, id_FDPE_1);
++            if (is_a_flipflop_clock && is_a_falling_edge_type) {
++
++                ci->type = ci->type == id_FDRE_1   ? id_FDRE
++                           : ci->type == id_FDSE_1 ? id_FDSE
++                           : ci->type == id_FDCE_1 ? id_FDCE
++                                                   : id_FDPE;
++            } else if (is_a_flipflop_clock) {
++                const bool already_inverted = int_or_default(ci->params, id_IS_C_INVERTED, 0) == 1;
++                ci->params[id_IS_C_INVERTED] = Property(already_inverted ? 0 : 1);
++            } else {
++                bool already_inverted =
++                        bool_or_default(ci->params, ctx->idf("IS_%s_INVERTED", port.first.c_str(ctx)), false);
++                ci->params[ctx->idf("IS_%s_INVERTED", port.first.c_str(ctx))] = Property(already_inverted ? 0 : 1);
++            }
+             const bool first_fold_of_this_inverter = seen_invs.insert(inv->name).second;
+             if (first_fold_of_this_inverter)
+                 folded_invs.push_back(inv);
+@@ -1795,5 +1816,18 @@ void XilinxImpl::pack()
+             packer.constrain_regional_clock_sinks(ci);
+     }
+     apply_xdc_path_exceptions();
++
++
++    int inverted_latches = 0;
++    for (auto &cell : ctx->cells) {
++        const CellInfo *ci = cell.second.get();
++        if (ci->type == id_SLICE_FFX && ci->attrs.count(id_X_FF_AS_LATCH) &&
++            int_or_default(ci->params, id_IS_C_INVERTED, 0) == 1)
++            inverted_latches++;
++    }
++    if (inverted_latches > 0)
++        log_warning("%d latch(es) with an inverted gate are timed like rising-edge registers on their gate net: a "
++                    "latch's gate polarity and transparency are not modelled\n",
++                    inverted_latches);
+ }
+ NEXTPNR_NAMESPACE_END
+diff --git a/himbaechel/uarch/xilinx/xilinx.h b/himbaechel/uarch/xilinx/xilinx.h
+index ff413c06..c94c31dd 100644
+--- a/himbaechel/uarch/xilinx/xilinx.h
++++ b/himbaechel/uarch/xilinx/xilinx.h
+@@ -409,6 +409,7 @@ struct XilinxImpl : HimbaechelAPI
+     bool getCellDelay(const CellInfo *cell, IdString fromPort, IdString toPort, DelayQuad &delay) const override;
+     TimingPortClass getPortTimingClass(const CellInfo *cell, IdString port, int &clockInfoCount) const override;
+     TimingClockingInfo getPortClockingInfo(const CellInfo *cell, IdString port, int index) const override;
++    bool clock_pin_is_inverted(const CellInfo *cell, IdString clock_port) const;
+ 
+     // Block RAMs placed by read-mux group, then everything else around them;
+     // see bram_place.cc
