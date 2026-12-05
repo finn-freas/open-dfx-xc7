@@ -20,7 +20,6 @@ xilinx: -o reroute-outmux-delay=PS (default 40), extra delay the pass charges
 the xOUTMUX.O6 site pip on top of the chipdb; router2/outmuxMain=1 charges it
 in the main routing too (experiment, off).  --router2-opt KEY=VALUE sets any
 router2 setting.
-
 ---
  common/kernel/command.cc          |  10 +
  common/kernel/context.h           |   9 +

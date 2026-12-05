@@ -512,6 +512,151 @@ pad_design("x_pad_b",
            {"34": 0.675, "14": 0.6})
 
 
+def thru_rtl(name):
+    a, a_last = chain("s", 2, 16, "a")
+    b, b_last = chain("m", 2, 16, "b")
+    c, c_last = chain("n", 2, 16, "c")
+    return f"""
+module {name} (input wire clk, input wire [3:0] sw, output wire [3:0] led);
+    reg [15:0] s = 16'd0;
+    reg [15:0] p = 16'd0;
+    always @(posedge clk) begin
+        s <= s + {{12'd0, sw}} + 16'd1;
+        p <= p + 16'd3;
+    end
+{a}
+    wire [15:0] m;
+    genvar gm;
+    generate for (gm = 0; gm < 16; gm = gm + 1) begin : buf_m
+        LUT1 #(.INIT(2'b10)) u (.I0({a_last}[gm]), .O(m[gm]));
+    end endgenerate
+{b}
+    wire [15:0] bp = {b_last} + p;
+    wire [15:0] n;
+    genvar gn;
+    generate for (gn = 0; gn < 16; gn = gn + 1) begin : buf_n
+        LUT1 #(.INIT(2'b10)) u (.I0(bp[gn]), .O(n[gn]));
+    end endgenerate
+{c}
+    reg [15:0] dq = 16'd0;
+    always @(posedge clk) dq <= {c_last};
+    assign led = dq[15:12];
+endmodule
+"""
+
+
+THRU_M = "[get_nets {m[*]}]"
+THRU_N = "[get_nets {n[*]}]"
+for nm, extra in [
+    ("x_thru_none", ""),
+    ("x_thru_fp", f"set_false_path -through {THRU_M} -through {THRU_N}"),
+    ("x_thru_rev", f"set_false_path -through {THRU_N} -through {THRU_M}"),
+    ("x_thru_mcp", f"set_multicycle_path 2 -setup -through {THRU_M} -through {THRU_N}\n"
+                   f"set_multicycle_path 1 -hold -end -through {THRU_M} -through {THRU_N}"),
+    ("x_thru_max", f"set_max_delay 8.000 -from [get_cells {{s_reg[*]}}] -through {THRU_M} -through {THRU_N} "
+                   "-to [get_cells {dq_reg[*]}]"),
+    ("x_thru_min", f"set_min_delay 9.000 -through {THRU_M} -through {THRU_N}"),
+    ("x_thru_q", f"set_false_path -through [get_pins {{s_reg[*]/Q}}] -through {THRU_N}"),
+    ("x_thru_three", "set_false_path -through [get_nets {s[*]}] -through " + THRU_M + " -through " + THRU_N),
+]:
+    design(nm, thru_rtl(nm), MCP_XDC + ("\n" + extra if extra else ""))
+
+
+def cap_rtl(name, stages=9):
+    return f"""
+module {name} (input wire clk, input wire [3:0] sw, output wire [3:0] led);
+    reg [{stages - 1}:0] sel = {stages}'d0;
+    reg r = 1'b0, q = 1'b0;
+    wire [{stages}:0] x;
+    wire [{stages - 1}:0] b;
+    assign x[0] = r;
+    genvar g;
+    generate for (g = 0; g < {stages}; g = g + 1) begin : st
+        LUT1 #(.INIT(2'b10)) u (.I0(x[g]), .O(b[g]));
+        assign x[g + 1] = sel[g] ? b[g] : x[g];
+    end endgenerate
+    always @(posedge clk) begin
+        sel <= {{sel[{stages - 2}:0], sw[0]}};
+        r <= sw[1];
+        q <= x[{stages}];
+    end
+    assign led = {{4{{q}}}};
+endmodule
+"""
+
+
+design("x_thru_cap", cap_rtl("x_thru_cap"), MCP_XDC + "\n" + "\n".join(
+    f"set_max_delay 50.000 -through [get_nets {{b[{i}]}}]" for i in range(9)))
+
+
+def port_rtl(name):
+    return f"""
+module {name} (input wire clk, input wire [3:0] sw, output wire [3:0] led, output wire [1:0] y);
+    reg [3:0] r = 4'd0, o = 4'd0;
+    always @(posedge clk) begin
+        r <= sw[3] ? 4'd0 : {{1'b0, sw[2:0]}};
+        o <= r + 4'd5;
+    end
+    assign led = o;
+    assign y = sw[1:0] ^ 2'b01;
+endmodule
+"""
+
+
+PORT_XDC = "\n".join([clk_xdc(10.0), SW_XDC, LED_XDC, pins("y", CONFIG["ja"][:2]),
+                      "set_input_delay -clock clk 2.000 [get_ports {sw[*]}]",
+                      "set_output_delay -clock clk 2.000 [get_ports {led[*] y[*]}]"])
+design("x_port_min", port_rtl("x_port_min"), "\n".join([PORT_XDC,
+    "set_min_delay 0.500 -from [get_ports {sw[3]}]",
+    "set_min_delay 1.000 -to [get_ports {led[1]}]",
+    "set_multicycle_path 2 -setup -to [get_ports {led[0]}]",
+    "set_false_path -from [get_ports {sw[1]}] -to [get_ports {y[1]}]",
+    "set_max_delay 3.000 -from [get_ports {sw[2]}] -to [get_cells {r_reg[2]}]",
+    "set_max_delay 5.000 -from [get_ports {sw[0]}] -to [get_ports {y[0]}]"]))
+
+
+def ck2_rtl(name):
+    a, a_last = chain("a", 2, 16, "ta")
+    b, b_last = chain("b", 2, 16, "tb")
+    return f"""
+module {name} (input wire clk, input wire [3:0] sw, output wire [3:0] led);
+    wire clk_ibuf, fb, c1_mmcm, c2_mmcm, c1, c2;
+    IBUF u_ibuf (.I(clk), .O(clk_ibuf));
+    MMCME2_BASE #(.CLKIN1_PERIOD(10.0), .CLKFBOUT_MULT_F(10.0), .DIVCLK_DIVIDE(1),
+                  .CLKOUT0_DIVIDE_F(10.0), .CLKOUT1_DIVIDE(5))
+        u_mmcm (.CLKIN1(clk_ibuf), .CLKFBIN(fb), .CLKFBOUT(fb), .CLKOUT0(c1_mmcm), .CLKOUT1(c2_mmcm),
+                .RST(1'b0), .PWRDWN(1'b0), .LOCKED());
+    BUFG u_bg1 (.I(c1_mmcm), .O(c1));
+    BUFG u_bg2 (.I(c2_mmcm), .O(c2));
+    reg [15:0] a = 16'd0;
+    always @(posedge c1) a <= a + {{12'd0, sw}} + 16'd1;
+{a}
+    reg [15:0] bq = 16'd0;
+    always @(posedge c2) bq <= {a_last};
+    reg [15:0] b = 16'd0;
+    always @(posedge c2) b <= b + bq;
+{b}
+    reg [15:0] aq = 16'd0;
+    always @(posedge c1) aq <= {b_last};
+    assign led = aq[15:12];
+endmodule
+"""
+
+
+CK2_XDC = "\n".join([clk_xdc(10.0), SW_XDC, LED_XDC])
+AB = "-from [get_clocks c1_mmcm] -to [get_clocks c2_mmcm]"
+BA = "-from [get_clocks c2_mmcm] -to [get_clocks c1_mmcm]"
+for nm, extra in [
+    ("x_mcp_xnone", ""),
+    ("x_mcp_start", f"set_multicycle_path 2 -setup -start {AB}\nset_multicycle_path 2 -setup -start {BA}"),
+    ("x_mcp_end", f"set_multicycle_path 2 -setup -end {AB}\nset_multicycle_path 2 -setup -end {BA}"),
+]:
+    design(nm, ck2_rtl(nm), CK2_XDC + ("\n" + extra if extra else ""))
+design("x_mcp_start1", mcp_rtl("x_mcp_start1"), MCP_XDC + "\n"
+       "set_multicycle_path 2 -setup -start -from [get_cells {s_reg[*]}] -to [get_cells {dq_reg[*]}]\n"
+       "set_multicycle_path 1 -hold -start -from [get_cells {s_reg[*]}] -to [get_cells {dq_reg[*]}]")
+
+
 def main():
     ap = argparse.ArgumentParser(description="write the XDC coverage test designs into designs/xdc/<name>/")
     ap.add_argument("names", nargs="*")

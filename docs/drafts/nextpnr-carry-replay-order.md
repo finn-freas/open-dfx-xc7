@@ -19,7 +19,7 @@ ERROR: attempting to reserve sink input path wire 'X42Y8/SLICE_X0Y0.D6LUT_O6' fo
 ```
 
 (rv_pp `add_n`; the first version of this patch numbered copies per source only, and the error remained with
-`$S_DUP1`; the failing build directories were replaced by the passing ones, so the line is quoted from the session.)
+`$S_DUP1`; the failing build directories were replaced by the passing ones, so the line is quoted from the original run.)
 The anchor-shell flows did not hit it in their builds.
 
 ## Change

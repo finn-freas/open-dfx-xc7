@@ -61,7 +61,7 @@ hence 495. 49 of the 622 tests contain no module at all (44 class-only tests in 
 in chapter-22): Vivado stops with "Top module not set" (rc 1; counted as a pass for the 13 should-fail ones among them), the yosys
 flows elaborate an empty design. Without those 49: built-in 281/573, yosys-slang 541/573, Vivado 482/573.
 Re-run 2026-11-15 on the same toolchain: built-in and yosys-slang counts unchanged test for test (scr1 with
-yosys-slang: timeout at 3600 s instead of the assertion); docs/wip/sv-frontend.md has the `ofx build` auto column and
+yosys-slang: timeout at 3600 s instead of the assertion); the `ofx build` auto column and
 the lists of tests one tool reads and the other does not.
 
 ### What the built-in parser fails on (330 tests; first error per test, grouped)

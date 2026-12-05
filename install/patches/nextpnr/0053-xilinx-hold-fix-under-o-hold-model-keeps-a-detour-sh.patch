@@ -19,8 +19,7 @@ placement, routing, FASM and the timing reports are those of 0052, and without -
   total line; the existing lines are unchanged. With HOLDFIX_VERBOSE set, every detour decision of the model path is
   logged (levels, the old branch, the first binding collision).
 
-No chipdb change. Source: build/holdz/nextpnr branch holdz 606f76e8..69bdf404 on 6acdf84b, squashed
-(docs/wip/release-0053.md).
+No chipdb change. Source: build/holdz/nextpnr branch holdz 606f76e8..69bdf404 on 6acdf84b, squashed.
 ---
  himbaechel/uarch/xilinx/hold_fix.cc | 309 +++++++++++++++++++++-------
  1 file changed, 236 insertions(+), 73 deletions(-)

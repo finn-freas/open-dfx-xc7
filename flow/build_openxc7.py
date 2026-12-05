@@ -13,6 +13,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import device
 import dm_cache
+import keepbest
 
 CONFIG = {
     "root": Path(__file__).resolve().parent.parent,
@@ -126,17 +127,60 @@ def seed_score(log):
     return min(f / t for f, t in clocks.values()), {c: f for c, (f, _) in clocks.items()}
 
 
+def keep_best_finish(res, out, names, show):
+    """--keep-best-seeds: rank every seed that wrote its outputs (also one that missed timing) with flow/keepbest.py,
+    install the winner's nextpnr outputs in out, write out/keep_best.json. A winner that failed nextpnr (misses its
+    clocks, hold violations) leaves nextpnr.rc non-zero and ends the build as a single failed seed does."""
+    variants = []
+    for s, done, score, clk, rc in res:
+        d = out / "seeds" / f"s{s}"
+        log = d / names[3]
+        text = log.read_text(errors="ignore") if log.exists() else ""
+        sc, fm, met, hold = keepbest.parse_log(text)
+        ok = (d / names[1]).exists() and keepbest.log_finished(log) and (sc is not None or rc == 0)
+        variants.append({"name": f"s{s}", "seed": s, "ok": ok, "met": met or (sc is None and rc == 0), "score": sc,
+                         "fmax_mhz": fm or None, "hold_violations": hold, "rc": rc, "dir": f"seeds/s{s}",
+                         "status": keepbest.status(text, rc)})
+    order = keepbest.rank(variants)
+    if not order:
+        keepbest.write_report(out / "keep_best.json", variants, None)
+        for r in res:
+            print(f"        seed {r[0]}: {show(r)}")
+        crossing_warnings(out / "seeds" / f"s{res[0][0]}" / names[3])
+        sys.exit(f"nextpnr failed for every seed, see {out / 'seeds'}/s*/nextpnr.log and {out / 'keep_best.json'}")
+    w = order[0]
+    keepbest.write_report(out / "keep_best.json", variants, {"name": w["name"], "seed": w["seed"]})
+    for v in variants:
+        print(f"        seed {v['seed']}: " + (", ".join(f"{c} {f:.2f} MHz" for c, f in (v["fmax_mhz"] or {}).items())
+              or "no clock report") + f", rc {v['rc']}, hold {v['hold_violations']}"
+              + ("  (disqualified: hold)" if v["dq"] else "") + ("  <- kept" if v is w else ""))
+    src = out / w["dir"]
+    for n in names:
+        shutil.copyfile(src / n, out / n)
+    (out / CONFIG["rc_file"]).write_text(f"{w['rc']}\n")
+    for v in variants:
+        if v is not w and (out / v["dir"]).exists():
+            for p in (out / v["dir"]).iterdir():
+                if p.name.endswith(CONFIG["drop"]):
+                    p.unlink()
+    if w["rc"] != 0:
+        crossing_warnings(out / names[3])
+        sys.exit(f"nextpnr failed for the best seed {w['seed']} (rc {w['rc']}), see {out / names[3]}")
+
+
 def best_of_seeds(a, npnr, js, xdc, top, out, extra, dm_key, dry):
     """Place and route seeds a.seed .. a.seed+a.seeds-1 in parallel (out/seeds/s<N>), keep the one with the best
     worst-clock routed Fmax / target, and copy its nextpnr outputs into out. Measured on the exact placement import
     (Vivado routes our placement): best of 3 +2.8 % mean Fmax over rv_soc/bram/rv_big/rv_mul, best of 4 +3.7 %.
     With a.seeds_auto, a.seed runs alone first and the other seeds only run when it misses timing or fails."""
-    seeds = list(range(a.seed, a.seed + a.seeds))
+    seeds = list(a.keep_best_seeds) if a.keep_best_seeds else list(range(a.seed, a.seed + a.seeds))
     batches = [seeds[:1], seeds[1:]] if a.seeds_auto else [seeds]
     names = (f"{top}_routed.json", f"{top}.fasm", "report.json", "nextpnr.log")
 
     def one(s):
         d = out / "seeds" / f"s{s}"
+        if a.keep_best_seeds:
+            shutil.rmtree(d, ignore_errors=True)
         d.mkdir(parents=True, exist_ok=True)
         ex = list(extra)
         dm = dm_cache.prepare(dm_key, d)
@@ -188,6 +232,9 @@ def best_of_seeds(a, npnr, js, xdc, top, out, extra, dm_key, dry):
         with ThreadPoolExecutor(max_workers=max(1, min(CONFIG["seed_jobs"], len(batch)))) as ex:
             res += list(ex.map(one, batch))
     if dry:
+        return
+    if a.keep_best_seeds:
+        keep_best_finish(res, out, names, show)
         return
     ok = [r for r in res if r[1]]
     if not ok:
@@ -422,13 +469,15 @@ def main():
     ap.add_argument("--seed", type=int, default=CONFIG["seed"])
     ap.add_argument("--seeds", type=int, default=1, help="place and route this many seeds (--seed upwards) in "
                     "parallel and keep the one with the best routed Fmax")
+    ap.add_argument("--keep-best-seeds", type=lambda x: [int(t) for t in x.split(",")],
+                    help="comma list of seeds: place and route all of them, rank them with flow/keepbest.py (also "
+                         "seeds that miss timing), install the best and write keep_best.json")
     ap.add_argument("--seeds-auto", action="store_true", help="with --seeds N: run --seed alone first, and the "
                     "other N-1 seeds only if it misses timing (or fails)")
     ap.add_argument("--rtl", nargs="+", help="source files relative to the design dir (default: all .v/.sv)")
     ap.add_argument("--rtl-root", help="run yosys in this directory and give it the source files relative to it: "
                                        "yosys names cells after the source file name, and ABC's mapping follows "
-                                       "those names, so the netlist then does not depend on where the sources live "
-                                       "(docs/wip/bench-vs-product.md)")
+                                       "those names, so the netlist then does not depend on where the sources live")
     ap.add_argument("--name", help="build name (default: <part>_s<seed>)")
     ap.add_argument("--opt", action="append", default=[], help="extra nextpnr -o option, e.g. preplaced=FILE")
     ap.add_argument("--stop-after", choices=["yosys"], help="stop after this stage")
@@ -451,6 +500,8 @@ def main():
     ap.add_argument("--run", action="store_true")
     a = ap.parse_args()
     dry = CONFIG["dry_run"] and not a.run
+    if a.keep_best_seeds:
+        a.seeds, a.seeds_auto = len(a.keep_best_seeds), False
     family = a.family or (CONFIG["family"] if a.part == CONFIG["part"] else device.resolve(a.part)["family"])
     src = ROOT / "designs" / a.design
     top = a.top or a.design

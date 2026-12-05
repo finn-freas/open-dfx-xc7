@@ -1,6 +1,6 @@
 # DRAFT issue (not posted): ICAPE2 instances set 3 CFG_CENTER_MID bits that prjxray-db does not document
 
-Target repo: openXC7/prjxray-db, or f4pga/prjxray-db; possibly openXC7/nextpnr-xilinx as well. Posting needs the user's approval.
+Target repo: openXC7/prjxray-db, or f4pga/prjxray-db; possibly openXC7/nextpnr-xilinx as well.
 
 ## Observation
 - Part: xc7a35tcsg324-1 (fabric xc7a50t). prjxray-db revision a8b09269.

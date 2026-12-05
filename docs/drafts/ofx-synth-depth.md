@@ -1,8 +1,7 @@
-# ofx-synth-depth (draft; applied 2026-11-11 as `[build] synth_depth`, default "auto": docs/ofx.md, docs/wip/synth-depth-adopt.md)
+# ofx-synth-depth (draft; applied 2026-11-11 as `[build] synth_depth`, default "auto": docs/ofx.md)
 
 `[build] synth_depth = true` (default false): LUT mapping for depth instead of the stock `synth_xilinx` map_luts step.
-It is the recipe `syn2` of `flow/synth_depth.py` (= the `x1_cal_syn2` preset of docs/wip/synthesis.md); evidence and
-verdicts in docs/wip/synthesis-depth.md.
+It is the recipe `syn2` of `flow/synth_depth.py` (= the `x1_cal_syn2` preset).
 
 ## What the option does
 The synthesis script runs `synth_xilinx` up to `map_luts`, then:
@@ -19,11 +18,11 @@ Then `synth_xilinx -run finalize:` as before. Flip-flops, carry chains, memories
 | rv_mul (`dsp_pipeline` on both sides) | +4.6 / +12.1 / +10.2 | +9.0 |
 | bram | -0.3 / -1.4 / +4.0 | +0.7 |
 | rv_big without `dsp_pipeline` | +18.7 / -13.8 / -19.0 | -4.7 (the unpipelined 4-DSP multiplier, 7.7 ns of logic) |
-| rv_big with `dsp_pipeline` on both sides (`dq_syn2` against `dq`) | +16.4 / (queued) / +4.9 | +10.7 (2 of 3 seeds) |
+| rv_big with `dsp_pipeline` on both sides (`dq_syn2` against `dq`) | +16.4 / (not run) / +4.9 | +10.7 (2 of 3 seeds) |
 
 So the option is for use together with `dsp_pipeline = true` on designs with a multi-DSP multiplier.
 Area (LUT cells against the default): rv_soc +3.1 %, rv_mul +0.4 %, rv_big -0.1 % (with dsp_pipeline), bram -1.0 %, hft_tick -3.8 %; aes
-+29 % (docs/wip/synthesis-area.md): the preset is not an area recipe. FF, memories and DSP unchanged; CARRY4 0 to -5 cells.
++29 %: the preset is not an area recipe. FF, memories and DSP unchanged; CARRY4 0 to -5 cells.
 Function: firmware lockstep simulation on rv_soc / rv_mul / rv_big (also with `dsp_pipeline`), sequential equivalence
 proof on bram; the QoR-suite designs have no testbench and are unverified with this preset.
 

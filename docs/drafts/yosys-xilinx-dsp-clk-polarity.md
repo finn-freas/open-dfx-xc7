@@ -7,10 +7,10 @@ build/src/yosys-dspclk (branch dspclk), two commits, two patch files:
 - `docs/drafts/yosys-xilinx-dsp-preadd-reg.patch` (+18/-1 in xilinx_dsp.pmg): a second xilinx_dsp bug found on the
   same reproducer (below). Independent of the first (applies alone or on top).
 Test: `docs/drafts/yosys-xilinx-dsp-clk-polarity/` (run_test.sh, noop.sh, dsp_clkpol.v, testbenches, mk_sim_lib.py,
-build_plugin.sh). Nothing installed; the installed yosys was not rebuilt. Agent note: docs/wip/lutram-arcs.md.
+build_plugin.sh). Nothing installed; the installed yosys was not rebuilt.
 
 ## Problem 1: a register absorbed into a DSP48E1 changes its clock edge
-Found by the xdc5 agent (docs/wip/xdc5.md, designs/xdc/x_neg_dsp): without its `(* keep *)` attributes, the
+Found in the xdc5 work (designs/xdc/x_neg_dsp): without its `(* keep *)` attributes, the
 rising-edge register `a` in front of a DSP48E1 instantiated with `IS_CLK_INVERTED=1` ends up inside the DSP (ADREG,
 BREG); the DSP captures on the falling edge, so the register now does too.
 
@@ -95,7 +95,7 @@ qor_rv_big (4 DSP48E1) and dsp_clkpol at inv=0 (`NOOP PASS`); no design of the b
   that register's init to x (xilinx_dsp.cc, lambda `f`: the init of the absorbed Q bits becomes Sx). The netlist then
   simulates with x where the RTL has 0 (seen on x_neg_dsp inv=0 with change 2: FDRE `INIT(1'hx)`). In hardware it is
   harmless: absorption requires init 0/x, and nextpnr configures an undefined FDRE/FDCE INIT as 0 (fasm.cc).
-- Falling-edge block RAM read (the xdc5 agent's third finding, "yosys does not infer a block RAM for a falling-edge
+- Falling-edge block RAM read (the third finding of the xdc5 work, "yosys does not infer a block RAM for a falling-edge
   read"): not reproduced in that form with this yosys. A 1024x18 RAM with a falling-edge read (rising or falling
   write) and a 2048x9 initialised ROM with a falling-edge read both map to RAMB18E1 (build/lram/dsp/negbram/), but
   the falling edge is made with an `INV` cell in the clock path (BUFG -> INV -> CLKARDCLK), i.e. a LUT on the clock,

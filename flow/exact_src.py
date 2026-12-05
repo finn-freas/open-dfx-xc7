@@ -7,7 +7,7 @@ which imposes only cells of the yosys netlist.
   exact_src.py DESIGN VARIANT SEED [--period 5] [--run]   ->  designs/exact/<design>_p<ns>_<variant>_s<seed>_exact
 then: RTE_OUT=.../build/exact RTE_ROUTE_DUMP=0 SRC=... flow/rte_dump_vivado.sh --run NAME
 
-Import mode (docs/wip/exact-import-fix.md "xr as the default (2026-11-15)"), written into the source as flags that
+Import mode, written into the source as flags that
 vivado/build_rte.tcl reads; --mode, else EXACT_MODE in the environment, else xr:
   xr   (default) xf + the LUT-RAM macros of macros_lr.txt + verify_all.txt (= flow/exact_lr.py): xf.flag, lr.flag
   xf   place-order fix only (= flow/exact_xf.sh): xf.flag

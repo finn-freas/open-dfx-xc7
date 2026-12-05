@@ -1,6 +1,6 @@
-"""Lockstep simulation of rv_mul / rv_big with a firmware that MULTIPLIES (docs/wip/dsp-pipeline-default.md).
+"""Lockstep simulation of rv_mul / rv_big with a firmware that MULTIPLIES.
 
-The bench firmware (build/qor/src/<d>_p5/main.hex, used by flow/qor_area_sim.sh and flow/retime_check.py --sim) has
+The bench firmware (build/qor/src/<d>_p5/main.hex, used by flow/qor_area_sim.sh and the retime check script --sim) has
 no RV32M instruction: it never reaches picorv32's fast multiplier, so its lockstep runs say nothing about the DSP48E1s.
 This bench swaps in a hand-assembled firmware (no RISC-V toolchain needed) that runs MUL, MULH, MULHSU and MULHU on
 corner operands (0x80000000, 0xffffffff, 0, 1, 0x7fffffff) and then on two xorshift32 streams, and writes every

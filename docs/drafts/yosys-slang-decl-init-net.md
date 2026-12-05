@@ -22,8 +22,7 @@ diagnostic a warning when it comes from a declaration initializer. Initial proce
 - Reproducer below: shipped 3e15213 and release 2026-11-09 (2cfcfbe, built here): error; patched: one warning,
   `unused` driven by x.
 - ibex_top (unmodified, 63 files): reads and synthesizes through `ofx build`'s release synthesis in 65 s; RTL
-  (Verilator) vs netlist (Icarus) random lockstep 19936 cycles, 0 mismatches, negative control detected
-  (docs/wip/sv-frontend.md).
+  (Verilator) vs netlist (Icarus) random lockstep 19936 cycles, 0 mismatches, negative control detected.
 - sv-tests with the patched plugin: no test changes result against the shipped plugin (607 chapter tests with both
   flag sets, 14 core tests without scr1 with the ofx fallback flags).
 

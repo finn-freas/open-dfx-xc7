@@ -29,7 +29,7 @@ fixup_placement. Off unless given; skipped under -o preplaced/prerouted.
 
 ## No-op
 Option absent: returns at once. sa_v1 with tu 1.0 and no option: `.frames` identical to place_v17 and place_v15 on
-rv_soc seeds 1-3 (flow/place_bench_sa.py --noop).
+rv_soc seeds 1-3 (the SA benchmark script --noop).
 
 ## Results
-docs/wip/placement-sa.md (Vivado timer, exact import via flow/exact_src.py + flow/sa_xqueue.sh).
+(Vivado timer, exact import via flow/exact_src.py + the SA queue script).

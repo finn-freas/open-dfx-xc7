@@ -4,7 +4,7 @@ Date: 2026-11-06. No hardware was used. Every number below comes from a run whos
 
 ## What was run
 
-- **Test designs:** `flow/xdc_designs.py` writes 34 small designs to `designs/xdc/<name>/`, each one `.v` and one `.xdc`. Both flows get the same RTL and the same XDC.
+- **Test designs:** `flow/xdc_designs.py` writes the small designs (34 at the first audit, 13 more with xdc5b) to `designs/xdc/<name>/`, each one `.v` and one `.xdc`. Both flows get the same RTL and the same XDC.
 - **Open flow:** `flow/xdc_audit.py` (CONFIG block, DRY_RUN, `--run`) runs yosys, then nextpnr through `ofx/npwait.sh`, then fasm2frames and xc7frames2bit. It uses `--timing-allow-fail`, so failing timing still gives a full report.
   - `base` is `build/nextpnr-build/router` (router-region stack e62fafd1; its XDC reader is upstream ce3f7c18 plus pblocks).
   - `xdc` is the same stack plus `docs/drafts/nextpnr-xdc-timing.patch`.
@@ -14,7 +14,7 @@ Date: 2026-11-06. No hardware was used. Every number below comes from a run whos
   - `pairs.txt`: the worst setup path per clock pair, with Vivado's EXCEPTION, REQUIREMENT and DATAPATH_DELAY;
   - `synth_cells.txt`, `placed_cells.txt`, and the `.bit` file.
 - **Bitstream decode:** `flow/xdc_compare.py --fasm --run` decodes all bitstreams with prjxray (`flow/bit2fasm.py`) into `build/xdc/<name>/{vivado.fasm,<variant>/decoded.fasm}`, so features are compared under one naming. It writes `build/xdc/compare.json`.
-- **Timers:** nextpnr's timer and Vivado's timer are different models. Only the effect of a constraint (fail to pass, path removed, feature changed) is compared across the tools, never absolute delays. Same-path delay agreement is the QoR agent's item (docs/qor-vivado.md).
+- **Timers:** nextpnr's timer and Vivado's timer are different models. Only the effect of a constraint (fail to pass, path removed, feature changed) is compared across the tools, never absolute delays. Same-path delay agreement belongs to the QoR work (docs/qor-vivado.md).
 
 Legend:
 - **accepted:** the base reader takes the line without an error.
@@ -43,7 +43,7 @@ Abbreviations:
 | set_false_path -from cells -to cells, or -through | warns "ignoring" | no | warns NOT applied | not built |
 | set_multicycle_path N -setup -to [get_cells] | yes | **no**: `-to list matches no cells` (yosys names flops `$auto$ff...`) | applied to 4 cells: 68.8 MHz FAIL to **140.5 MHz PASS** | x_mcp_to: V `MultiCycle Path Setup -end 2`, requirement 20 ns. Frames 227 |
 | set_multicycle_path between MMCM clocks | as above | no | requirement 10 ns, PASS, slack +4.12 | x_mmcm_mcp: V requirement 10.000, slack +1.629 |
-| set_multicycle_path -hold | info | hold stays on the launch edge | same | V: -hold 1 is the matching Vivado form |
+| set_multicycle_path -hold | info | hold stays on the launch edge | same; **xdc5c: moves the hold check, see the xdc5c section** | V: -hold 1 is the matching Vivado form |
 | set_multicycle_path -from | warns "ignoring" | no | same (gap); **xdc2: applied** (x_mcp_fromto requirement 20 ns, as V) | x_mcp_fromto: V applies it (requirement 20 ns) |
 | set_max_delay -datapath_only, set_min_delay | warns "ignoring" | no | warns NOT applied (gap); **xdc2: applied** (x_cdc_maxdly FAIL at 5.00 ns, slack -2.42) | x_cdc_maxdly: V `MaxDelay Path 5.000ns -datapath_only`, slack -4.730 |
 | set_input_delay / set_output_delay | warns "ignoring" | no: nextpnr does not time port paths | warns NOT applied (gap); **xdc2: timed** (x_iodly output slack -7.82 ns, V -7.764) | x_iodly: V WNS -7.764 at ja[*], 8 failing endpoints. x_iodly_none: V +5.200 |
@@ -193,7 +193,7 @@ The jitter model (sqrt(TSJ² + TIJ²)/2) is applied only when the XDC has set_in
   - **Size:** 238,779 bytes for x_cfg_compress since the BRAM NOOP fix (206,036 before), against 2,192,170 uncompressed and Vivado's 251,335 for its own placement. On Vivado's frames the stream is word-identical to Vivado's (below).
   - **prjxray cannot decode it:** `bitread` cannot check a compressed bitstream. It decodes only the 90 FDRI-written frames and ignores MFWR (x_cfg_none_c.bit). This also applies to Vivado's compressed bitstreams.
 - **Which values are implemented:** CONFIGRATE 33, SPI_BUSWIDTH 4 and USR_ACCESS are measured (x_cfg). The STARTUP cycle fields and STARTUPCLK are coded from UG470's COR0 layout; the per-setting designs x_cfg_* give register writes identical to Vivado's for rate, spi4, usr, startclk, cycles and nocrc (2026-11-06).
-- **Fixed 2026-11-06 (item 8 of docs/RESUME.md), measured on Vivado's x_cfg_* bitstreams:**
+- **Fixed 2026-11-06 measured on Vivado's x_cfg_* bitstreams:**
   - COMPRESS: `MASK 0x00001000 / CTL1 0x00001000` in place of the MASK/CTL1 0 pair before the frames, and `MASK 0x00001000 / CTL1 0x00000000` right after `CMD LFRM`.
   - EXTMASTERCCLK_EN DIV-1: COR0 ECLK_EN (bit 26) set and OSCFSEL = 0x30, so 0x02003fe5 -> 0x06603fe5. Only DIV-1 is measured; other dividers are reported as unsupported.
   - SPI_FALL_EDGE YES: `CMD 0x13` is FALL_EDGE (UG470 command table, "switch to negative-edge clocking"); Vivado writes it between IDCODE and `CMD SWITCH`, and so does bitstream_props now.
@@ -257,7 +257,7 @@ Which timer is behind each column:
 - **Same exception handling:** on the same placement, both timers apply each exception with the same requirement and cut the same paths.
 - **The slack gap has two parts:**
   - **Placement:** Vivado's own build is 1.2 to 4.0 ns worse than Vivado's timer on our placement.
-  - **Timer:** on the same cells, nextpnr is 1.1 to 2.9 ns more optimistic than Vivado. The paths are carry chains with 8.6 to 17.5 ns of data path. This is nextpnr's general delay under-estimate (route-timing calibration, docs/RESUME.md item 1), not an exception bug.
+  - **Timer:** on the same cells, nextpnr is 1.1 to 2.9 ns more optimistic than Vivado. The paths are carry chains with 8.6 to 17.5 ns of data path. This is nextpnr's general delay under-estimate (route-timing calibration), not an exception bug.
 
 ### Port paths on one placement: why our input slack looked optimistic
 Which timer is behind each column:
@@ -326,8 +326,7 @@ x_keep_none, x_keep_dt, x_keep_k, x_dbg_rtl, x_pad_a, x_pad_b. Vivado script `vi
 (build_xdc.tcl plus `pad_arcs.txt`, the Slow/Fast min/max rise/fall delay of every pad buffer's timing arc, and
 per-port path reports), run in batches of at most ~20 min through `vivado/run_polite.sh`.
 
-**Status of the Vivado references:** queued, not run yet (the Vivado slot was taken by higher-priority agents
-for the whole session). Every "vs Vivado" cell below that says *pending* is unmeasured.
+**Status of the Vivado references:** not run yet (the Vivado slot was not available). Every "vs Vivado" cell below that says *pending* is unmeasured.
 
 ### KEEP / DONT_TOUCH / MARK_DEBUG
 Vivado reads the XDC before synthesis; nextpnr reads it after. `flow/xdc_keep.py` turns
@@ -385,7 +384,7 @@ Vivado's own report of x_mcp_none shows the default term: `Clock Uncertainty: 0.
 so on every other design it is 0.035 ns optimistic against Vivado. MMCM discrete jitter (DJ) and phase error (PE)
 are not modelled. (Since release patch 0045 nextpnr applies Vivado's default system jitter itself: `-o
 system-jitter=NS`, default 0.050, so 0.035 ns on every constrained clock; an XDC `set_system_jitter`, also 0, wins.
-docs/ofx.md "Timing reports", docs/wip/cal2-release.md.)
+docs/ofx.md "Timing reports".)
 
 ### Pad buffer delays for other I/O standards
 x_pad_a / x_pad_b put registered inputs and outputs on LVCMOS33 (4/8/12/16 mA x SLOW/FAST), LVTTL, LVCMOS25,
@@ -404,7 +403,7 @@ installed binary).
 
 **Designs** (`designs/xdc/`, hand-written, not in `flow/xdc_designs.py`): x_clk_pin, x_clk_pin_drv, x_clk_pin_in,
 x_clk_redef, x_clk_redef_one, x_fwdclk_comb, x_gen_names, x_port_exc; x_ddr_in and x_fwdclk are the IDDR / ODDR forms
-of the low-latency agent.
+of the low-latency work.
 
 **Check:** `bash flow/xdc5_check.sh` builds them (yosys, nextpnr through npwait) and asserts the after-state: 37
 asserts, all pass; `--io-bin build/xdc5/bin/nextpnr-io` (release + the `-o io-timing` draft + this patch) adds 5 for
@@ -433,7 +432,7 @@ capture clock starts at the BUFG output (as in Vivado, TIMING-4), so the 3.4 ns 
 offsets the data pad's delay. (Vivado meets it, +0.502 ns, with the capture registers packed into the I/O logic.)
 
 Seen in these Vivado runs and not new: `set_multicycle_path -setup 2` without `-hold 1` moves Vivado's hold check a
-period later (XDCH-1); here hold stays on the launch edge (the `-hold` row above).
+period later (XDCH-1); here hold stayed on the launch edge until xdc5c, which moves it as well (section xdc5c).
 
 ### No-op check for xdc5
 Same netlist, same chipdb (`build/chipdb-rcal-a6pd`), seed 1, the binary of the release tree before the patch
@@ -480,6 +479,253 @@ Check: `bash flow/negedge_check.sh` (22 asserts). Vivado 2025.2 references: `bui
   LUT RAM output has a clock-to-out, so paths into an SRL16E and out of any SRL or LUT RAM storage are not timed
   (x_neg_srl).
 
+## xdc5b: several -through lists in order, -start, port forms (2026-12-02)
+
+nextpnr branch `xdc5b` (from the product tree 647b0b7b, worktree `build/xdc5b/np`); test branch `xdc5b` of this
+repository. Not installed, not merged. Check: `bash flow/xdc5b_check.sh --bin <nextpnr>` builds the 13 new designs
+(`designs/xdc/x_thru_*`, `x_mcp_x*`, `x_mcp_start*`, `x_mcp_end`, `x_port_min`; written by `flow/xdc_designs.py`) and
+asserts the after-state in nextpnr's log: 52 asserts, all pass on the xdc5b binary. No Vivado run was made for this
+part: the Vivado side is the list under "To verify against the reference" below.
+
+### What the three forms do now
+
+| Form | Before (product tree 647b0b7b) | xdc5b |
+|---|---|---|
+| Several `-through` lists on one command (`set_false_path`, `set_multicycle_path`, `set_max_delay`, `set_min_delay`) | warning `N -through lists are taken as one (a path through any of their pins)`; the command then cut or constrained the paths through *any* pin of any list, so a reversed order cut the same paths | a path matches when it passes a pin of the first list, then a pin of the second, and so on (each list is an OR of its pins; the same pin in two successive lists counts for both). The reversed order of x_thru_fp matches nothing. A path keeps its progress through every exception apart (a tag is the set of (exception, stage) pairs; one pair keeps the old tag number): a path in the middle of one command can still start or advance another, and a command is applied at an endpoint when its last stage was reached (`TimingAnalyser::through_domain`) |
+| `-through [get_nets]` | the load pins of the net as packing left them, looked up once when the XDC is applied | the loads are looked up each time the timer is set up, and the copies that packing makes of a carry-input LUT (`<net>$S_DUP<n>`) count as the net. A path through a copy escaped the constraint (seen on a first version of x_thru_fp with kept wires instead of LUT1 buffers: the paths that should have been cut stayed the worst path) |
+| `-through [get_pins reg/Q]` (the output pin of a register that starts the path) | never matched, with no message (a startpoint was never tagged for a through pin) | matched (x_thru_q) |
+| `-from [get_ports]`, `-to [get_ports]` | done in xdc5 (x_port_exc: false path, max delay, multicycle) | the same forms for `set_min_delay`, `set_multicycle_path -to [get_ports]`, port to port, and port to register: x_port_min. A port without `set_input_delay` / `set_output_delay` is not timed: nextpnr says so (xdc5 warning) |
+| `set_multicycle_path -start` | `ignoring set_multicycle_path with unsupported argument '-start'` (the line was refused with a warning) | applied; formula below. `-start` with `-end` on one command is refused with a warning. `-hold` with `-start` or `-end` is read like before: hold stays on the launch edge (changed in xdc5c: the hold check moves) |
+| An exception whose startpoints, endpoints or `-through` pins another exception already took (a path carries one exception tag) | silent: the later command did nothing there | warning, once per command: `... of its N -from cell(s) are taken by <other command>, and a path takes one exception, so it is NOT applied to the paths from them`; the same for `-to`. Only startpoint and endpoint cells are exclusive; `-through` pins are not (commands that share a pin all advance) |
+
+### The -start formula
+
+For a setup multicycle path of N cycles the setup requirement of a clock pair is
+
+    requirement = R + (N-1) * T_capture      (default, and with -end: the capture edge moves N-1 capture periods later)
+    requirement = R + (N-1) * T_launch       (-start: the launch edge moves N-1 launch periods earlier)
+
+where R is the setup relationship of the pair without the exception (the smallest distance from a launch edge to the
+next capture edge: one period for one clock) and T the clock's period. The definitions are those of the public
+description of the constraint as the author knows it (UG903, `set_multicycle_path`: `-end` is the default for setup
+and counts capture clock periods, `-start` counts launch clock periods; a setup multiplier of N with `-start`
+moves the launch edge N-1 launch periods back); the document was not at hand, which is why the Vivado numbers
+below decide it. For one clock `-start` and `-end` are the same. Hold was not part of the xdc5b change: it kept the
+check on the launch edge and warned (the warning and the hold rule that replaced it are in the xdc5c section).
+
+Hand calculation for x_mcp_xnone / x_mcp_end / x_mcp_start (MMCM clocks c1 = 10 ns, c2 = 5 ns, rising edges aligned
+at 0; R is the smallest launch-to-capture distance over the common period):
+
+| Pair | R | -end 2 (+T_capture) | -start 2 (+T_launch) |
+|---|---|---|---|
+| c1 -> c2 (launch 10 ns, capture 5 ns) | 5 ns (launch at 0, next capture edge at 5) | 5 + 5 = 10 | 5 + 10 = 15 |
+| c2 -> c1 (launch 5 ns, capture 10 ns) | 5 ns (launch at 5, capture at 10) | 5 + 10 = 15 | 5 + 5 = 10 |
+
+### Results (xdc5b binary, seed 1, chipdb-rcal-a6pd, final analysis after routing)
+
+| Design | Constraint | Hand computation | nextpnr xdc5b | Product tree (before) |
+|---|---|---|---|---|
+| x_thru_none | none | the worst path runs from s through m and n to dq | 60.85 MHz; the worst path starts at s | the same |
+| x_thru_fp | `set_false_path -through m[*] -through n[*]` | every path from s to dq passes m, then n: cut. The worst path left starts at p (p -> n -> dq passes n only) | 96.90 MHz; the worst path starts at p; Fmax rises over x_thru_none | warns "taken as one"; 349.16 MHz: every path through m or n is cut, the paths of p among them |
+| x_thru_rev | `set_false_path -through n[*] -through m[*]` | no path passes n before m (n depends on m): cuts nothing | 60.85 MHz, as x_thru_none | warns "taken as one"; 349.16 MHz, the same cut as x_thru_fp: the order is lost |
+| x_thru_three | `-through s[*] -through m[*] -through n[*]` | the same cut paths as x_thru_fp | 96.90 MHz, worst path starts at p | warns "3 -through lists are taken as one"; 351.12 MHz |
+| x_thru_q | `-through [get_pins s_reg[*]/Q] -through n[*]` | the paths of s cut, the paths of p stay | worst path starts at p; 103.85 MHz (another placement, as the exception relaxes the paths of s) | warns "taken as one"; 345.78 MHz: the Q pin of the first list never matched, the n list alone cut every path through n |
+| x_thru_mcp | `set_multicycle_path 2 -setup -through m[*] -through n[*]` (+ `-hold 1 -end`) | requirement 20.00 ns (2 x 10) on the paths of s | `Max delay for set_multicycle_path 2 (line 11) ...: 16.39 ns (PASS at requirement 20.00 ns, slack 3.61 ns)` | warns "taken as one"; `16.54 ns (PASS at requirement 20.00 ns)`: the requirement on every path through m or n |
+| x_thru_max | `set_max_delay 8 -from s_reg[*] -through m[*] -through n[*] -to dq_reg[*]` | requirement 8.00 ns | `16.34 ns (FAIL at requirement 8.00 ns, slack -8.35 ns)` | warns "taken as one", then aborts after placement: `std::out_of_range dict::at()` in the critical-path report (`build_crit_path_reports`, an exception pair with no endpoint of its own), exit 134, no result. Fixed here (the pair is skipped) |
+| x_thru_min | `set_min_delay 9 -through m[*] -through n[*]` | requirement 9.00 ns | `Min delay (set_min_delay (line 11)): 5.78 ns (FAIL at requirement 9.00 ns, slack -3.22 ns)` | warns "taken as one"; `3.93 ns (FAIL at requirement 9.00 ns)`, the shorter paths of p included |
+| x_mcp_xnone | none (clocks c1 10 ns, c2 5 ns from one MMCM) | c1 -> c2 5.00, c2 -> c1 5.00 | requirement 5.00 and 5.00 | the same |
+| x_mcp_end | `set_multicycle_path 2 -setup -end` on both pairs | 10.00 and 15.00 | 10.00 (line 11, c1 -> c2) and 15.00 (line 12, c2 -> c1) | the same |
+| x_mcp_start | the same with `-start` | 15.00 and 10.00 | 15.00 (line 11) and 10.00 (line 12) | refused with a warning (`unsupported argument '-start'`), requirements 5.00 as x_mcp_xnone |
+| x_mcp_start1 | `-start 2 -from s_reg[*] -to dq_reg[*]` (one clock, 10 ns) | 20.00 ns (-start = -end for one clock) | `requirement 20.00 ns` | refused with a warning, 48.40 MHz without the constraint |
+| x_port_min | `set_min_delay 0.5 -from [get_ports sw[3]]`; `set_min_delay 1 -to [get_ports led[1]]`; `set_multicycle_path 2 -setup -to [get_ports led[0]]`; `set_false_path -from sw[1] -to y[1]`; `set_max_delay 3 -from sw[2] -to r_reg[2]`; `set_max_delay 5 -from sw[0] -to y[0]` (y = sw ^ 1, combinational) | requirements 0.50, 1.00, 20.00 (10 + 10), cut, 3.00, 5.00 | all six lines present with these requirements (lines 15 to 20); the port-to-port line reports 13.98 ns FAIL at 5.00 | the same lines and numbers (the port forms are from xdc5); only the two-commands-on-one-port case is new (warning) |
+
+The cut path set of the false paths is shown by the worst path left (it starts at p), and the order by x_thru_rev
+(Fmax equal to x_thru_none to the last digit: the exception changed nothing). The Fmax of the other designs differs
+because the exception relaxes the paths of s for the placer and the router.
+
+Known limits, none silent:
+- Hold advice (xdc5b): replaced by the hold rule of xdc5c; the NOT SIGNED OFF warning for `-setup N` without
+  `-hold N-1` is gone.
+- At most 256 different sets of exceptions can be carried by paths at once (a set is the exceptions a path is in the
+  middle of; N commands on N stages that a path may pass or bypass can make 2^N). Past that a path that would enter a
+  further set keeps the exceptions it carries and does not take the new one, so that command is NOT applied to it;
+  one warning (`... sets of timing exceptions are in use by paths at once: the limit is 256 ...`) says so.
+  The warning names the first command not applied (with its XDC line). Over the cap a path can be under-constrained
+  in one case: a path that carries a `set_multicycle_path` and would then take a `set_max_delay` keeps the multicycle
+  requirement and the max delay is not applied to it. Any other command that is not applied leaves the path with the
+  exceptions it already has, or with its clock's requirement; a max or min delay tighter than that requirement is
+  lost for it, which is why the warning exists.
+  Test: x_thru_cap (nine bypassable stages, one `set_max_delay` each).
+- The startpoint cells (`-from`) and endpoint cells (`-to`) of a command are claimed by one command each: a second
+  command on the same cells is not applied to them and says so (see the table above). set_min_delay and
+  set_max_delay on one port (different checks in Vivado) are the case that hurts: the later one is dropped. Paths
+  that pass `-through` pins do not have this limit.
+- `-through [get_pins]` names pins of cells as packed. A LUT input that routing moves to another input (`-o
+  lut-a6-perm`) is not followed; use `[get_nets]`.
+- In the critical path report of a path that crosses a `-through` pin but is not cut (the reversed order of
+  x_thru_rev, for instance) the listing starts at the last through pin; the delay and the Fmax are those of the whole
+  path.
+- A stage of a `-through` sequence before the last one is timed like an ordinary path (its criticality counts for
+  placement and routing), because the same arrival also continues on paths that are not cut.
+- Hold is not changed (see the formula).
+
+### No-op check for xdc5b
+
+| Check | Result |
+|---|---|
+| FASM of `bram` seed 1 and `rv_soc` seed 1 (the product nextpnr command of the bench inputs, `build/ripbr/grun.sh`, product binary FASM hashes in `build/ripbr/builds.log`) | identical to the product: `523d3620cc43` (bram), `95b09624a59f` (rv_soc) |
+| all 90 earlier `designs/xdc/*` on the product binary and on the xdc5b binary (same netlists; `build/xdc5b/compare.py base x8`) | 90 of 90 identical: FASM, final timing lines and warnings (the 13 new designs are not in this count). That includes the designs with `-through` (x_mcp_thru, x_fp_thru, x_gen_names), `-from`/`-to` ports (x_port_exc) and `set_multicycle_path` (x_mcp_*, x_mmcm_mcp, x_hold_ratio) |
+
+### To verify against the reference
+
+Not run: no Vivado job was started for this part. Same RTL and XDC as in `designs/xdc/<design>/`; `place_design`,
+`route_design`, then in the Tcl console:
+
+| Design | Vivado commands | Expected |
+|---|---|---|
+| x_thru_fp | `report_exceptions -ignored`; `report_timing -through [get_nets {m[*]}] -through [get_nets {n[*]}]`; `report_timing -setup -from [get_cells {s_reg[*]}] -max_paths 1` | the false path is listed (`-through {m[*]} -through {n[*]}`); `report_timing -through m -through n` prints no path; the worst path from s_reg does not pass n |
+| x_thru_rev | `report_exceptions -ignored`; `report_timing -setup -max_paths 1` | the exception is listed and unused (no path passes n then m); the worst path is the s -> m -> n -> dq path |
+| x_thru_three | `report_timing -through [get_nets {s[*]}] -through [get_nets {m[*]}] -through [get_nets {n[*]}]` | no path |
+| x_thru_q | `report_timing -through [get_pins {s_reg[*]/Q}] -through [get_nets {n[*]}]` | no path |
+| x_thru_mcp | `report_timing -through [get_nets {m[*]}] -through [get_nets {n[*]}] -setup` | `Requirement: 20.000ns`, `MultiCycle Path Setup -end 2` |
+| x_thru_max | `report_timing -from [get_cells {s_reg[*]}] -through [get_nets {m[*]}] -through [get_nets {n[*]}] -to [get_cells {dq_reg[*]}]` | `MaxDelay Path 8.000ns` as the requirement; slack = 8.000 minus the data path delay |
+| x_thru_min | `report_timing -delay_type min -through [get_nets {m[*]}] -through [get_nets {n[*]}]` | `MinDelay Path 9.000ns` as the requirement |
+| x_mcp_xnone | `report_timing -from [get_clocks c1_mmcm] -to [get_clocks c2_mmcm]`; the same with `c2_mmcm -> c1_mmcm` | `Requirement: 5.000ns` for both |
+| x_mcp_end | the same two commands | `Requirement: 10.000ns` (c1 -> c2) and `15.000ns` (c2 -> c1), `MultiCycle Path Setup -end 2` |
+| x_mcp_start | the same two commands | `Requirement: 15.000ns` (c1 -> c2) and `10.000ns` (c2 -> c1), `MultiCycle Path Setup -start 2` |
+| x_mcp_start1 | `report_timing -from [get_cells {s_reg[*]}] -to [get_cells {dq_reg[*]}]` | `Requirement: 20.000ns` |
+| x_port_min | `report_timing -from [get_ports {sw[3]}] -delay_type min`; `report_timing -to [get_ports {led[1]}] -delay_type min`; `report_timing -to [get_ports {led[0]}]`; `report_timing -from [get_ports {sw[1]}] -to [get_ports {y[1]}]`; `report_timing -from [get_ports {sw[2]}] -to [get_cells {r_reg[2]}]`; `report_timing -from [get_ports {sw[0]}] -to [get_ports {y[0]}]` | `MinDelay Path 0.500ns`; `MinDelay Path 1.000ns`; requirement 20.000 ns (`MultiCycle Path Setup -end 2`); no path; `MaxDelay Path 3.000ns`; `MaxDelay Path 5.000ns` |
+
+Two more cases for the same run (x_thru_fp with other XDC lines, in the check script): (a) the same pin in two
+successive `-through` lists: `set_false_path -through [get_nets {m[*]}] -through [get_nets {m[*]}]` must cut the same
+paths as the single list (`report_timing -through [get_nets {m[*]}]` prints no path), nextpnr counts the pin for both
+lists; (b) two commands on one path: `set_false_path -through [get_nets {m[*]}] -through [get_nets {s[*]}]` (never
+satisfiable) together with `set_max_delay 3 -through [get_nets {n[*]}]` and with `set_min_delay 9 -through [get_nets
+{n[*]}]`: Vivado must report `MaxDelay Path 3.000ns` / `MinDelay Path 9.000ns` on the paths from s_reg as without the
+false path (nextpnr: same worst path with and without it); and `set_max_delay 3 -through m[*]` with `set_min_delay 1
+-through m[*]` both apply.
+
+Questions the Vivado run settles beyond those numbers: (1) whether `-hold M -start` and `-hold M -end` move the hold
+edge as written in the formula section; (2) whether the data path delay of a `set_max_delay` / `set_min_delay` from or
+to a port includes the `set_input_delay` / `set_output_delay` value (nextpnr compares the path including the I/O
+delay with the requirement in the port-to-port case: 13.98 ns against 5.00 ns in x_port_min); (3) whether Vivado
+applies a `set_min_delay` and a `set_max_delay` on the same port both: it does (answered by the xdc5c reference run), and
+nextpnr does since xdc5c.
+
+## xdc5c: multicycle hold, one setup-side and one hold-side exception per point (2026-12-03)
+
+Two corrections made after reference measurements (the numbers are in `build/xdcref/RESULT.txt` and
+`build/xdcref/ref/<design>/res.txt`; no reference run was made for this change).
+
+### 1. Multicycle hold
+
+Before, the timer kept every hold check on the launch edge whatever `set_multicycle_path` said, and warned
+(`... has no -hold N-1 ... NOT SIGNED OFF`) when a setup multiplier above 1 had no matching hold line. The
+reference measurements (two clocks from an MMCM, c1 10 ns and c2 5 ns, both directions, 16 cases) all fit one rule:
+
+    hold requirement shift = (N-1) * T(setup reference clock) - M * T(hold reference clock)
+
+N is the setup multiplier, M the hold multiplier (0 without a hold line). The setup reference clock is the launch clock
+with `-start` and the capture clock with `-end` (the default for a setup line). The hold reference clock is the launch
+clock with `-start` (the default for a hold line, so a bare `-hold` means `-start`) and the capture clock with `-end`.
+
+"Requirement" in our output is the number on the line `Min delay (hold) for <launch> -> <capture> ...: x ns (... at
+requirement R ns, slack s ns)` of the final timing analysis: the hold check's capture edge minus its launch edge (0 for
+two aligned clocks), plus the hold uncertainty, moved by the shift; positive means the hold check moves later (the data
+must be held longer), as the reference tool's requirement of a hold path. The log prints R to 0.01 ns. The shift
+itself is logged to a picosecond, once per clock pair, as `set_multicycle_path moves the hold check of 'c1' -> 'c2'
+by +10.000 ns` (no line when it is zero). The hold slack is `arrival - required + clock delay - R`, so a larger R
+lowers the slack by the same amount.
+
+| setup N=2 | hold line | c1 -> c2 reference / ours | c2 -> c1 reference / ours |
+|---|---|---|---|
+| `-start` | none | 10 / 10.000 | 5 / 5.000 |
+| `-start` | bare `-hold 1` | 0 / 0 | 0 / 0 |
+| `-start` | `-hold 1 -start` | 0 / 0 | 0 / 0 |
+| `-start` | `-hold 1 -end` | 5 / 5.000 | -5 / -5.000 |
+| `-end` | none | 5 / 5.000 | 10 / 10.000 |
+| `-end` | bare `-hold 1` | -5 / -5.000 | 5 / 5.000 |
+| `-end` | `-hold 1 -start` | -5 / -5.000 | 5 / 5.000 |
+| `-end` | `-hold 1 -end` | 0 / 0 | 0 / 0 |
+
+(Reference hold requirement on the paths of the raw lines `R <variant>_h12 req ...`; the unconstrained control has 0.000.
+`flow/xdc5c_check.sh` asserts both the logged shift and the printed requirement for these 16 cases.)
+
+How it is applied: the setup line and the hold line of the same paths are one exception, in either order of the two
+lines. They are paired by what their selectors resolve to (the same start cells or clocks, `-through` pins and end
+cells or clocks, however the selectors are written: with or without braces, `get_cells` or a name list), not by
+their text. A hold line whose end cells are a part of the setup line's end cells (same start cells or clocks, same
+`-through`, same end clocks) takes those cells: they carry its M periods, the other end cells keep the shift of the
+setup line alone. A hold line that covers only part of the start cells or clocks cannot be given to that part
+alone (the timer tags a start cell with one exception per side); it is warned about, and it and the setup line
+share cells, so the
+second command is warned about as NOT applied there; `-from/-to/-through` forms, clock selectors, cell selectors and
+ports alike. A hold line without a setup line is an exception of its own that shifts hold by `-M*T` and moves no setup
+check (nothing is reported for it on the setup side); this case is derived from the rule above and is not among the 16
+measured cases (every measured case has a setup line). The shift is applied to a clock pair only where it has a hold
+relationship at all and no `set_false_path` or `set_min_delay` decides its hold check. For `set_multicycle_path -setup N -to
+[get_cells]` alone (the form kept as an attribute on the endpoint cells) the shift is taken per endpoint from the
+attributes `NEXTPNR_MCP_SETUP`, `NEXTPNR_MCP_HOLD` and `NEXTPNR_MCP_HOLD_END`; the `Min delay (hold)` summary line of a
+clock pair does not include that per-endpoint shift (the slack of each endpoint does).
+
+#### Behaviour changes
+
+- **A design with a setup multicycle and no hold line now gets a stricter hold requirement**: `-setup 2` moves it by one
+  period of the setup reference clock, as the reference does (the old timer left it at 0). The router's hold fix uses
+  the same requirement, so such a design can now be given hold delays that it did not get before. This is intended: it
+  matches the reference; a design that wants the old hold check adds `set_multicycle_path 1 -hold` for the same paths.
+- A setup line with the matching hold line (`-setup N` with `-hold N-1` of the same kind: the usual pair) has shift 0
+  and is unchanged.
+- The `NOT SIGNED OFF` warning for `-setup N` without `-hold N-1` is removed, and with it the per-cell marking
+  (`NEXTPNR_MCP_HOLD_UNSIGNED`) that put the clock pairs of those cells into the unsigned list. The hold of clock
+  crossings through an MMCM or PLL stays unsigned for its own reason (`clock crossings through an MMCM / PLL`).
+- A hold line alone (no setup line) used to be read and ignored; it now shifts hold by `-M*T` (derived from the rule,
+  not measured).
+- **A hold violation that exists only because of a later shift is a warning, not a failure and not a hold-fix target.**
+  An endpoint that meets hold without the shift but not with it (a `-setup N` without a hold line moves the check
+  N-1 periods later, an amount no routing detour can make up) is not in the hold violations of the build: the build
+  completes, hold-fix spends no detour or buffer on it, and the routing is that of the same design without the
+  shift. Each report says it once per exception, with the count, the worst slack and the advice to add the matching
+  `set_multicycle_path <N-1> -hold` with the same `-from` / `-through` / `-to`, and lists the worst three as
+  `Hold/min time violation ... (only because of the multicycle shift ...)` warnings. An endpoint that violates hold
+  without the shift stays an ordinary hold-fix target judged against the unshifted requirement. A shift to an earlier
+  check (a negative shift, from an explicit hold line) is honoured: it lowers the requirement everywhere.
+- The `Min delay (hold)` summary line of a clock pair includes the shift (the pair's, and for cells tagged by a
+  `-to`-only line the shift of the worst endpoint, taken after its own shift).
+- Where the shift cannot be computed (a clock of the pair has no period constraint) the hold requirement is left
+  as it was.
+
+### 2. `set_min_delay` and `set_max_delay` on one start- or endpoint
+
+The reference applies both from one port (setup requirement 3.000 and hold requirement 0.500 from sw[2]; 5.000 and
+0.500 for sw[0] -> y[0]). A startpoint or endpoint cell now takes one exception per side instead of one in all: a max
+delay and a setup multicycle line act on the setup side, a min delay and a hold-only multicycle line on the hold side,
+a false path on both, a multicycle line with a hold line (or a multiplier above 1) on both. A path carries the tag of
+each side (a set of two when the sides are two exceptions), so a max delay and a min delay from one port, or a
+multicycle `-setup` and a `-hold` line, coexist. A multicycle command with a multiplier above 1 acts on both sides; when
+a min delay on the same cell takes its hold side the warning names the side (`... on its hold side, so that side is
+NOT applied ...; its setup side applies`). Two commands on the same side of one cell still collide, and the
+second keeps the existing warning (`... are taken by <other command>, and a path takes one exception, so it is NOT
+applied ...`). The row "An exception whose startpoints, endpoints or `-through` pins another exception already took"
+of the xdc5b table above is therefore true per side.
+
+#### Which designs change
+
+Only designs with `set_multicycle_path`, or with `set_min_delay` / `set_max_delay` on a shared cell, can change. Against
+the base binary (nextpnr 5574f7d5), seed 1, with the product arguments `-o hold-model -o hold-fix`: all 104 `designs/xdc` designs give identical FASM and the same exit status; bram seed 1 (FASM 523d3620cc43) and
+rv_soc seed 1 (95b09624a59f) of the product flow are identical too. The 85 designs without any of these commands are
+identical in FASM, final timing lines and warnings. Of the 19 designs with such commands, 13 are identical in every
+respect (their hold lines restore the setup, or they have no multicycle). Six change in their reports only:
+
+| Design | What changes and why |
+|---|---|
+| x_mcp_start | the hold requirement of c1 -> c2 / c2 -> c1 is now 10 / 5 ns (setup `-start 2` without a hold line); the pairs still say NOT SIGNED OFF for the MMCM crossing |
+| x_mcp_end | the same, 5 / 10 ns (setup `-end 2`) |
+| x_gen_names | `-setup 2` / `-setup 3` without hold lines move the hold check by +10 / +20 ns: one endpoint of each (2 in all, worst slack -9.72 and -19.71 ns) now violates hold only because of the shift; they are reported as warnings and are not hold-fix targets. Their setup lines say PASS where they said NOT SIGNED OFF (the unsigned marking is gone); the setup numbers are unchanged |
+| x_port_exc | `-setup 2 -to [get_ports]` without a hold line: the setup lines say PASS instead of NOT SIGNED OFF; the hold check moves by one period and in the product run no endpoint violates hold only because of it (the hold-fix result is that of the base) |
+| x_hold_ratio | the warning is gone; the hold requirement is one period later |
+| x_port_min | the warning for `set_multicycle_path 2 -setup -to [get_ports {led[0]}]` is gone |
+
 ## Remaining gaps, in order of importance
 1. **Vivado references for the 22 new designs: done 2026-11-06** (`build/xdc2_scratch/postviv.out`). They agree on every exception (requirement and which paths are cut), every clock DRC case and the IOB packing. The differences found, and where each stands (re-verified after WIP checkpoint 791d27d):
    - **OLOGIC SDR bug:** fixed by docs/drafts/nextpnr-ologic-iob-sdr (variant xdc3).
@@ -505,8 +751,10 @@ Check: `bash flow/negedge_check.sh` (22 asserts). Vivado 2025.2 references: `bui
      - nextpnr is 1.1 to 2.9 ns more optimistic on the same cells. That is the general delay calibration, not the exceptions.
 2. **Pad buffer delays** for standards other than LVCMOS33. They are not in prjxray. The table needs one Vivado run per standard and drive.
 3. **BITSTREAM values** beyond the measured ones. Compression is valid but not word-identical to Vivado's ordering.
-4. **One exception per path:** each domain pair takes one setup and one hold exception, and an endpoint or startpoint takes one exception tag. Several `-through` lists are taken as one (OR).
-   - **Not done:** `set_multicycle_path -start`, -hold moves, and uncertainty `-from/-to`. (`-from/-to [get_ports]`: xdc5.)
+4. **One exception per path:** each domain pair takes one setup and one hold exception, and an endpoint or startpoint takes one exception tag. A second command on the same cells is now refused with a warning (xdc5b).
+   - **Done in xdc5b:** several `-through` lists in order, `set_multicycle_path -start`, `-through` on a register output pin. (`-from/-to [get_ports]`: xdc5, more forms xdc5b.)
+   - **Done in xdc5c:** `-hold` moves the hold check; a min delay and a max delay (or a multicycle `-setup` and `-hold` line) on one start- or endpoint both act.
+   - **Not done:** uncertainty `-from/-to`.
 5. **Jitter:** MMCM output jitter, discrete jitter and phase error are not modelled.
 6. **DIFF_TERM bits** (gap-vivado.md G2).
 7. **Clock names in reports** are still the buffered net names.

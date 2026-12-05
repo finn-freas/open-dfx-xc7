@@ -535,6 +535,8 @@ st_cli() {
         echo "[dry] in $w (repo copy linked to $GATED): flat $CLI_FLAT: build --run, timing, drc, power, report, program"
         echo "[dry] $CLI_EQUIV_BRAM: build --run, check equiv --from all --negctl --run (INIT and hard-cell pin controls)"
         echo "[dry] flow/dfx_select_test.py (dfx candidate choice on crafted candidate builds)"
+        echo "[dry] flow/keepbest_test.py (keep_best ranking, log and key parsing, refusals)"
+        echo "[dry] flow/timing_cli_test.py (ofx timing -n / --through on a synthetic report, dfx_argv report options)"
         echo "[dry] dfx $CLI_DFX: dfx build --run, dfx verify --run, timing --dfx, dfx load (dry)"
         return 0
     fi
@@ -612,6 +614,8 @@ st_cli() {
         done
     done
     cli_step "dfx_select_unit" "python3 flow/dfx_select_test.py --out '$w/dfx_select_test'" || rc=1
+    cli_step "keepbest_unit" "python3 flow/keepbest_test.py --out '$w/keepbest_test'" || rc=1
+    cli_step "timing_cli_unit" "python3 flow/timing_cli_test.py" || rc=1
     for e in $CLI_DFX; do
         d="examples/$e"
         cli_step "${e}_dfx_build" "python3 bin/ofx -p $d dfx build --run" || { rc=1; continue; }

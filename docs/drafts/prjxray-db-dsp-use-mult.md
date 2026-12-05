@@ -8,7 +8,7 @@ Vivado DFX bitstream on a DSP with `USE_MULT=NONE` (docs/phase10-vivado-parity.m
 - Designs `designs/gap/dsp_um_{none,multiply,dynamic}`: four DSP48E1 at DSP48_X0Y0, X0Y1, X1Y0, X1Y1 (one DSP_L and
   one DSP_R tile, both sites of each), identical settings (AREG=BREG=CREG=PREG=1, ACASCREG=BCASCREG=1, MREG=0,
   USE_DPORT=FALSE, OPMODE A:B + C) except USE_MULT. MREG=0 because USE_MULT=NONE requires it.
-- Vivado 2025.2, xc7a35tcsg324-1, `vivado/build_gap.tcl` (run by the validation agent on slot 3, 2026-11-08,
+- Vivado 2025.2, xc7a35tcsg324-1, `vivado/build_gap.tcl` (run on Vivado slot 3, 2026-11-08,
   `C:\Users\finnf\open-dfx-xc7-vivado\build\dspum`, status rc 0 for all three).
 - Decoded with `flow/dsp_use_mult.py` (bit2fasm --verbose; unknown bits per DSP tile): `build/dfxgaps/dspum/`.
 

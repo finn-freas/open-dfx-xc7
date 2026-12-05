@@ -23,8 +23,7 @@ off, placement, routing, FASM and the timing reports are those of 0053.
   moves both halves.
 - With the search, the fix ends with a table of the violations left by what the last pass did with them (log only).
 
-No chipdb change. Source: build/holdz/nextpnr branch holdx e6e2184a..a966680c on 8eb6a748, squashed
-(docs/wip/release-0054.md).
+No chipdb change. Source: build/holdz/nextpnr branch holdx e6e2184a..a966680c on 8eb6a748, squashed.
 ---
  himbaechel/uarch/xilinx/hold_fix.cc | 316 +++++++++++++++++++++++++++-
  himbaechel/uarch/xilinx/xilinx.cc   |   3 +

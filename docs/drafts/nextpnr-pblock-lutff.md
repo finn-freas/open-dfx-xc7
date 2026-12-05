@@ -15,7 +15,7 @@ Warning: 32 cell(s) outside any pblock were packed into a cluster with pblock ce
 ```
 
 (the first rv_pp reference build, before this fix; that log was overwritten when the build was redone with the fix,
-so the line is quoted from the session, not from a file. The routed result had the 32 `pcpi_rd` flip-flops in
+so the line is quoted from the original run, not from a file. The routed result had the 32 `pcpi_rd` flip-flops in
 D5FF/DFF sites of the region, packed with the module's LUTs.)
 The anchor shells never hit this: their outputs are flip-flops in the pblock, and an FF-to-FF connection is not paired.
 

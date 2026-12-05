@@ -33,7 +33,7 @@ walks `Q.extract(pm.sigmap(absorbed))`. The behaviour is now:
   registers have no init);
 - other bits of the same register cell: their init is kept (before: the assert for a 1; a 0 was turned into x).
 
-## Evidence (offline, 2026-11-06; flow/yosys_dsp_init_check.py, results build/yosys_dsp_init/report.json)
+## Evidence (offline, 2026-11-06; the DSP init check script, results build/yosys_dsp_init/report.json)
 | case | stock yosys (oss-cad-suite) | fixed | simulation, 5000 cycles | SAT on gold (before map_dsp) vs gate (after) |
 |---|---|---|---|---|
 | rep (q init 32'h1, q[31:16] to A) | assert | 1 DSP48E1 AREG=2 BREG=1 MREG=1; 48 FF, q[0] INIT 1 | 0 mismatches | no counterexample in 12 cycles (induction does not close) |

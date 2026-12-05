@@ -42,4 +42,4 @@ With the options off, `.frames` are identical to place_v11 (rv_soc and bram, see
 place_v15 (options off, anchoring on): identical to place_v11 on rv_soc seeds 1-3.
 
 ## Results
-docs/wip/placement-global.md ("Session 2026-11-08"), Vivado's timer.
+Vivado's timer, measured 2026-11-08.

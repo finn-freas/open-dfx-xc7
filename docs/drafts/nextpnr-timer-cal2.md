@@ -1,9 +1,9 @@
-# nextpnr-timer-cal2 (released as nextpnr patch 0045, docs/wip/cal2-release.md; not posted upstream)
+# nextpnr-timer-cal2 (released as nextpnr patch 0045; not posted upstream)
 
 Base: release tree e5304312 (patches 0001-0041; worktree build/src/nextpnr-tmr, binary build/nextpnr-build/tmr).
 +126/-4 in himbaechel/uarch/xilinx/{clock_tree.cc, xilinx.cc, xilinx.h, gen/xilinx_gen.py}, plus new generator
 inputs for xc7a35t / xc7a50t in docs/drafts/timer-cal2/ (they would replace install/patches/chipdb/*-xc7a50t.*).
-Measurements, method and resume commands: docs/wip/timer-accuracy.md.
+
 
 ## Problem
 On the same placed and routed design nextpnr's post-route timer reads 10-17 % below Vivado's (ours / Vivado Fmax
@@ -44,7 +44,7 @@ chipdb generator:
 - `--lut-pin-delay` values may go down to -20 (the permutation pip then has 0 ps).
 - with the release inputs the generated chipdb is byte-identical to the release-timing chipdb
   (build/tmr/chipdb-ref = build/chipdb-rcal-a6pd-cdi, sha256 b0e4dc65...).
-generator inputs (docs/drafts/timer-cal2/, made by `flow/tmr_mkcal.py` from the fit `model.json`):
+generator inputs (docs/drafts/timer-cal2/, made by the calibration script from the fit `model.json`):
 - route-timing: imux +413 -> +74, byp +98 -> -44, ctrl +280 -> +110, single / double / quad / hex / long
   +22 / +30 / +26 / +26 / +30 -> +15 / +25 / +43 / +40 / +47, bounce +5 -> 0, hard_out -10 -> +10, bram_in -44 -> -31;
   new classes out_q (LOGIC_OUTS0-7) +13, out_mux (LOGIC_OUTS16-23, the xMUX exit) +146, clb_ce +121; class
@@ -86,7 +86,6 @@ on seed 1 of four designs and tested on seed 2; there is no global scale factor.
   +763 -> +25 ps per path (326 clean paths, 30 % of them faster than Vivado, by 164 ps on average). nextpnr's Fmax on
   the three seeds 83.6 / 85.8 / 85.8 -> 94.7 / 100.1 / 98.7 MHz; a same-route Vivado Fmax does not exist for this
   design (Vivado re-routes what it refuses, worst net 14 ns).
-- Per-run tables: docs/wip/timer-accuracy.md.
 
 ## Not done / open
 - Clock skew is still not modelled on this die (clock_tree.cc has rates for xc7vx485t only): Vivado's skew with
@@ -101,7 +100,7 @@ on seed 1 of four designs and tested on seed 2; there is no global scale factor.
 - QoR: the chipdb drives timing-driven placement and routing, and the tuned variant constants (static-delay,
   sa-refine site / tile / alpha / beta) were fitted on the old delays. The builds change (see the note, "Build
   change"); their Fmax under Vivado's timer has to be re-measured before adoption:
-  `python3 flow/tmr_build.py run cal2 build/tmr/chipdb-cal2/chipdb-xc7a50t.bin build/qor/oxc7/ua_dxy/<design>_p5/s<N> --run`,
+  a run of the timer build script on the cal2 chipdb and the `s<N>` run directory of the design,
   then export + exact / full import of build/tmr/pnr/cal2/<name> as for any variant (flow/exact_src.py needs the
   run registered as a place_bench variant with `chipdb` = build/tmr/chipdb-cal2 and the tmr binary).
 - A release would also need the SDF fix reviewed against `ofx sim --sdf` users (their LUT input delays grow to the

@@ -1,4 +1,4 @@
-"""The netlist `ofx build` makes, for a bench design (docs/wip/bench-vs-product.md).
+"""The netlist `ofx build` makes, for a bench design.
 
 ofx's own yosys script (ofx/defaults.py synth_script, synth_depth "auto" decided by defaults.synth_redo exactly as
 ofx/cli.py does after the yosys stage) run through flow/build_openxc7.py's yosys stage with --rtl-root = the source

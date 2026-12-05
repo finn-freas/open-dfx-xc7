@@ -8,7 +8,6 @@ The electrostatic density field was solved on the square m x m bin grid although
 placer tiles (xc7a50t: 45 x 154 tiles, bins 0.18 x 0.60), so the field spread cells mostly in y. With the option
 the wavenumbers are scaled to the placer grid (a y tile = R x tiles), as DREAMPlace scales wv by the bin aspect.
 Default off: identical placement.
-
 ---
  common/place/placer_static.cc     | 50 +++++++++++++++++++++++++++++++
  common/place/placer_static.h      |  6 ++++

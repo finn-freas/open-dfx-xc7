@@ -69,8 +69,9 @@ CONFIG = {
         "crit_bel_repair": False,
         "crit_reroute": False,
     },
-    "optin": ("hold_fix", "dsp_pipeline_cascade", "ctl2d", "hold_strict", "hold_fix_budget"),
+    "optin": ("hold_fix", "dsp_pipeline_cascade", "ctl2d", "hold_strict", "hold_fix_budget", "dsp_pipeline_deep_move"),
     "dsp_pipeline_gate_needle": b"-pipeline-cascade",
+    "dsp_pipeline_move_needle": b"-pipeline-deep-move",
     "choices": {"cell_timing": ("auto", "stub"), "placer": ("auto", "static", "heap"),
                 "synth_depth": ("auto", True, False, "timing"), "hold_fix": (True, False, "warn")},
     "xadc_cell": "XADC",
@@ -99,7 +100,7 @@ CONFIG = {
     "dsp_init_marker": "xilinx_dsp_init.default-safe",
     "stock_dsp_warning": ("WARNING: {why}: yosys' stock xilinx_dsp maps the multipliers, and it miscompiles some "
                           "DSP48E1 mappings (a pre-adder whose AD register also feeds other logic; a register of the "
-                          "other clock edge packed into the DSP; docs/wip/synth-release.md). Simulate designs with "
+                          "other clock edge packed into the DSP). Simulate designs with "
                           "DSP48E1 or use an ofx release install with dsp_init on"),
     "optin_nextpnr_options": {"hold_fix": b"hold-model"},
     "default_nextpnr_options": {"carry_di_bypass": b"carry-di-bypass",
@@ -181,7 +182,7 @@ def stale_dsp_init(plugins, mark):
     why = ("has no marker: it is an install before the pre-adder and clock-edge fixes (install/patches/yosys-dsp-init "
            "0002-0003)" if mark == "missing" else f"does not match the sha256 in {CONFIG['dsp_init_marker']}")
     return (f"WARNING: {so} {why}; such a plugin miscompiles some DSP48E1 mappings (a pre-adder whose AD register also "
-            f"feeds other logic; a register of the other clock edge packed into the DSP; docs/wip/synth-release.md). "
+            f"feeds other logic; a register of the other clock edge packed into the DSP). "
             f"Rerun install/install.sh")
 
 
@@ -214,7 +215,8 @@ def synth_script(opts, xdc, plugins):
             parts.append(f"xilinx_asyncreg -xdc {xdc}")
         if opts["dsp_pipeline"]:
             loads.append(plugins / "xilinx_dsp_qor.so")
-            casc = " -pipeline-cascade" if opts.get("dsp_pipeline_cascade") else ""
+            casc = (" -pipeline-cascade" if opts.get("dsp_pipeline_cascade") else "") + \
+                (" -pipeline-deep-move" if opts.get("dsp_pipeline_deep_move") else "")
             parts.append(MAP_DSP_XC7.format(xilinx_dsp="xilinx_dsp_qor -family xc7 -pipeline" + casc))
             start = "coarse"
         elif opts["dsp_init"]:
@@ -314,6 +316,15 @@ def plan(proj, xdc, toolchain=None):
         opts["dsp_pipeline"] = False
         out["notes"].append(f"dsp_pipeline: default off, {plugins / 'xilinx_dsp_qor.so'} predates install/patches/yosys "
                             f"0008 (-pipeline-cascade); rerun install/install.sh")
+    move_gate = gate and nextpnr_has(plugins / "xilinx_dsp_qor.so", CONFIG["dsp_pipeline_move_needle"])
+    if opts["dsp_pipeline"] and gate and not move_gate and "dsp_pipeline" not in (proj.build_opts or {}):
+        opts["dsp_pipeline"] = False
+        gate = False
+        out["notes"].append(f"dsp_pipeline: default off, {plugins / 'xilinx_dsp_qor.so'} predates install/patches/yosys "
+                            f"0009 (-pipeline-deep-move); rerun install/install.sh")
+    if opts.get("dsp_pipeline_deep_move") and not (opts["dsp_pipeline"] and move_gate):
+        raise DefaultsError("[build] dsp_pipeline_deep_move = true needs dsp_pipeline and an xilinx_dsp_qor.so with "
+                            "install/patches/yosys 0009 (-pipeline-deep-move); rerun install/install.sh, or remove it")
     if opts.get("dsp_pipeline_cascade") and not (opts["dsp_pipeline"] and gate):
         raise DefaultsError("[build] dsp_pipeline_cascade = true needs dsp_pipeline and an xilinx_dsp_qor.so with "
                             "install/patches/yosys 0008 (-pipeline-cascade); rerun install/install.sh, or remove it")

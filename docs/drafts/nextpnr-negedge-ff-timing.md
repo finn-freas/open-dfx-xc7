@@ -5,7 +5,7 @@ Patch: `docs/drafts/nextpnr-negedge-ff-timing.patch` =
 on the 0042 head (worktree `build/src/nextpnr-negedge`, branch `negedge`, 8a669cbb): 4 files, +77/-4
 (`hardblock_timing.cc`, `pack.cc`, `xilinx.h`, `common/kernel/timing.cc`). No chipdb change.
 Build: `bash build/nextpnr-build/xdc5_build.sh negedge`. Check: `bash flow/negedge_check.sh` (22 asserts).
-Whether it is in the release: see docs/wip/xdc5.md (it goes in only after its own `install/release_regress.sh` run).
+Whether it is in the release: it goes in only after its own `install/release_regress.sh` run.
 
 ## The mis-timing
 `XilinxImpl::getPortClockingInfo` took the clock edge of a cell's setup, hold and clock-to-out from the timing arc

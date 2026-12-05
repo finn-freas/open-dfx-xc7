@@ -31,7 +31,7 @@ found by name (build_pr_native's and ofx's file names are made of RM names: `cfg
 
 ## 2. DSP48E1 USE_MULT=NONE decoded (phase 16 §6)
 
-The validation agent ran `designs/gap/dsp_um_*` on Vivado slot 3. `flow/dsp_use_mult.py`: with USE_MULT=NONE one
+`designs/gap/dsp_um_*` ran on Vivado slot 3. `flow/dsp_use_mult.py`: with USE_MULT=NONE one
 unnamed bit per DSP site, DSP_0 **26_85** and DSP_1 **26_245**, in both DSP_L and DSP_R tiles; MULTIPLY and DYNAMIC
 give no unnamed bit and identical named features. Draft `docs/drafts/prjxray-db-dsp-use-mult.{segbits,md}`.
 The open flow writes it with draft `nextpnr-dsp-use-mult` (`-o dsp-use-mult-none`, opt-in) and those segbits:
@@ -39,7 +39,7 @@ the same two bits as Vivado in both tiles, 4 bits different from the option off,
 
 ## 3. Placer improvements in the DFX stack
 
-`build/src/nextpnr-pp3pl` = the placer agents' worktree `build/src/nextpnr-place` (openXC7 ce3f7c18 + release
+`build/src/nextpnr-pp3pl` = the placer worktree `build/src/nextpnr-place` (openXC7 ce3f7c18 + release
 patches 0001-0011, hardblock-timing, placer-tuning, placer-delay-cal, packing-dpl, placer-density) + release patches
 0012 (partition-pin pin-feed) and 0028 (FAN/CTRL pin feed), the two DFX patches that stack lacks. Variants
 (build_pr_native): `pp3pl` (no extra options), `pp3pl_tu` (static placer, anchored start, target util 1.0,
@@ -55,7 +55,7 @@ builds at seeds 1-3, pr_check 6/6 STATIC IDENTICAL at every seed. nextpnr with I
 HeAP-placed anchor builds (§4: 104.31 / 110.84 / 108.89). Vivado's timer on them: §5.
 
 **Partition-pin flow with the placer options: aborts** (not fixed here; the static placer belongs to the placer
-agents, reported to them with these reproducers):
+work; the reproducers follow):
 
 - `grey_s` with preplaced static cells (the boundary endpoint slices, or all static cells in unfixed mode):
   `Assertion failure: entry == nullptr (common/kernel/base_arch.h:156)` in the simulated-annealing refinement after
@@ -138,7 +138,7 @@ seed (137.55) is above the anchor flow's best (135.56).** Without the selection 
 seed 1. Checks: anchor builds pr_check 6/6 at each seed; rv_ppt module pairs 6/6 and greybox `--hclk-full-column` 4/4
 STATIC IDENTICAL, greybox strict 4/4 differ in the HCLK leaf word only (the unfixed greybox's clock-leaf FF uses the
 other leaf, phase 15 §9), partpin_check 4/4, at each of the three seeds. Vivado's timer on these builds: §5.
-Cost: the selection builds 2 greybox statics and 2 placements per RM. Wall times (with waits for other agents'
+Cost: the selection builds 2 greybox statics and 2 placements per RM. Wall times (with waits for other
 nextpnr runs, so only indicative): rv_ppt 346 / 1053 / 312 s, anchor flow 425 / 183 / 138 s.
 
 ### 4.4 `ofx dfx` with `timed = true`
@@ -270,7 +270,7 @@ pblock only a net wholly inside the pblock may take it; nets with a partition pi
 rv_ppt on the release binary: every build completes at seeds 1-3; module pairs 6/6 and greybox
 `--hclk-full-column` 4/4 STATIC IDENTICAL, partpin_check 4/4 at every seed; greybox strict 4/4 identical at seeds 2
 and 3, HCLK leaf word only at seed 1 (as §4.3); the unfixed greybox is selected at every seed. native_check seed 1
-(GREY, partition pins, proofs not run): 30 PASS, 0 FAIL. The numbers equal the placer agents' run
+(GREY, partition pins, proofs not run): 30 PASS, 0 FAIL. The numbers equal the placer runs
 `build/dfxfix/dfx/dfxfix_cb` (the pre-release binary), so the release binary reproduces it.
 
 | build (release stack) | timer | seed 1 | seed 2 | seed 3 | mean |
@@ -308,7 +308,7 @@ and 3, HCLK leaf word only at seed 1 (as §4.3); the unfixed greybox is selected
 ### 6.2b Release patches 0040 / 0041 and `[dfx] stack = "release"` (2026-11-10 evening)
 
 The draft fix is in the release series as patch 0041, together with 0040 (CARRY4 DI -> O/CO timing arcs in every
-chipdb); release regression on the test install `~/ofx-test/prefix` (docs/wip/release-0040.md). The builds of §6.2
+chipdb); release regression on the test install `~/ofx-test/prefix`. The builds of §6.2
 were repeated on that install (`build/rel0040/dfx/`, runner `build/rel0040/dfx_run.py`, variant `rel41`, the same
 arguments as §6.2, `--timing-allow-fail`, 100 MHz constraint):
 
@@ -382,7 +382,7 @@ Fmax in MHz, Vivado's timer on both sides; ours is Vivado's router and timer on 
 - **The static part is where we lose.** With a small RM Vivado's build is limited by the ICAPE2 path (138.41) or, without
   it, by the path through the RM (157.50); ours by a static CPU path at 110-120 MHz: 81 % (rv_ppt) and 85 % (anchor
   flow) of Vivado over all paths, 72 % and 75 % without the ICAPE2 paths. For the flat design the same ratio is 78 %
-  (cb_all2, 6 seeds, against 148.8 MHz without ICAPE2; docs/RESUME.md), so DFX builds are not further from Vivado
+  (cb_all2, 6 seeds, against 148.8 MHz without ICAPE2), so DFX builds are not further from Vivado
   than flat builds are.
 - Same partial size to the byte. Vivado counts 10 more LUTs in the pblock for `xor` and `add` and 14 fewer for `rot`,
   and one more partition pin (109 against 108; which one was not traced; our clock is not a partition pin, phase 15

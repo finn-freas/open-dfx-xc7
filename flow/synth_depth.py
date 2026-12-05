@@ -1,4 +1,4 @@
-"""Synthesis for Fmax (logic depth, retiming, register absorption, fanout), docs/wip/synthesis-depth.md.
+"""Synthesis for Fmax (logic depth, retiming, register absorption, fanout).
 
   synth_depth.py synth  --designs rv_soc bram rv_big rv_mul --recipes base syn2 ... [--run]   yosys, one at a time
   synth_depth.py depth  --designs ... --recipes base syn2 [--vivado]      placement-free depth / carry tables
@@ -8,7 +8,7 @@
 
 Recipes are flow/synth_timing.py option sets (same cache, build/qor/synx/synth/<design>/<key>). The "current recipe"
 of a design is `base` (rv_mul: with the DSP pipeline draft, as the cb_all2_dq benches use). Placement + Vivado timer:
-flow/sd_bench.py (variants sd_<recipe>, cb_all2 arguments).
+the depth benchmark script (variants sd_<recipe>, cb_all2 arguments).
 """
 import argparse
 import json

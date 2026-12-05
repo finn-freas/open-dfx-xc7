@@ -1,6 +1,6 @@
 # DRAFT (not posted): prjxray-db features for DIFF_TERM, the FIFO width code and the ICAP/DNA_PORT enables (xc7a35t)
 
-Target: openXC7/prjxray-db (artix7). Posting needs the user's approval. Nothing here ran on hardware.
+Target: openXC7/prjxray-db (artix7). Nothing here ran on hardware.
 
 Files (one line per feature, prjxray segbits syntax; `flow/prim_db.py --run` appends them to a symlinked copy of the
 toolchain's prjxray-db in `build/prjxray-db-prim/`, and refuses a feature name the database already has):

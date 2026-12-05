@@ -134,7 +134,7 @@ docs/drafts/prjxray-db-monitor-bot.ppips. Not on hardware. Not in install/patche
   `flow/prim_db.py --run`). The Vivado column is decoded with the same database, so a bit the drafts explain is no
   longer "unknown".
 - New designs: 20 from flow/prim_designs.py, Vivado batch `prim` (C:\Users\finnf\open-dfx-xc7-vivado\build\prim\).
-  Two Vivado jobs overlapped once: this batch and another agent's started in the same second (05:06:40).
+  Two Vivado jobs overlapped once: this batch and another job started in the same second (05:06:40).
 - Diff columns as above (CLB, INT, clock-row tiles excluded); "exact" also differs when nextpnr picks another site
   than Vivado (BRAM tile, CMT), "by type" does not.
 

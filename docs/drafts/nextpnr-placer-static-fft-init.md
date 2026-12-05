@@ -1,9 +1,9 @@
-# nextpnr-placer-static-fft-init (draft, not posted, not installed; 2026-11-15, dfxrr agent)
+# nextpnr-placer-static-fft-init (draft, not posted, not installed; 2026-11-15)
 
 Base: release 0047 (commit d493c819, tree a8ea2af6 = install/patches/nextpnr/TREE). Worktree
 build/src/nextpnr-dfxrr, branch dfxrr, commit d88dcfe6; build build/dfxrr/nextpnr-build (cmake options of
 build/nextpnr-build/r47), binary copy build/dfxrr/bin/nextpnr-fftfix (sha 1fc091f8). One file,
-common/place/placer_static.cc, +6 lines. Evidence and commands: docs/wip/dfx-reroute-determinism.md, part B.
+common/place/placer_static.cc, +6 lines.
 
 ## What goes wrong without it
 
@@ -37,7 +37,7 @@ that was not hit is unchanged.
   transform on private tables, the parallel result is kept): 1111 first-step repeats of the identical command.
   Without the fix: hft_tick 4 races in 430 runs, each of the 4 with a different penalty / steplen, and no other
   divergence; bram 0 in 281. With the fix (interleaved under the same load): hft_tick 0 races and 0 divergences in
-  400. Table in docs/wip/dfx-reroute-determinism.md.
+  400.
 - FASM against the installed 0047 binary, same command (no-option release-placer arguments, tuned chipdb, seed 1):
   bram, rv_soc, hft_tick IDENTICAL.
 

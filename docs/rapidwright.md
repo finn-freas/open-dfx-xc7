@@ -2,7 +2,7 @@
 
 RapidWright (github.com/Xilinx/RapidWright, Apache-2.0) is AMD's Java library that reads and writes Vivado design checkpoints (DCP).
 
-**Status: the tools are built and checked offline. No Vivado verdict yet.** Both Vivado jobs waited in the shared lock queue until the session ended. The 294-net import errors are therefore **not yet shown to be fixed**.
+**Status: the tools are built and checked offline. No Vivado verdict yet.** Both Vivado jobs waited in the shared lock queue and did not run. The 294-net import errors are therefore **not yet shown to be fixed**.
 
 ## Install (project-local, official sources only)
 - Location: `toolchain/rapidwright/`, gitignored through `toolchain/`.

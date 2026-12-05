@@ -154,7 +154,7 @@ the same hold slack, so the itemisation is consistent.
 | clock uncertainty | 0 | 0.035 | -0.035 | analysis (jitter) |
 | total | -0.626 | +1.028 | +1.654 | |
 
-So 2.736 ns is the missing router hold repair (route-timing agent) and -1.037 ns is nextpnr underestimating the
+So 2.736 ns is the missing router hold repair (route-timing work) and -1.037 ns is nextpnr underestimating the
 global clock network delay against Vivado's slow-corner model; the rest is small. Vivado's IBUF/BUFG are the same in
 both (1.489 / 0.096). The clock-tree delay belongs with route-delay calibration (Finding 13).
 
@@ -162,7 +162,7 @@ both (1.489 / 0.096). The clock-tree delay belongs with route-delay calibration 
 
 | gap | Vivado | ofx | why / what is needed |
 |---|---|---|---|
-| `pulse_width_clock` check | count | "-" | needs set_min_pulse_width in the XDC reader |
+| `pulse_width_clock` check | count | "-" | needs set_min_pulse_width in the XDC reader; see "Report options" for the exact missing input |
 | recovery/removal (`**async_default**`) | timed | timed, but as a synchronous input with the chipdb's SR stub (setup 0.100, hold 0.000 ns); ofx now groups them as `**async_default**` | correction: an earlier version of this table said "not timed"; x_arst shows 12 timed SR endpoints. Recovery/removal values: draft below |
 | SRL16E/SRLC32E | timed | no endpoint or startpoint (no arcs in the chipdb); check 16 lists them | draft below |
 | paths between unrelated clocks | timed ("Timed (unsafe)") | not timed; check 14 lists the pairs | draft below |
@@ -172,9 +172,66 @@ both (1.489 / 0.096). The clock-tree delay belongs with route-delay calibration 
 | multi-corner (slow/fast) | both corners | one corner | see below |
 | clock uncertainty, jitter, pessimism removal | per path | not printed | nextpnr's report has no clock path (only a clk-skew total when enabled) |
 | full clock path in report_timing | itemised | one "clock" line (launch minus capture) | nextpnr does not write clock network delays |
-| more than N paths per group, `-through` | yes | N per clock pair (`--report-paths N`) | needs a timer that answers queries, not a report file |
+| more than N paths per group, `-through` | yes | N per clock pair and check (`--report-paths N`), `-n` up to that, `--through` over those paths | an unlimited search needs a timer that answers queries, not a report file; see "Report options" |
 | unconstrained path details (`-report_unconstrained`) | paths | endpoint counts per pair | nextpnr writes no paths for untimed endpoints |
 | same routes in both timers | | | FIXED_ROUTE import (vivado/build_xroute.tcl) must route every net first |
+
+## Report options (`ofx timing -n`, `--through`, DFX, pulse width)
+
+- `ofx dfx build` passes `--report-paths N` ([timing] report_paths) to every nextpnr run through build_pr_native.py and,
+  when [timing] nextpnr is set, runs that binary instead of the variant's (ofx/_native_run.py). That replaces the nextpnr of the DFX builds: placement, routing and bitstream differ from a build without [timing] (measured: every fasm, frames and partial), so the byte-identity below holds for `report_paths` on the same binary, not for the binary swap. Before, only `ofx build`
+  did, so `ofx timing --dfx` had only the Fmax lines. With no [timing] section the job and the arguments are identical
+  to before (flow/timing_cli_test.py checks the argument list). The report patch is a no-op on FASM for the flat designs
+  (Method, step 1); the same check on examples/dfx_a50 (frames of both modules and the static) is to be run after the
+  next DFX build: build once without [timing], once with `nextpnr = timrep, report_paths = 10`, compare the `.fasm`
+  and `.frames` files with `cmp`.
+- `-n N`: the stored paths are the N of `--report-paths` per clock pair and check, so `-n` above that prints what exists
+  and says so per group. More needs a larger `report_paths` at build time (or `flow/dfx_retime.py --report-paths`
+  on a stored placement).
+- `--through GLOB`: the stored path lists every step with the cell pin on both ends and, on routing steps, the net
+  name, so pins and nets of those paths can be matched in order (several `--through`, as Vivado's `-through` lists,
+  but each list entry is one pattern: Vivado's `-through {a b}` OR-group is not supported, repeat the option for
+  AND-in-order). Not possible: a path that is not among the stored N (a through-filtered search of all paths), a
+  `-through` on a hierarchical pin that nextpnr flattened away, and `-to/-from` with `-through` on unconstrained paths.
+  What would have to be stored for a full `-through` search: every path through a pin, i.e. nextpnr answering
+  `report_timing -through` itself (a timer query by pin set), or the arrival/required time per timing-graph arc for
+  the whole design (`--report-arcs`, about 4-8 bytes times arcs: 10-100 MB on the CPU designs) so ofx can walk the
+  graph.
+- Pulse width / minimum period: already printed (Design Timing Summary WPWS/TPWS, the intra clock table, Pulse Width
+  Checks per clock) from the clock period of the pin's clock and the requirement table in ofx/timing.py CONFIG
+  `pulse_width` (FDRE/FDSE/FDCE/FDPE, BUFG, MMCME2/PLLE2 min/max period and pulse, LUTRAM, SRL, ICAPE2, XADC,
+  IDELAYCTRL, ISERDES/OSERDES, FIFO). nextpnr's chipdb has no such limits; the values are Vivado's reports of
+  speed grade -1 (31 lib pins, 29 exact). Missing, each with the data it needs: (1) RAMB18E1/RAMB36E1 and DSP48E1
+  limits per mode: the netlist has the parameters (READ_WIDTH_A/B, WRITE_WIDTH_A/B, DOA_REG/DOB_REG, RAM_MODE,
+  WRITE_MODE; DSP AREG/BREG/MREG/PREG, USE_MULT), the table needs Vivado `report_pulse_width -all` of one
+  design per mode (2.576-3.361 and 2.545-3.884 ns seen) to be filled; until then the largest value is used. (2)
+  other speed grades (-2, -3) and other primitives (BUFR, BUFIO, PLL outputs min period, OSERDES CLK, IDELAY,
+  GTP): the same reports for those. (3) `pulse_width_clock`: Vivado's check lists clock pins that have a pulse width
+  check but no clock (and clocks defined only by `set_min_pulse_width`); ofx needs the clock pins of the table's
+  primitives with no clock in the clock map (computable now) plus the XDC reader's `set_min_pulse_width`, which is not read.
+
+## To verify against the reference (not run: needs Vivado)
+
+Same placement as the Method section (build/timing_rv/xtime/src, timing_xtime2/3 runs). After the routed design:
+
+```
+report_timing -setup -max_paths 12 -nworst 12 -path_type full -sort_by group -file paths12.txt
+report_timing -setup -max_paths 12 -through [get_nets {<net>}] -file through_net.txt
+report_timing -setup -max_paths 12 -through [get_pins {<cell>/<pin>}] -file through_pin.txt
+report_pulse_width -all_violators -file pw_all.txt
+check_timing -verbose -file ct.txt
+```
+
+Expected formats: `-max_paths 12 -nworst 12` prints up to 12 paths per path group ("Max Delay Paths" block, one
+`Slack (MET|VIOLATED) :` per path, in group order); compare with `ofx timing -n 12`, which prints up to 12 per
+clock pair and check, so the first K paths per group should be the same endpoints (names as Vivado's, order by slack;
+slack values differ by the timer offset in the table above). `-through` is a path filter: the paths must be a
+subset of the unfiltered list, and for a net on the worst path both tools must list that path first; compare
+`ofx timing --through '<net>' -n 12` with `through_net.txt` by endpoint name. Pulse width: `pw_all.txt` rows (Check
+Type, Lib Pin, Required, Actual, Slack, Location, Pin) against the Pulse Width Checks block; for a design with a
+BRAM or DSP in a mode not yet in the table, add the row to `pulse_width` with `mode_dependent` cleared and the
+mode noted. For the DFX part: `ofx timing --dfx` on `examples/dfx_a50` after a build with `[timing]` set must show
+the same Timing Details blocks as `ofx timing` does on a flat build.
 
 ## Multi-corner (deferred)
 

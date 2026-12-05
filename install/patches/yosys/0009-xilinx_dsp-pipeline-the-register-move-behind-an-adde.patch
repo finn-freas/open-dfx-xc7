@@ -1,0 +1,89 @@
+From c359d40e79ec2ab9ea303eb610174b1b915e5c60 Mon Sep 17 00:00:00 2001
+From: ofx <ofx@localhost>
+Date: Wed, 25 Nov 2026 12:30:00 -0500
+Subject: [PATCH] xilinx_dsp -pipeline: the register move behind an adder tree
+ only for a  single adder; deeper trees with -pipeline-deep-move
+
+A register after a tree of more than one fabric adder stays in the fabric
+unless -pipeline-deep-move is given: the deeper move puts the whole tree
+into the next pipeline stage and its function is not proven on every
+design. Line-neutral up to the pass struct: no NEW_ID line moves.
+---
+ techlibs/xilinx/xilinx_dsp.cc | 21 +++++++++++++++------
+ 1 file changed, 15 insertions(+), 6 deletions(-)
+
+diff --git a/techlibs/xilinx/xilinx_dsp.cc b/techlibs/xilinx/xilinx_dsp.cc
+index 9bbe809..4a93990 100644
+--- a/techlibs/xilinx/xilinx_dsp.cc
++++ b/techlibs/xilinx/xilinx_dsp.cc
+@@ -864,7 +864,7 @@ static void xilinx_dsp_merge_input_ffs(Module *module)
+ 
+ 
+ 
+-static void xilinx_dsp_retime_output_ffs(Module *module)
++static void xilinx_dsp_retime_output_ffs(Module *module, bool deep_move = false)
+ {
+ 	SigMap sigmap(module);
+ 	FfInitVals initvals(&sigmap, module);
+@@ -980,8 +980,8 @@ static void xilinx_dsp_retime_output_ffs(Module *module)
+ 			}
+ 			by_dsp[pbit.at(bit)].append(bit);
+ 		}
+-		if (!ok)
+-			continue;
++		if (!ok || (GetSize(adders) > 1 && !deep_move)) { if (ok) log("  kept register %s in the fabric: a tree of %d adders (moved only with -pipeline-deep-move)\n", log_signal(ff.sig_q), GetSize(adders));
++			continue; }
+ 
+ 		dict<SigBit, SigBit> rmap;
+ 		for (auto &it : by_dsp) {
+@@ -1119,20 +1119,25 @@ struct XilinxDspPass : public Pass {
+ 		log("            merged first, so that they can be packed as A2REG/B2REG;\n");
+ 		log("          - a register after a fabric adder tree of DSP outputs (e.g. the\n");
+ 		log("            partial products of a wide multiplier) is moved back to the\n");
+-		log("            DSP outputs and packed into PREG where 'PCOUT' is unused.\n");
++		log("            DSP outputs and packed into PREG where 'PCOUT' is unused, when\n");
++		log("            the tree is a single adder.\n");
+ 		log("\n");
+ 		log("    -pipeline-cascade\n");
+ 		log("        (with -pipeline) [AB]COUT -> [AB]CIN cascades are also found through\n");
+ 		log("        two registers when the upstream DSP uses A1REG/B1REG ([AB]CASCREG=2),\n");
+ 		log("        which moves a fabric delay line into the DSP cascade.\n");
+ 		log("\n");
++		log("    -pipeline-deep-move\n");
++		log("        (with -pipeline) also move a register behind an adder tree of more\n");
++		log("        than one adder (its function is not proven on every design).\n");
++		log("\n");
+ 	}
+ 	void execute(std::vector<std::string> args, RTLIL::Design *design) override
+ 	{
+ 		log_header(design, "Executing XILINX_DSP pass (pack resources into DSPs).\n");
+ 
+ 		std::string family = "xc7";
+-		bool pipeline = false, pipeline_cascade = false;
++		bool pipeline = false, pipeline_cascade = false, pipeline_deep_move = false;
+ 		size_t argidx;
+ 		for (argidx = 1; argidx < args.size(); argidx++)
+ 		{
+@@ -1148,6 +1153,10 @@ struct XilinxDspPass : public Pass {
+ 				pipeline_cascade = true;
+ 				continue;
+ 			}
++			if (args[argidx] == "-pipeline-deep-move") {
++				pipeline_deep_move = true;
++				continue;
++			}
+ 			break;
+ 		}
+ 		extra_args(args, argidx, design);
+@@ -1203,7 +1212,7 @@ struct XilinxDspPass : public Pass {
+ 			}
+ 
+ 			if (pipeline && family == "xc7")
+-				xilinx_dsp_retime_output_ffs(module);
++				xilinx_dsp_retime_output_ffs(module, pipeline_deep_move);
+ 		}
+ 	}
+ } XilinxDspPass;
+-- 
+2.53.0
+

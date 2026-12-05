@@ -1,4 +1,4 @@
-# Upstream drafts: index (NOTHING here has been posted; posting needs the user's approval)
+# Patches prepared for upstream: index (none has been posted yet)
 
 Every patch below was compiled and tested offline on 2026-11-05. None has run on hardware. Details, evidence and log paths are in each .md.
 

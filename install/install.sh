@@ -577,7 +577,7 @@ plugin_markers() {
     [ "$DRY_RUN" = 1 ] && { echo "[dry] write $PLUGINS/xilinx_dsp_qor.default-safe, $PLUGINS/xilinx_dsp_init.default-safe"; return; }
     [ -f "$PLUGINS/xilinx_dsp_qor.so" ] && [ -f "$PLUGINS/xilinx_dsp_init.so" ] || die "plugin_markers: a DSP plugin is missing in $PLUGINS"
     { echo "$(sha256sum "$PLUGINS/xilinx_dsp_qor.so" | cut -d' ' -f1)  xilinx_dsp_qor.so"
-      echo "# carries install/patches/yosys 0004-0008 (dsp-init, -pipeline guards, pre-adder, clock edge, cascade gate)"
+      echo "# carries install/patches/yosys 0004-0009 (dsp-init, -pipeline guards, pre-adder, clock edge, cascade gate, one-adder move)"
     } | put_text "$PLUGINS/xilinx_dsp_qor.default-safe"
     { echo "$(sha256sum "$PLUGINS/xilinx_dsp_init.so" | cut -d' ' -f1)  xilinx_dsp_init.so"
       echo "# carries install/patches/yosys-dsp-init 0001-0003 (dsp-init, pre-adder, clock edge)"

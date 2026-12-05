@@ -1,6 +1,6 @@
 # Draft issue for f4pga/prjxray-db: no ISERDESE2/OSERDESE2 timing in the IOI SDF files
 
-Not posted. Needs the user's approval.
+Not posted.
 
 ## Title
 artix7 timings: IOI3 SDF files have IDELAYE2 and ILOGIC IFF cells but no ISERDESE2/OSERDESE2

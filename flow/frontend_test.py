@@ -425,6 +425,100 @@ def t_ofx_bad_value(out):
         raise AssertionError("frontend = \"verific\" accepted")
 
 
+DFX_RM_SV = """package rm_pkg;
+  typedef struct packed { logic [31:0] a; logic [31:0] b; } pair_t;
+endpackage
+module rm_core import rm_pkg::*; (input logic valid, input logic [9:0] funct, input logic [31:0] rs1,
+                                  input logic [31:0] rs2, output logic [31:0] rd, output logic ready);
+  pair_t p;
+  assign p = '{a: rs1, b: rs2};
+  assign rd = funct[0] ? (p.a | ~p.b) : (p.a & ~p.b);
+  assign ready = valid;
+endmodule
+"""
+
+
+def dfx_build(out, name, rm_sv=False, frontend=None, prep=None):
+    d = out / "dfx" / name
+    if d.exists():
+        shutil.rmtree(d)
+    shutil.copytree(ROOT / "examples" / "dfx_a50", d, ignore=shutil.ignore_patterns("build"))
+    if rm_sv:
+        (d / "rm" / "rm_core_andn.v").write_text(DFX_RM_SV)
+    if prep:
+        prep(d)
+    if frontend:
+        t = (d / "ofx.toml").read_text().replace("seed = 1\n", f'seed = 1\nfrontend = "{frontend}"\n')
+        (d / "ofx.toml").write_text(t)
+    r = subprocess.run([sys.executable, str(ROOT / "bin" / "ofx"), "-p", str(d), "dfx", "build", "--run"],
+                       capture_output=True, text=True)
+    return d, r, d / "build" / "dfx" / "router"
+
+
+def norm(p, d):
+    return p.read_text().replace(str(d), "X")
+
+
+def t_dfx_auto_identity(out):
+    da, ra, oa = dfx_build(out, "auto")
+    db, rb, ob = dfx_build(out, "builtin", frontend="builtin")
+    assert ra.returncode == 0 and rb.returncode == 0, (ra.stdout[-600:], rb.stdout[-600:])
+    rec = json.loads((oa / "frontend_dfx.json").read_text())["sets"]
+    assert len(rec) == 3 and all(v["frontend"] == "builtin" for v in rec.values()), rec
+    assert "read_slang" not in (oa / "static_synth.log").read_text()
+    for f in ("static_synth.json", "rm_xor_synth.json", "rm_andn_synth.json", "cfg_xor_linked.json",
+              "cfg_andn_linked.json", "xor_n/dfx_a50.fasm", "andn_n/dfx_a50.fasm"):
+        assert norm(oa / f, da) == norm(ob / f, db), f"auto and builtin differ in {f}"
+
+
+def t_dfx_sv_fallback(out):
+    d, r, o = dfx_build(out, "sv_rm", rm_sv=True)
+    assert r.returncode == 0, r.stdout[-800:] + r.stderr[-800:]
+    rec = {Path(k.split()[-1]).name: v["frontend"] for k, v in json.loads((o / "frontend_dfx.json").read_text())["sets"].items()}
+    assert rec == {"stub_rm_slot.v": "builtin", "rm_core_xor.v": "builtin", "rm_core_andn.v": "slang"}, rec
+    assert "read_slang" in (o / "rm_andn_synth.log").read_text()
+    assert "read_slang" not in (o / "rm_xor_synth.log").read_text()
+    assert "read_slang" not in (o / "static_synth.log").read_text()
+    assert "yosys-slang for rm_shell_native.v, rm_core_andn.v" in r.stdout, r.stdout[-800:]
+    assert (o / "andn_n" / "dfx_a50.bit").exists() and (o / "xor_n" / "dfx_a50.bit").exists()
+
+
+def t_dfx_forced_builtin_fails(out):
+    d, r, o = dfx_build(out, "sv_rm_builtin", rm_sv=True, frontend="builtin")
+    assert r.returncode != 0 and not (o / "rm_andn_synth.json").exists(), "builtin cannot read the SV RM"
+
+
+def t_dfx_missing_source_no_fallback(out):
+    def prep(d):
+        (d / "rm" / "rm_core_andn.v").unlink()
+        old = d / "build" / "dfx" / "router"
+        old.mkdir(parents=True)
+        (old / "rm_xor_synth.json").write_text("{}")
+    d, r, o = dfx_build(out, "missing_src", prep=prep)
+    txt = r.stdout + r.stderr
+    assert r.returncode != 0 and "read_slang" not in txt and "frontend: yosys-slang" not in txt, txt[-600:]
+    assert "rm_core_andn.v" in txt, txt[-600:]
+    assert not (o / "rm_andn_synth.json").exists() and not (o / "static_synth.json").exists(), "nothing synthesized"
+
+
+def t_dfx_plugin_stale(out):
+    d, r, o = dfx_build(out, "stale", rm_sv=True)
+    assert r.returncode == 0, r.stdout[-600:]
+    f = o / "frontend_dfx.json"
+    rec = json.loads(f.read_text())
+    assert rec["slang_plugin_sha256"] == defaults.slang_sha256({}), rec
+    marker = o / "marker"
+    marker.write_text("x")
+    for sha, stale in ((defaults.slang_sha256({}), False), ("0" * 64, True)):
+        rec["slang_plugin_sha256"] = sha
+        f.write_text(json.dumps(rec))
+        rr = subprocess.run([sys.executable, str(ROOT / "bin" / "ofx"), "-p", str(d), "dfx", "build"],
+                            capture_output=True, text=True)
+        assert ("the yosys-slang plugin changed" in rr.stdout) == stale, (sha, rr.stdout[-600:], rr.stderr[-300:])
+        if stale:
+            break
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", default=str(ROOT / "build" / "frontend_test"))

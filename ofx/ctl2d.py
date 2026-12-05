@@ -8,7 +8,7 @@ reset / enable into the D cone. Before that, each selected Q wire gets an explic
 the flip-flop the first synthesis mapped it to (an FDSE without INIT comes up 1; the FDRE that replaces it would come
 up 0 without it). A flip-flop is kept only if its pin-aware figure drops by more than `keep`; the result is used only
 if the pin-aware worst does not rise and the worst-50 mean rises by at most `accept`; otherwise the first netlist
-stays. Rule and evidence: docs/drafts/synth-ctl2d.md, docs/wip/synth-round3.md, docs/wip/ctl2d-product.md."""
+stays. Rule and evidence: docs/drafts/synth-ctl2d.md."""
 import json
 import re
 import statistics

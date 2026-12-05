@@ -28,7 +28,6 @@ placer.  A member without a bel of its type in its pblock is an error.
 The block RAM regrowth after placement now honours a cell's region.
 
 The router is not constrained: a Region bounds bels only.
-
 ---
  himbaechel/uarch/xilinx/bram_place.cc   |   4 +-
  himbaechel/uarch/xilinx/pack.cc         |   4 +

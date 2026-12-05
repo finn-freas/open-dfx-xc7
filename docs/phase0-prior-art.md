@@ -52,7 +52,7 @@ Method: repos were cloned with `--filter=blob:none` into `~/open-dfx-xc7/upstrea
   - `-o holdbufs=` re-creates the reference's hold-fix buffers.
   - Tiles touched by locked routing are closed to new cells.
   - Options are at `himbaechel/uarch/xilinx/xilinx.cc:85-94`, implementation at `:700-885`.
-  - The PR's own claims: 0 differing FASM features on a small BSCAN/BRAM test; 27 differing `NOCLKINV` features on a 17k-cell VC707 design. Those numbers come from the PR body (it is AI-assisted, "Generated with Claude Code"). **I have not reproduced them.**
+  - The PR's own claims: 0 differing FASM features on a small BSCAN/BRAM test; 27 differing `NOCLKINV` features on a 17k-cell VC707 design. Those numbers come from the PR body (it is AI-assisted). **I have not reproduced them.**
   - Relevance: PR #30 gives *static-side identity*, i.e. the same static bits across builds. It does **not** keep the new logic's routing inside a region, and it doesn't stop new nets from using wires inside the RM region.
 - Related open issue: openXC7/nextpnr #36 "region-aware clocking pass" (clock-region work, not PR).
 

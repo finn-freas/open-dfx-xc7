@@ -1,5 +1,5 @@
 """Import mode of an exact-import result (vivado/build_rte.tcl output dir), and a guard against tables that pair results
-of different modes (docs/wip/exact-import-fix.md "xr as the default (2026-11-15)").
+of different modes.
 
 Modes, from the output (import_mode.txt, place_log.txt, verify_place.txt, verify_all.txt, slack.txt, status.txt):
   old         no xf / lr lines: place_cell in the old order (plain names imported before 2026-11-15)
@@ -226,8 +226,7 @@ def label(m):
 
 def _stop(msg):
     sys.stderr.write(f"\nERROR exact_mode: {msg}\nRe-import in one mode (flow/exact_lr.py --run NAME -> xr_NAME, "
-                     f"flow/exact_xf.sh --run NAME -> xf_NAME) and read those names; never mix modes "
-                     f"(docs/wip/exact-import-fix.md).\n")
+                     f"flow/exact_xf.sh --run NAME -> xf_NAME) and read those names; never mix modes.\n")
     sys.exit(3)
 
 

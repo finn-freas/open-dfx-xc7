@@ -27,7 +27,7 @@ and the timing reports are those of 0049 / 0050.
   installed model (a diagnostic).
 
 No chipdb change. Source: build/holdres/nextpnr branch holdres c8aed31b..8d992b8d and build/rel51/nextpnr branch
-rel51-dev 425b1a15, squashed (docs/wip/release-0051.md).
+rel51-dev 425b1a15, squashed.
 ---
  common/kernel/timing.cc                     |  13 +-
  common/kernel/timing.h                      |   5 +

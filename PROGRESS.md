@@ -1,6 +1,6 @@
 # PROGRESS
 
-## Current status: see docs/RESUME.md "STATE 2026-11-22" (this section was written 2026-11-05, evening).
+## Current status (this section was written 2026-11-05, evening).
 - Everything is offline; nothing has run on hardware (as of 2026-11-05).
 - **Feature checklist against Vivado DFX:** docs/dfx-vs-vivado.md.
 - **Default flow:** native confinement in a patched nextpnr (docs/phase8, 9, 11).
@@ -156,11 +156,6 @@ GO (see docs/phase0-prior-art.md). Phase 1 approved and started 2026-11-04.
   - 31 byteman-applied bitstreams: 11/11 each. The frames byteman omitted are filled from the base; each filled frame is asserted identical in base and target.
   - Negative controls fail.
 - flow/region2v.py: region bits → netlist from prjxray-db only. Sim (3582 vectors) plus Yosys SAT equivalence against the RTL: all builds and byteman results PASS/PROVED; 6/6 corrupted controls detected.
-- Agents in progress:
-  - flow/region2v.py: region bits → netlist → sim against the RTL;
-  - fasm2bels on whole bitstreams;
-  - build env plus compiling the nextpnr/openFPGALoader drafts;
-  - Vivado gap analysis (docs/gap-vivado.md).
 
 ## Drafts for the user (nothing pushed or posted)
 - docs/drafts/prjxray-db-icap-bits.md: issue draft.
@@ -170,7 +165,6 @@ GO (see docs/phase0-prior-art.md). Phase 1 approved and started 2026-11-04.
 
 ## Blocked on the user
 - A board (Arty A7-35T). The hardware test is deliberately deferred until the offline evidence is complete (user, 2026-11-05).
-- The build environment and safe package installs are allowed (user, 2026-11-05). Fetches may still need the user to run `! git clone` when the permission classifier blocks them.
 
 ## Open questions
 - Board not bought yet (Arty A7-35T planned).

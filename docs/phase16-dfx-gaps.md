@@ -66,11 +66,11 @@ Evidence: `retime/rv_pr.log`, `retime/rv_ppt_recheck.log`, `retime/*/*/retime.js
 
 ## 4. Vivado's DFX build of the same design (build quality, matrix row 15 / "DFX build quality")
 
-**Update 2026-11-10: first run done at 5 ns (xor + greybox), results in docs/phase17-dfx-quality.md §6.3. State of 2026-11-08 below.** Not run then. The queue (now one design per Vivado invocation, slot 3, `docs/wip/dfx-gaps/job_vq.sh`)
+**Update 2026-11-10: first run done at 5 ns (xor + greybox), results in docs/phase17-dfx-quality.md §6.3. State of 2026-11-08 below.** Not run then. The queue (now one design per Vivado invocation, slot 3)
 finished the DSP fuzz (§6) and the xc7a50t/xc7a100t die builds (§7), then stopped at the wind-down before
 dfx_rv_p10/p5 and the xtime runs. Until those run, the per-RM Fmax/area/partial-size/build-time comparison below has
-only the open side. Earlier note: the Vivado slot was held by the placer/router/benchmark agents for the whole session
-(from 21:43, when my queue started, to the end of the session it never found `vivado.lock` free with no other `vivado.exe` running), so there are no Vivado
+only the open side. Earlier note: the Vivado slot was held by other placer/router/benchmark jobs
+(from 21:43, when the queue started, it never found `vivado.lock` free with no other `vivado.exe` running), so there are no Vivado
 numbers here; none are estimated. What is ready:
 
 - `vivado/build_dfx_rv.tcl` + `vivado/run_dfx_rv.sh NAME PERIOD_NS`: Vivado's DFX flow on the same RTL and pblock
@@ -83,7 +83,7 @@ numbers here; none are estimated. What is ready:
 - `flow/dfx_vivado_compare.py`: the per-RM table (Fmax of both tools with the timer named, area, partial bytes,
   build time) from those outputs; today it prints only the open side (e.g. rv_ppt xor: 32 LUT + 1 FF in the
   region, 59,272 B partial, 6.6 s nextpnr; anchor flow xor: 140 LUT + 33 FF including the anchors).
-- The queue that runs all Vivado jobs of this phase in ~20-minute invocations: `docs/wip/dfx-gaps/job_vq.sh`.
+- The queue that runs all Vivado jobs of this phase in ~20-minute invocations.
 
 ## 5. Partition pins (matrix row 6)
 
@@ -144,8 +144,8 @@ TOP/BOT case); partpin_check 4/4 PASS.
 - Without fixed endpoints static is 12.86 MHz faster at seed 2 and every RM improves, but add stays 0.11 MHz below
   the anchor flow and rot 2.34/2.49 MHz below rv_pp and the anchor flow. So the selection does not make rv_ppt beat
   the references at every seed.
-- Seeds 1 and 3 without fixed endpoints: not finished (their nextpnr runs waited behind the placer agents with
-  `OFX_MAX_NEXTPNR=1`; stopped at the end of the session; resume with `docs/wip/dfx-gaps/job_s13.sh`).
+- Seeds 1 and 3 without fixed endpoints: not finished (their nextpnr runs waited behind other placer jobs with
+  `OFX_MAX_NEXTPNR=1` and were stopped).
 - Not done: a feedback loop that moves pins or endpoints using per-net slack from the module builds. The DFX stacks
   have no `--report-paths`, so per-net slacks would need the timing-report draft on the partpin3 stack first.
 
@@ -234,7 +234,7 @@ then phase 10's check `flow/vivado_variant_compare.sh` (partial.py on Vivado's o
 - Vivado's own side on xc7a50t (`C:/Users/finnf/open-dfx-xc7-vivado/build/dfx_dev_xc7a50t/`): WNS at 10 ns 4.155 ns
   (rm_xor) / 3.582 ns (rm_andn), Vivado's timer; rm_xor in the pblock 42 LUT + 1 FF; pr_verify compatible (194 static
   cells, 1520 static pips compared).
-- Resume: `nohup setsid bash docs/wip/dfx-gaps/job_vq.sh &` (skips finished builds), then `bash build/vq/die_check.sh
+- Resume: the queue of Vivado jobs (skips finished builds), then `bash build/vq/die_check.sh
   xc7a200t xc7a200tsbg484-1`. Ready: `designs/dfx_dev/` (the same RTL as `examples/dfx_a50`,
 module `top`, RMs as `rm_slot` with the rv_ppt shell, per-die pin XDCs) and `vivado/build_dfx_dev.tcl` (build_dfx.tcl
 with the part as an argument, plus the static pip dump), for xc7a50tcsg324-1, xc7a100tcsg324-1, xc7a200tsbg484-1.

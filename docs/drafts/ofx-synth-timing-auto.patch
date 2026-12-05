@@ -1,4 +1,4 @@
-Draft (synth-gap round 2, docs/wip/synth-gap.md section 7): synth_depth = "auto" maps with the timing mapping and keeps it
+Draft (synth-gap round 2): synth_depth = "auto" maps with the timing mapping and keeps it
 when the depth model (ofx/depth_model.py) puts the mean of its 50 worst endpoints > 0.05 ns earlier than the mapping auto
 chose before; otherwise one extra yosys run with that mapping. Applies with patch -p1 on top of the committed opt-in
 (synth_depth = "timing"). NOT adopted: the product check fails on rv_big (-1.3 %); tested in build/sgsh/ofxn.

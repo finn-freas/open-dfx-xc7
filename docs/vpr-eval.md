@@ -24,7 +24,7 @@ idea is worth testing cheaply: VPR's place-delay table measured from the routing
 
 | piece | what it does |
 |---|---|
-| VTR `vtr-verilog-to-routing` @ 25e723a24 | v8.0.0-5699: the `vtr-optimized` build that F4PGA's f4pga-examples `xc7/environment.yml` pins. `make -j2 vpr` in toolchain/vtr/vtr-verilog-to-routing (build notes in docs/wip/vpr.md), not committed. |
+| VTR `vtr-verilog-to-routing` @ 25e723a24 | v8.0.0-5699: the `vtr-optimized` build that F4PGA's f4pga-examples `xc7/environment.yml` pins. `make -j2 vpr` in toolchain/vtr/vtr-verilog-to-routing, not committed. |
 | F4PGA arch packages | `symbiflow-arch-defs-{install-xc7,xc7a50t_test}-007d1c1` (20220920-124259) from F4PGA's GCS bucket, the URLs in f4pga-examples docs/getting.rst. Contents: arch.timing.xml, a 2.75 GB rr graph, lookahead, place delay, grid map, pinmaps. VPR warns that the arch was made for VPR c012f19d3 and runs anyway. |
 | flow/vpr_export.py | Takes our yosys JSON (the same netlist as the base runs) through F4PGA's xc7_vpr techmaps only (carry_map, fix_xc7_carry.py, clean_carry_map, cells_map) and writes eblif. Nothing is re-synthesised, so every VPR atom traces back to one of our cells. |
 | flow/vpr_run.sh | VPR pack once, then place per seed with F4PGA's xc7 option set (platforms.yml). I/O is fixed to the XDC pins (flow/vpr_ioplace.py). `VPR_TAG=hi`: `--inner_num 5`. |
@@ -76,7 +76,7 @@ Source: flow/vpr_report.py. Vivado runs are in C:\Users\finnf\open-dfx-xc7-vivad
 | rv_big | VPR `--inner_num 5` + nextpnr | 88.05 / 86.49 / 85.58 | 86.71 | 86.71 | 37346 | 670 | 38.9 | 5.05 | 713 | 53 % | 49 % | 30 / 87 / 43 |
 
 Vivado placing and routing the same yosys netlist itself, same harness (build_rte.tcl `vref` mode, no opt_design,
-run by another agent): rv_soc 136.0 MHz (WNS -2.352; 148.3 with ICAP excluded), bram 164.1 MHz (WNS -1.095),
+run separately): rv_soc 136.0 MHz (WNS -2.352; 148.3 with ICAP excluded), bram 164.1 MHz (WNS -1.095),
 rv_big 110.9 MHz (WNS -4.018).
 
 Reading:

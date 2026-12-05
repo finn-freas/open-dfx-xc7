@@ -9,7 +9,6 @@ whole configuration memory and makes partial reconfiguration impossible.
 With --partial (7-series, SRAM/MEM mode only) JPROGRAM, the INIT_B poll
 and the following 10000-cycle wait are skipped, and JSTART is not sent
 after the data load. The final IR capture / STAT readout is kept.
-
 ---
  src/main.cpp   |  9 +++++++--
  src/xilinx.cpp | 49 ++++++++++++++++++++++++++++++++++++-------------

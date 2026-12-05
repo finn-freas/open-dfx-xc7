@@ -29,5 +29,4 @@
      gap is in the detailed packing/legalisation and the delay model, not the global shape.
 - **Effort spent:** about 1 working day, including the environment, two upstream fixes, the bridge, 45 nextpnr runs
   and @@NVIV@@ Vivado runs.
-  - About half of the Vivado time was waiting for slots: other queues held slot 1 back to back, and the coordinator's
-    priority windows applied.
+  - About half of the Vivado time was waiting for slots: other queues held slot 1 back to back.

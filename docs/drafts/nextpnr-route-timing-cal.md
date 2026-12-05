@@ -42,7 +42,7 @@ result is a single value for min and max).
 ## Clock leaf and carry chain (2026-11-06, JSON v2: build/chipdb-rcal2/route_timing_xc7a35t_1.json)
 - Clock tree: on the identical implementations, every BUFG -> FF clock-pin arc (all of them use one HCLK leaf pip)
   is 0.77-0.78 ns shorter in nextpnr than in Vivado: blinky -770, rv_soc -779 (879 arcs), bram -780 ps, mean
-  1.675 ns Vivado vs 0.896 ns nextpnr on rv_soc. This agrees with the XDC agent's 0.72 ns on one placement.
+  1.675 ns Vivado vs 0.896 ns nextpnr on rv_soc. This agrees with the 0.72 ns measured in the XDC work on one placement.
   v2 adds a class `clock_leaf` (`^HCLK_LEAF_CLK_B_(TOP|BOT)\d+$`, +775 ps slow). Check on blinky (qorperm,
   `-o lut-perm-timing`, build/chipdb-rcal2/check): the clock-pin interconnect in the SDF is 0.896 ns with v1 and 1.671
   ns with v2 (Vivado 1.645 on the identical blinky implementation). Fmax is unchanged (the add cancels in the

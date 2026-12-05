@@ -1,9 +1,9 @@
 # Draft: `ctl2d`, late synchronous set / reset / enable back into D (synthesis round 3, opt-in, not wired into ofx)
 
 Wired as the opt-in key `[build] ctl2d` on branch `ctl2d` (ofx/ctl2d.py, 2026-11-23); on today's default mapping
-through `ofx build` it measured +0.58 % (t 0.82, n 30), not adopted: docs/wip/ctl2d-product.md.
+through `ofx build` it measured +0.58 % (t 0.82, n 30), not adopted.
 
-Evidence and verdict: docs/wip/synth-round3.md. Reference copies of the prototype scripts: docs/drafts/synth-ctl2d/
+Reference copies of the prototype scripts: docs/drafts/synth-ctl2d/
 (they were run from build/syn3/, whose layout their paths assume: `ROOT = parents[2]`).
 
 ## What it does
@@ -36,4 +36,4 @@ term) must not prove.
 - ofx already resynthesizes after a first yosys run (`synth_redo`); ctl2d needs the same plus the pin-aware model
   (flow/synth_depth.py analyse) on the first netlist, and one or two more yosys runs.
 - The selection is per netlist draw: the same RTL under another source naming selects different registers.
-- A default would need the rule's full product check (docs/wip/synth-round3.md, "What a default would need").
+- A default would need the rule's full product check ("What a default would need").

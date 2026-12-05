@@ -8,7 +8,7 @@ experiment tree build/src/nextpnr-pack carries the same code plus the other pack
 
 ## Why
 With the LUT pin locks of nextpnr's routing removed, Vivado's router reaches +4.9 .. +15.7 % more Fmax on the very
-same sites and bels (docs/wip/packing-decomposition.md, "nfree"): about half of the gap between cb_all2 and Vivado's
+same sites and bels ("nfree"): about half of the gap between cb_all2 and Vivado's
 own placement in the exact import is the pin assignment. nextpnr's router already permutes LUT inputs
 (LUT_PERMUTATION pips with per-pin delays), but the result is not ordered by criticality: on rv_soc s1 only 25 of 812
 single LUTs have their inputs in slack order.
@@ -24,14 +24,14 @@ After router2 has finished (XilinxImpl::postRoute, before fixup_routing):
 4. the nets of the reordered inputs are ripped up and router2 runs again (incremental).
 LUT RAM / SRL letters and LUTs with constant inputs are skipped. Without the option nothing runs (FASM identical to
 cb_all2 on rv_soc, bram, rv_mul, rv_big seeds 1-3). The run used for the numbers is `lut-pin-sort=1,3` (pk_ps1m3 in
-flow/pk_bench.py). Cost: +10-20 s per design (one more timing analysis and an incremental route).
+the packing benchmark script). Cost: +10-20 s per design (one more timing analysis and an incremental route).
 
 ## Checks
 - rv_soc s1, s2, s3 bitstreams decode (fasm2bels) and pass the firmware bench 11/11 (flow/dpl_check.sh).
 - The second route ends with 0 overused wires and router1's legality check routes 0 arcs.
 - Not run: release_regress.sh, eth / DSP designs' functional checks (rv_mul / rv_big cannot be decoded: DSP tiles).
 
-## Results (Vivado timer; docs/wip/packing-decomposition.md "Evaluation" has the tables)
+## Results (Vivado timer)
 - Exact import (Vivado routes to our pins), `lut-pin-sort=1,3`, 3 seeds x 4 designs against cb_all2 on the same seed:
   rv_soc +12.2 +8.0 +11.5, bram -0.3 -0.9 +3.2, rv_big +13.7 +4.8 -0.9, rv_mul +4.4 +8.7 +14.1 %; mean +6.5 % (t 4.0).
   `1,7` gives the same pins on all 12 runs, hence the same exact import.

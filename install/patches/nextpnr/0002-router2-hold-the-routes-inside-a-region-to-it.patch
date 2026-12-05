@@ -25,7 +25,6 @@ is left alone.  Off by default.
 xilinx: a pblock with EXCLUDE_PLACEMENT, or with CONTAIN_ROUTING true,
 now holds its routing: its piplocs are the tiles of its sites and, beside
 each, the interface and INT_L/INT_R tiles that serve it.
-
 ---
  common/kernel/command.cc         |   5 +
  common/route/router2.cc          | 262 ++++++++++++++++++++++++++++++-

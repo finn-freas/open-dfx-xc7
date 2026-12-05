@@ -1,0 +1,583 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Finn Freas <finn.freas@gmail.com>
+Date: Thu, 3 Dec 2026 03:03:38 -0500
+Subject: [PATCH] router2: opt-in own-branch pass after the critical re-route
+ (--router2-opt critBranch=N), with the hold-fix take-back
+
+For the N connections with the worst setup slack (single physical sink pin), a route over wires held by non-critical
+connections (other nets whose every sink keeps slack >= the pass-start worst slack + critBranchKeep, or other sinks of
+the same net behind a shared, detoured trunk) is taken when it beats the best legal route by critBranchMinGain and
+every ripped connection is routed again over free wires with its slack kept; bounded per move (critBranchNets,
+critBranchArcs) and by a deterministic search budget (critBranchBudget). The routing of before the pass is restored
+unless the worst setup slack improves and the arch binds the result. The pass runs once per flow, after the first
+routing only (the hold-fix re-route builds its router2 configuration with critBranch = 0; nothing is stored in the
+design). It keeps a copy of only the nets a kept move changes; every router2 run clears a copy left by an earlier run.
+
+Hold-fix take-back: when the own-branch pass kept changes and a hold-fix pass breaks the setup rule, the routing of
+before the own-branch pass, the netlist and connection indices of the fix entry and the random state are put back and
+the whole hold fix runs again, before any target undo; that rerun is the fix of a build without the option (target
+undo and its fallback included). The take-back acts only when a hold-fix pass breaks the setup rule. Otherwise the
+option changes the routing the hold fix starts from, and the hold result can differ in either direction from a build
+without it.
+
+Absent option: no code path runs and no setting is created; the FASM equals that of the build without this patch.
+
+Squash of: 119ddb9e 2acfcdc3 373282be 07da45b4 c4848ece (branch critbranch), as rebased on undotgt (critbranch-ut
+677c659b e3a482c2 d91f098c 7652e3ad e167644a), 0c0bde9c (take-back before the target undo) and 3160206b (the copy is
+cleared at the start of every router2 run).
+---
+ common/kernel/context.h             |   5 +
+ common/route/router2.cc             | 355 +++++++++++++++++++++++++++-
+ common/route/router2.h              |  12 +
+ himbaechel/uarch/xilinx/hold_fix.cc |  59 ++++-
+ 4 files changed, 425 insertions(+), 6 deletions(-)
+
+diff --git a/common/kernel/context.h b/common/kernel/context.h
+index 716b06da..66dc118a 100644
+--- a/common/kernel/context.h
++++ b/common/kernel/context.h
+@@ -23,6 +23,7 @@
+ 
+ #include <boost/lexical_cast.hpp>
+ #include <functional>
++#include <tuple>
+ 
+ #include "arch.h"
+ #include "deterministic_rng.h"
+@@ -41,6 +42,10 @@ struct Context : Arch, DeterministicRNG
+ 
+ 
+     std::function<int(PipId)> crit_reroute_exit_class;
++
++
++
++    dict<IdString, std::vector<std::tuple<WireId, PipId, PlaceStrength>>> crit_branch_before;
+     bool force = false;
+ 
+     // Should we disable printing of the location of nets in the critical path?
+diff --git a/common/route/router2.cc b/common/route/router2.cc
+index ba2df77c..9d5221f0 100644
+--- a/common/route/router2.cc
++++ b/common/route/router2.cc
+@@ -2975,9 +2975,15 @@ struct Router2
+                 auto own = nd.wires.find(next);
+                 bool passes_over_another_net = false;
+                 if (own != nd.wires.end()) {
+-
+-                    if (own->second.first != dh)
+-                        continue;
++
++
++                    if (own->second.first != dh) {
++                        const bool own_wire_can_be_freed = foreign != nullptr && cr_open_own &&
++                                                           nwd.curr_cong == 1 && next != nd.src_wire;
++                        if (!own_wire_can_be_freed)
++                            continue;
++                        passes_over_another_net = true;
++                    }
+                 } else if (nwd.curr_cong > 0) {
+                     const bool wire_can_be_freed = foreign != nullptr && nwd.curr_cong == 1 &&
+                                                    cr_owner.count(next_idx) && cr_movable.count(cr_owner.at(next_idx));
+@@ -3025,12 +3031,15 @@ struct Router2
+             const bool held_by_another_net = !nd.wires.count(cw) && flat_wires.at(cursor).curr_cong > 0;
+             if (held_by_another_net && foreign != nullptr)
+                 foreign->insert(cr_owner.at(cursor));
++            if (cr_open_own && foreign != nullptr && nd.wires.count(cw) && nd.wires.at(cw).first != pip)
++                foreign->insert(net->udata);
+             cursor = wire_to_idx.at(ctx->getPipSrcWire(pip));
+         }
+         return true;
+     }
+ 
+     pool<int> cr_movable;
++    bool cr_open_own = false;
+ 
+ 
+     dict<std::pair<int, int>, int> cr_settled;
+@@ -3492,9 +3501,327 @@ struct Router2
+         log_info("    critical re-route took %.2fs\n", std::chrono::duration<float>(t1 - t0).count());
+     }
+ 
++
++
++
++
++
++
++
++
++
++
++    void crit_branch(ThreadContext &st)
++    {
++        if (cfg.crit_branch <= 0 || !timing_driven)
++            return;
++        (void)st;
++        auto t0 = std::chrono::high_resolution_clock::now();
++        for (size_t n = 0; n < nets_by_udata.size(); n++) {
++            NetInfo *ni = nets_by_udata.at(n);
++            if (ni == nullptr)
++                continue;
++            auto &nd = nets.at(n);
++            for (auto usr : ni->users.enumerate()) {
++                delay_t arc_delay = 0;
++                for (int j = 0; j < int(nd.arcs.at(usr.index.idx()).size()); j++)
++                    arc_delay = std::max(arc_delay, cr_route_delay(int(n), usr.index, j));
++                tmg.set_route_delay(CellPortKey(usr.value), DelayPair(arc_delay));
++            }
++        }
++        tmg.run(false);
++        auto worst_slack = [&]() {
++            float w = std::numeric_limits<float>::max();
++            for (auto ni : nets_by_udata) {
++                if (ni == nullptr)
++                    continue;
++                for (auto usr : ni->users.enumerate()) {
++                    float s = tmg.get_setup_slack(CellPortKey(usr.value));
++                    if (s < 1.0e8f)
++                        w = std::min(w, s);
++                }
++            }
++            return w;
++        };
++        const float wns0 = worst_slack();
++        if (wns0 >= 1.0e8f)
++            return;
++        const float keep_floor = wns0 + cfg.crit_branch_keep * 1000.0f;
++        const delay_t min_gain = std::max<delay_t>(0, delay_t(cfg.crit_branch_min_gain * 1000.0f));
++
++
++
++        dict<int, NetRouteSnapshot> touched;
++        auto keep_copy = [&](int id) {
++            if (!touched.count(id))
++                touched[id] = snapshot_net(nets_by_udata.at(id));
++        };
++        int arch_fail_before = arch_fail;
++
++
++        std::vector<std::vector<std::tuple<WireId, PipId, PlaceStrength>>> arch_before(nets_by_udata.size());
++        for (size_t n = 0; n < nets_by_udata.size(); n++) {
++            NetInfo *ni = nets_by_udata.at(n);
++            if (ni == nullptr)
++                continue;
++            for (auto &w : ni->wires)
++                arch_before.at(n).emplace_back(w.first, w.second.pip, w.second.strength);
++        }
++        unbind_arch_routing();
++        cr_pops = cr_pips_seen = 0;
++        cr_search_s = 0;
++        cr_budget = cfg.crit_branch_budget;
++        cr_budget_hit = false;
++        cr_lb_rate = std::max(0.0f, cfg.crit_reroute_lb);
++        cr_phys = 0;
++        cr_force_forbid = 0;
++        ctx->crit_reroute_no_thru = !cfg.crit_reroute_thru;
++        cr_movable.clear();
++        cr_owner.clear();
++
++        std::vector<CrCand> cands;
++        for (size_t n = 0; n < nets_by_udata.size(); n++) {
++            NetInfo *ni = nets_by_udata.at(n);
++            if (ni == nullptr || ni->driver.cell == nullptr || is_dedi_const_net(ni))
++                continue;
++            auto &nd = nets.at(n);
++            if (nd.src_wire == WireId() || driven_by_clock_resource(ni))
++                continue;
++            for (auto &w : nd.wires) {
++                int wi = wire_to_idx.at(w.first);
++                if (flat_wires.at(wi).curr_cong == 1)
++                    cr_owner[wi] = int(n);
++            }
++            dict<WireId, int> sink_uses;
++            for (auto usr : ni->users.enumerate())
++                for (auto &ad : nd.arcs.at(usr.index.idx()))
++                    ++sink_uses[ad.sink_wire];
++            bool net_is_movable = true;
++            float net_worst = std::numeric_limits<float>::max();
++            for (auto usr : ni->users.enumerate()) {
++                float slack = tmg.get_setup_slack(CellPortKey(usr.value));
++                net_worst = std::min(net_worst, slack);
++                if (!cr_arc_is_eligible(ni, nd, usr.index) ||
++                    sink_uses.at(nd.arcs.at(usr.index.idx()).at(0).sink_wire) != 1) {
++                    net_is_movable = false;
++                    continue;
++                }
++                if (slack < 1.0e8f)
++                    cands.push_back(CrCand{slack, int(n), usr.index});
++            }
++            if (net_is_movable && net_worst >= keep_floor && net_worst < 1.0e8f)
++                cr_movable.insert(int(n));
++        }
++        std::stable_sort(cands.begin(), cands.end(),
++                         [](const CrCand &a, const CrCand &b) { return a.slack < b.slack; });
++        const int take = std::min<int>(cfg.crit_branch, int(cands.size()));
++        log_info("Own-branch pass: %d worst connections, at most %d nets / %d connections ripped per connection, "
++                 "kept slack %.3f ns (worst %.3f + %.3f), %d nets rippable, budget %lld\n",
++                 take, cfg.crit_branch_nets, cfg.crit_branch_arcs, keep_floor / 1000.0, wns0 / 1000.0,
++                 cfg.crit_branch_keep, int(cr_movable.size()), (long long)cfg.crit_branch_budget);
++
++        struct Moved
++        {
++            int net;
++            store_index<PortRef> usr;
++            std::vector<CrHop> old_path;
++            delay_t old_delay;
++            float slack;
++            bool rerouted;
++        };
++        int considered = 0, legal_moves = 0, branch_moves = 0, own_moves = 0, ripped_arcs = 0, declined = 0;
++        int64_t gain_sum = 0;
++        for (int k = 0; k < take && !cr_budget_hit; k++) {
++            const int n = cands.at(k).net;
++            NetInfo *ni = nets_by_udata.at(n);
++            auto &nd = nets.at(n);
++            auto usr = cands.at(k).usr;
++            auto &ad = nd.arcs.at(usr.idx()).at(0);
++            std::vector<CrHop> old_path = cr_arc_path(nd, ad);
++            if (old_path.size() <= 2)
++                continue;
++            const delay_t old_delay = cr_route_delay(n, usr, 0);
++            ++considered;
++            keep_copy(n);
++            cr_ripup(ni, usr, old_path);
++            std::vector<CrHop> best_path;
++            delay_t best_delay = old_delay;
++            cr_hint = &old_path;
++            cr_open_own = false;
++            const bool have_better = cr_search(ni, usr, old_delay, best_path, best_delay);
++            const delay_t legal_delay = have_better ? best_delay : old_delay;
++            std::vector<CrHop> open_path;
++            pool<int> over;
++            delay_t open_delay = 0;
++            cr_open_own = cfg.crit_branch_own;
++            const bool open_route_is_faster =
++                    !cr_budget_hit && legal_delay - min_gain > 0 &&
++                    cr_search(ni, usr, legal_delay - min_gain, open_path, open_delay, &over, ctx->getDelayEpsilon()) &&
++                    !over.empty();
++            cr_open_own = false;
++            cr_hint = nullptr;
++            bool moved_others = false;
++            int own_ripped = 0;
++            std::vector<Moved> moved;
++            if (open_route_is_faster) {
++                pool<int> taken;
++                for (auto &h : open_path) {
++                    const auto &fw = flat_wires.at(h.wire);
++                    auto fnd = nd.wires.find(fw.w);
++                    if ((fnd == nd.wires.end() && fw.curr_cong > 0) ||
++                        (fnd != nd.wires.end() && fnd->second.first != h.pip))
++                        taken.insert(h.wire);
++                }
++                bool move_ok = int(over.size()) <= cfg.crit_branch_nets;
++                std::vector<int> over_sorted(over.begin(), over.end());
++                std::sort(over_sorted.begin(), over_sorted.end());
++                for (int vn : over_sorted) {
++                    if (!move_ok)
++                        break;
++                    NetInfo *vi = nets_by_udata.at(vn);
++                    auto &vd = nets.at(vn);
++                    dict<WireId, int> own_sink_uses;
++                    if (vn == n)
++                        for (auto vu : vi->users.enumerate())
++                            for (auto &a2 : vd.arcs.at(vu.index.idx()))
++                                ++own_sink_uses[a2.sink_wire];
++                    for (auto vu : vi->users.enumerate()) {
++                        if (vn == n && vu.index == usr)
++                            continue;
++                        const auto &varcs = vd.arcs.at(vu.index.idx());
++                        bool holds = false;
++                        for (auto &va : varcs)
++                            for (auto &h : cr_arc_path(vd, va))
++                                holds |= bool(taken.count(h.wire));
++                        if (!holds)
++                            continue;
++                        const float vslack = tmg.get_setup_slack(CellPortKey(vu.value));
++                        const bool rippable =
++                                varcs.size() == 1 && cr_arc_is_eligible(vi, vd, vu.index) && vslack >= keep_floor &&
++                                vslack < 1.0e8f &&
++                                (vn != n || own_sink_uses.at(varcs.at(0).sink_wire) == 1);
++                        if (!rippable) {
++                            move_ok = false;
++                            break;
++                        }
++                        moved.push_back(Moved{vn, vu.index, cr_arc_path(vd, varcs.at(0)), cr_route_delay(vn, vu.index, 0),
++                                              vslack, false});
++                    }
++                }
++                if (moved.empty() || int(moved.size()) > cfg.crit_branch_arcs)
++                    move_ok = false;
++                if (move_ok) {
++                    for (auto &mv : moved)
++                        keep_copy(mv.net);
++                    for (auto &mv : moved)
++                        cr_ripup(nets_by_udata.at(mv.net), mv.usr, mv.old_path);
++                    cr_bind_path(nd, usr, ad, open_path);
++                    for (auto &mv : moved) {
++                        NetInfo *vi = nets_by_udata.at(mv.net);
++                        auto &vd = nets.at(mv.net);
++
++                        const int64_t vlimit = int64_t(mv.old_delay) + int64_t(mv.slack) - int64_t(keep_floor);
++                        std::vector<CrHop> np;
++                        delay_t ndl = 0;
++                        if (vlimit <= 0 || cr_budget_hit || !cr_search(vi, mv.usr, delay_t(vlimit), np, ndl)) {
++                            move_ok = false;
++                            break;
++                        }
++                        cr_bind_path(vd, mv.usr, vd.arcs.at(mv.usr.idx()).at(0), np);
++                        mv.rerouted = true;
++                    }
++                    if (!move_ok) {
++                        for (auto &mv : moved)
++                            if (mv.rerouted)
++                                cr_ripup(nets_by_udata.at(mv.net), mv.usr,
++                                         cr_arc_path(nets.at(mv.net), nets.at(mv.net).arcs.at(mv.usr.idx()).at(0)));
++                        cr_ripup(ni, usr, open_path);
++                        for (auto &mv : moved)
++                            cr_bind_path(nets.at(mv.net), mv.usr, nets.at(mv.net).arcs.at(mv.usr.idx()).at(0),
++                                         mv.old_path);
++                    } else {
++                        moved_others = true;
++                        for (auto &mv : moved) {
++                            NetInfo *vi = nets_by_udata.at(mv.net);
++                            tmg.set_route_delay(CellPortKey(vi->users.at(mv.usr)),
++                                                DelayPair(cr_route_delay(mv.net, mv.usr, 0)));
++                            cr_movable.erase(mv.net);
++                            if (mv.net == n)
++                                ++own_ripped;
++                        }
++                        best_delay = open_delay;
++                    }
++                }
++                if (!move_ok)
++                    ++declined;
++            }
++            if (!moved_others) {
++                if (have_better)
++                    cr_bind_path(nd, usr, ad, best_path);
++                else
++                    cr_bind_path(nd, usr, ad, old_path);
++            }
++            if (have_better || moved_others) {
++                const delay_t new_delay = cr_route_delay(n, usr, 0);
++                gain_sum += old_delay - new_delay;
++                tmg.set_route_delay(CellPortKey(ni->users.at(usr)), DelayPair(new_delay));
++                cr_movable.erase(n);
++                if (moved_others) {
++                    ++branch_moves;
++                    ripped_arcs += int(moved.size());
++                    if (own_ripped > 0)
++                        ++own_moves;
++                    auto &u = ni->users.at(usr);
++                    log_info("    own branch: %s -> %s/%s, slack %.3f ns, %.3f -> %.3f ns (legal best %.3f), "
++                             "%d connections ripped (%d of its own net), all routed again\n",
++                             ctx->nameOf(ni), ctx->nameOf(u.cell), ctx->nameOf(u.port), cands.at(k).slack / 1000.0,
++                             ctx->getDelayNS(old_delay), ctx->getDelayNS(new_delay), ctx->getDelayNS(legal_delay),
++                             int(moved.size()), own_ripped);
++                } else {
++                    ++legal_moves;
++                }
++            }
++        }
++        ctx->crit_reroute_no_thru = false;
++        cr_owner.clear();
++        cr_movable.clear();
++        tmg.run(false);
++        const float wns1 = worst_slack();
++        const bool improved = wns1 > wns0 + float(ctx->getDelayEpsilon());
++        log_info("    own-branch pass: %d connections searched, %d faster over free wires, %d by an own branch "
++                 "(%d replacing a shared trunk; %d connections ripped and routed again), %d declined, sum %.2f ns; "
++                 "worst slack %.3f -> %.3f ns; work %lld pops%s\n",
++                 considered, legal_moves, branch_moves, own_moves, ripped_arcs, declined, ctx->getDelayNS(gain_sum),
++                 wns0 / 1000.0, wns1 / 1000.0, (long long)cr_pops, cr_budget_hit ? " (budget reached)" : "");
++        failed_nets.clear();
++        bool restore = !improved;
++        if (!restore)
++            restore = !bind_and_check_all() || !failed_nets.empty();
++        if (restore) {
++            log_info("    own-branch pass: %s, restoring the routing from before the pass (%d nets)\n",
++                     improved ? "the arch would not bind the result" : "worst slack did not improve",
++                     int(touched.size()));
++            restore_all(touched);
++            failed_nets.clear();
++            arch_fail = arch_fail_before;
++            unbind_arch_routing();
++            if (!bind_and_check_all())
++                log_error("Internal error: the routing from before the own-branch pass no longer binds.\n");
++        } else {
++            for (size_t n = 0; n < nets_by_udata.size(); n++)
++                if (nets_by_udata.at(n) != nullptr)
++                    ctx->crit_branch_before[nets_by_udata.at(n)->name] = std::move(arch_before.at(n));
++        }
++        auto t1 = std::chrono::high_resolution_clock::now();
++        log_info("    own-branch pass took %.2fs (search %.2fs)\n", std::chrono::duration<float>(t1 - t0).count(),
++                 cr_search_s);
++    }
++
+     void operator()()
+     {
+         log_info("Running router2...\n");
++
++        ctx->crit_branch_before.clear();
+         log_info("Setting up routing resources...\n");
+         auto rstart = std::chrono::high_resolution_clock::now();
+         setup_resources();
+@@ -3640,6 +3967,7 @@ struct Router2
+         // pulling nets out of dense tiles would fight it.
+         smooth_congestion(st);
+         crit_reroute(st);
++        crit_branch(st);
+ 
+         if (cfg.perf_profile) {
+             std::vector<std::pair<int, IdString>> nets_by_runtime;
+@@ -3791,6 +4119,27 @@ Router2Cfg::Router2Cfg(Context *ctx)
+     crit_reroute_exit_swap = ctx->setting<int>("router2/critRerouteExitSwap", 0);
+     crit_reroute_exit_window = ctx->setting<float>("router2/critRerouteExitWindow", 0.5f);
+     crit_reroute_exit_gain = ctx->setting<float>("router2/critRerouteExitGain", 0.0f);
++
++
++    bool crit_branch_given = false;
++    for (auto &s : ctx->settings)
++        if (s.first.str(ctx) == "router2/critBranch")
++            crit_branch_given = true;
++    if (crit_branch_given) {
++        crit_branch = ctx->setting<int>("router2/critBranch", 0);
++
++        crit_branch_nets = ctx->setting<int>("router2/critBranchNets", 4);
++        crit_branch_arcs = ctx->setting<int>("router2/critBranchArcs", 16);
++
++
++        crit_branch_keep = ctx->setting<float>("router2/critBranchKeep", 1.0f);
++
++        crit_branch_min_gain = ctx->setting<float>("router2/critBranchMinGain", 0.03f);
++
++        crit_branch_budget = ctx->setting<int64_t>("router2/critBranchBudget", 20000000);
++
++        crit_branch_own = ctx->setting<bool>("router2/critBranchOwn", true);
++    }
+     perf_profile = ctx->setting<bool>("router2/perfProfile", false);
+     if (ctx->settings.count(ctx->id("router2/heatmap")))
+         heatmap = ctx->settings.at(ctx->id("router2/heatmap")).as_string();
+diff --git a/common/route/router2.h b/common/route/router2.h
+index d5c99f4d..f6f6d95b 100644
+--- a/common/route/router2.h
++++ b/common/route/router2.h
+@@ -118,6 +118,18 @@ struct Router2Cfg
+     float crit_reroute_exit_window = 0.5f;
+     float crit_reroute_exit_gain = 0.0f;
+ 
++
++
++
++
++    int crit_branch = 0;
++    int crit_branch_nets = 4;
++    int crit_branch_arcs = 16;
++    float crit_branch_keep = 1.0f;
++    float crit_branch_min_gain = 0.03f;
++    int64_t crit_branch_budget = 20000000;
++    bool crit_branch_own = true;
++
+     // Print additional performance profiling information
+     bool perf_profile = false;
+ 
+diff --git a/himbaechel/uarch/xilinx/hold_fix.cc b/himbaechel/uarch/xilinx/hold_fix.cc
+index 57620eab..4a429953 100644
+--- a/himbaechel/uarch/xilinx/hold_fix.cc
++++ b/himbaechel/uarch/xilinx/hold_fix.cc
+@@ -827,6 +827,9 @@ void XilinxImpl::fixup_hold()
+ 
+     Router2Cfg rcfg(ctx);
+     configureRouter2(rcfg);
++
++
++    rcfg.crit_branch = 0;
+ 
+     // Bisection aid: reroute the already-routed design without inserting
+     // anything, to separate a router2 re-entrancy problem from an insertion bug.
+@@ -908,7 +911,7 @@ void XilinxImpl::fixup_hold()
+         }
+         return sn;
+     };
+-    auto restore_snapshot = [this, &erase_net](const Snapshot &sn) {
++    auto restore_snapshot = [this, &erase_net](const Snapshot &sn, bool as_inserted = false) {
+         for (auto &n : ctx->nets) {
+             std::vector<WireId> ws;
+             for (auto &w : n.second->wires)
+@@ -953,10 +956,13 @@ void XilinxImpl::fixup_hold()
+                 new_nets.push_back(n.second.get());
+         for (NetInfo *ni : new_nets)
+             erase_net(ni);
+-
++
++
+         for (auto &nw : sn.wires) {
+             NetInfo *ni = ctx->nets.at(nw.first).get();
+-            for (auto &w : nw.second) {
++            const size_t nwires = nw.second.size();
++            for (size_t i = 0; i < nwires; i++) {
++                const auto &w = nw.second.at(as_inserted ? nwires - 1 - i : i);
+                 if (std::get<1>(w) == PipId())
+                     ctx->bindWire(std::get<0>(w), ni, std::get<2>(w));
+                 else
+@@ -1001,6 +1007,28 @@ void XilinxImpl::fixup_hold()
+     int target_undo_rounds = 0, targets_taken_out = 0;
+     pool<std::string> excluded_targets;
+     dict<std::string, IdString> target_net;
++
++
++
++    const bool can_take_back_branch = !ctx->crit_branch_before.empty() && bool(hold_model_hook.adjust);
++    Snapshot without_branch;
++
++
++    const uint64_t rng_at_entry = ctx->rngstate;
++    std::vector<std::pair<NetInfo *, indexed_store<PortRef>>> users_at_entry;
++    std::vector<std::tuple<CellInfo *, IdString, store_index<PortRef>>> user_idx_at_entry;
++    if (can_take_back_branch) {
++        users_at_entry.reserve(ctx->nets.size());
++        for (auto &n : ctx->nets)
++            users_at_entry.emplace_back(n.second.get(), n.second->users);
++        for (auto &c : ctx->cells)
++            for (auto &pt : c.second->ports)
++                user_idx_at_entry.emplace_back(c.second.get(), pt.first, pt.second.user_idx);
++        without_branch = take_snapshot();
++        for (auto &kv : ctx->crit_branch_before)
++            if (without_branch.wires.count(kv.first))
++                without_branch.wires.at(kv.first) = kv.second;
++    }
+ 
+ 
+     const IdString af_key = ctx->id("timing/allowFail");
+@@ -1569,6 +1597,31 @@ void XilinxImpl::fixup_hold()
+                  detoured, placed, ctx->timing_result.min_delay_violations.size());
+         if (check_setup && (detoured > 0 || placed > 0 || short_zero > 0)) {
+             const std::string broken = setup_broken();
++
++
++            if (!broken.empty() && can_take_back_branch) {
++                log_warning("Hold-fix pass %d undone: %s after it; the own-branch pass had changed the routing: the "
++                            "routing of before that pass and the netlist of before the fix are back and the fix "
++                            "starts again.\n",
++                            pass, broken.c_str());
++                restore_snapshot(without_branch, true);
++                for (auto &nu : users_at_entry)
++                    nu.first->users = std::move(nu.second);
++                for (auto &pu : user_idx_at_entry)
++                    std::get<0>(pu)->ports.at(std::get<1>(pu)).user_idx = std::get<2>(pu);
++                ctx->assignArchInfo();
++                assign_cell_tags();
++                ctx->crit_branch_before.clear();
++                ctx->rngstate = rng_at_entry;
++                if (af_had)
++                    ctx->settings[af_key] = af_was;
++                else
++                    ctx->settings.erase(af_key);
++                timing_analysis(ctx, false , true , false ,
++                                true , true );
++                fixup_hold();
++                return;
++            }
+             if (!broken.empty() && target_undo_rounds < MAX_TARGET_UNDO) {
+ 
+ 

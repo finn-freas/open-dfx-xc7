@@ -13,7 +13,7 @@ Date: 2026-11-05. No hardware was used. Every number comes from a run whose log 
   - bram (`designs/qor/qor_bram`, new): one 16K x 32 memory plus 8 chained 1K x 36 banks with 36-bit three-operand adders between them (24 RAMB36).
 - Periods 10, 7, 5 ns. nextpnr always gets `--freq 1000/period` and `--timing-allow-fail` (the flag only changes the exit code and the log level of the final check: common/kernel/timing_log.cc).
 - Tool versions: as in docs/gap-vivado.md (Yosys 0.70+186, nightly nextpnr ce3f7c18, prjxray-db a8b09269, Vivado v2025.2). Variant binaries are listed under "nextpnr builds" below.
-- Machine shared with two other agents (one Vivado, one nextpnr) for the whole session. **Runtimes are indicative only.** openXC7 runtime = yosys + nextpnr + fasm2frames + xc7frames2bit; Vivado runtime = synth + opt + place + route + write_bitstream from times.txt.
+- Machine shared with two other jobs (one Vivado, one nextpnr). **Runtimes are indicative only.** openXC7 runtime = yosys + nextpnr + fasm2frames + xc7frames2bit; Vivado runtime = synth + opt + place + route + write_bitstream from times.txt.
 
 ## Finding 1: nextpnr's timer did not see BRAM36, DSP or ICAP paths (fixed, opt-in)
 Read from the code (build/src/nextpnr-stock):
@@ -462,7 +462,7 @@ What this means:
   - Fmax: rv_soc median -2.8 %, and LiteX one seed -9.6 % (arty_ddr3) and -12.6 % (arty_eth). That is larger than the seed noise of Finding 4 on the SoCs.
   - So `area_all` trades Fmax for area and is not a default.
 - **lut-pair alone costs Fmax on bram** (138.64 vs 150.99 at seed 1). It places related LUTs together whether or not they are on the critical path.
-- Vivado's timer was not run on the new placements: Vivado was in use by other agents for the whole session.
+- Vivado's timer was not run on the new placements: Vivado was not available.
 
 Equivalence:
 - **yosys, formal.** flow/qor_area_equiv.sh: `equiv_make`, `equiv_struct`, `equiv_simple -seq 8`, `equiv_induct -seq 8`. Block RAM, LUTRAM, SRL and ICAPE2 are cut with `expose -evert`; CARRY4, DSP48E1 and MUXF7/8 are mapped to their cells_sim models. Logs: build/qor/area/equiv/*.equiv.log.
@@ -560,7 +560,7 @@ Full table: build/xroute/verify/r3/table_perm_strict.md (arcs / mean / mean abs 
 - Routing is the error. Every class is 0.3-0.7 ns too fast per arc in nextpnr: single -380 to -505, double -421 to -484, hex -476 to -593, long -452 to -712, bounce -372 to -415 (blinky's single arc +109), local (LOGIC_OUTS -> IMUX only) -277 to -343 ps mean. The clock net's insertion delay is 0.46-0.78 ns low; it cancels in the skew.
 - Hold:
   - nextpnr has no fast corner for routing (`getPipDelay` is one value), so its hold slack is 0.5-1.3 ns per path larger than Vivado's (path T hold: bram +1254, rv_soc +588, rv_mul +521, rv_big +713 ps mean);
-  - RAMB36 hold is 0.50-0.65 ns low, DSP48E1 hold 0.74-0.79 ns low;
+  - cell hold check term (corrected 2026-12-03): the 0.50-0.65 ns (RAMB36) and 0.74-0.79 ns (DSP48E1) "low" read the SDF's hold minimum; the timer uses the maximum, a slow-corner envelope that is 0.02-0.30 ns stricter than the reference's fast-corner value for most pins and 0.123 ns looser for DSP PCIN (flow/holdarc_check.sh, build/holdarc/FINDINGS.txt); opt-in `-o cell-hold` sets the measured values for RAMB36 TDP and DSP48E1 AREG = BREG = 1, MREG = 0. The overall own-timer hold slack stays optimistic by 0.5-1.3 ns (slow-corner data path, missing clock skew);
   - Vivado finds real hold violations on two of these implementations: bram WHS -0.094 ns, rv_soc -0.135 ns.
 - On identical routes, nextpnr's Fmax claim is optimistic against Vivado's timer:
 
@@ -676,7 +676,7 @@ Placement quality besides Fmax, seed means (`place_bench.py --metrics`, build/qo
 
 - In nextpnr's own (now calibrated) timer, none of the delay-model options gains consistently: rv_mul +5 to +7 %, rv_big -4 %, rv_soc -2 to -4 %, within the seed spread.
 - The fitted global-placer model (`static-delay`) costs 1-2 % HPWL.
-- Wall times are not reported. The machine ran at load 15-20 (8 agents), so the nextpnr seconds in status.json are not comparable between runs.
+- Wall times are not reported. The machine ran at load 15-20 (8 parallel jobs), so the nextpnr seconds in status.json are not comparable between runs.
 
 **Vivado timer on nextpnr's placement** (Vivado routes; mean of 3 seeds in MHz; `place_bench.py --report`; runs in open-dfx-xc7-vivado/build/place_xtime on C:):
 
@@ -707,16 +707,16 @@ Other results:
 - Static vs HeAP placer, Vivado timer, 3 seeds:
   - DDR: static 83.92 (2 seeds), HeAP 84.46.
   - eth: static 68.64, HeAP 67.39.
-  - So Fmax is equal within the seeds, but static needs 1.5-2.3x less nextpnr time and far fewer router iterations (docs/wip/placement-global.md).
+  - So Fmax is equal within the seeds, but static needs 1.5-2.3x less nextpnr time and far fewer router iterations.
 - Router gap: with the rcal chipdb, nextpnr's claim (calibrated timer on its own routes) is 99 / 125 / 57 MHz on rv_soc / bram / eth. Vivado's timer, with Vivado routing the same placements, gives 117 / 149 / 69. So nextpnr's routing costs about 15-20 % on its own.
 
-The nextpnr timer alone cannot rank these: with the rcal chipdb its claims moved from 133 to 99 MHz (rv_soc) without any placement change. The Vivado timings of all variants (sources in build/qor/place/xsrc) were queued but had not run when this was written: Vivado was held by other work. Results go here and in docs/wip/placement-global.md.
+The nextpnr timer alone cannot rank these: with the rcal chipdb its claims moved from 133 to 99 MHz (rv_soc) without any placement change. The Vivado timings of all variants (sources in build/qor/place/xsrc) were not run: Vivado was not available. Results go here.
 
 
 ### Open
 - fir cannot be imposed: it needs a LUT route-through next to an SRL, which Vivado treats as illegal.
 - bram's 104 nets leave through the OUTMUX; ROUTE alone cannot express that.
-- nextpnr has no fast-corner routing delay, so hold is not calibrated. The fast-corner timer is now the XDC agent's work.
+- nextpnr has no fast-corner routing delay, so hold is not calibrated. The fast-corner timer is covered by the XDC work.
 - One part and corner: xc7a35t-1, slow max.
 
 ## Finding 14 (2026-11-06): timing-driven synthesis, retiming, FSM extraction, resource sharing, and the LiteX LUTRAM gap
@@ -737,7 +737,7 @@ Method:
 - Checks:
   - Every yosys variant with numbers below was simulated in lockstep against the default netlist under the rv_soc firmware test (flow/synth_timing_equiv.py -> flow/qor_area_sim.sh). The test runs 157836 cycles and 11 operand vectors through the CPU, compares tx/led every cycle, and checks the answers.
   - The LUTRAM fix has its own testbench.
-- Synthesis runtime is yosys wall time from meta.json on a machine shared by 8 agents, so it is indicative only.
+- Synthesis runtime is yosys wall time from meta.json on a machine shared by 8 parallel jobs, so it is indicative only.
 
 Vivado P&R of each netlist, Default directive, one run per row (flow/qor_synx_table.py, build/qor/synx/finding14_table.json; Vivado log C:\Users\finnf\open-dfx-xc7-vivado\build\qor_synx\vivado_20261106_215945.log, rv_soc_viv/ys and rv_big_viv from vivado_20261106_134010.log). Fmax is Vivado's timer. Area is Vivado's post-route utilisation. Synthesis time is Vivado `synth_design` or yosys wall time:
 
@@ -887,7 +887,7 @@ Checks (all PASS, 157836 cycles, 0 tx/led mismatches, 11/11 vectors; build/qor/s
 
 - On rv_soc, `x1_cal` is 3.4 % above Vivado's own netlist on Vivado's P&R, and 1.5 % below Vivado with `-retiming`. It costs 66 more LUT sites than plain yosys (147 more than Vivado).
 - rv_big `dx1_cal` is 4.8 % under Vivado.
-- These are single runs: the spread over place directives on one netlist was up to 5 % (round 1). A run with the Explore and ExtraTimingOpt directives on `x1_cal` / `dx1_cal` is queued; see docs/wip/synthesis.md.
+- These are single runs: the spread over place directives on one netlist was up to 5 % (round 1). A run with the Explore and ExtraTimingOpt directives on `x1_cal` / `dx1_cal` has not been run.
 - With nextpnr (the open flow's placer), nextpnr timer, mean of seeds 1-3. Same build and options as round 1; build/qor/synx/logs/np_x1.log, build/qor/oxc7/synx_<variant>_noicap/:
   - rv_soc: `ys` 143.82, `x1` 143.99, `x1_cal` 147.11 MHz (+2.3 %).
   - rv_big: `ys_dspq` 133.09, `dx1` 148.24 (+11.4 %), `dx1_cal` 131.68 MHz.
@@ -929,7 +929,7 @@ Checks (all PASS, 157836 cycles, 0 tx/led mismatches, 11/11 vectors; build/qor/s
   - LUT sites 6389 -> 6315 (area_ref) and 6137 -> 6104 (with the nextpnr area options).
   - sys_clk, nextpnr timer: 101.93 -> 89.92 and 94.63 -> 89.43 MHz.
   - Single seed, but the same direction as the arty_ddr3 LUTRAM fix: nextpnr pays for the RAM clock-to-out paths that Vivado absorbs.
-- Vivado P&R of the arty_eth netlist with the rule: queued (docs/wip/synthesis.md).
+- Vivado P&R of the arty_eth netlist with the rule: not run.
 
 ## Finding 15 (2026-11-07): packing and detailed placement against Vivado's placement (nextpnr draft `nextpnr-packing-dpl`)
 Method:
@@ -983,7 +983,7 @@ Seed 1 unless stated, Vivado routing and timer on each placement (flow/dpl_summa
 | placement | rv_soc Fmax | slices | HPWL | PIPs | bram Fmax | slices | HPWL | PIPs |
 |---|---|---|---|---|---|---|---|---|
 | Vivado places the yosys netlist (opt + place + route) | 157.63 | 398 | 17141 | 39688 | 170.88 | 290 | 21092 | 20771 |
-| Vivado's slices at Vivado's positions through dpl_mix's legaliser (`vpack_vglob`, control) | 148.35 | 400 | 19249 | - | queued | | | |
+| Vivado's slices at Vivado's positions through dpl_mix's legaliser (`vpack_vglob`, control) | 148.35 | 400 | 19249 | - | not run | | | |
 | Vivado's slices at our dp0 positions (`vpack_nglob`) | 137.91 | 399 | 21475 | - | 145.82 | 299 | 30903 | - |
 | our dp0 slices at Vivado's positions (`npack_vglob`) | 114.90 | 497 | 23061 | - | 147.58 | 369 | 25412 | 22517 |
 | ours, dp0 (base) | 126.17 | 497 | 19875 | 43670 | 150.13 | 369 | 22327 | 22428 |
@@ -995,7 +995,7 @@ rv_mul, seed 1: Vivado 111.27 MHz (551 slices), ours dp0 94.70 (716 slices).
 Reading the mixes (rv_soc):
 - The control loses 9.3 MHz against Vivado's own run (148.35 vs 157.63): imposing a placement without opt_design, the ~270 cells `place_cell` cannot take (LUTRAM macros, nextpnr-made cells) and the slice-level legaliser cost that much. Against the control, Vivado's packing at our global positions loses 10.4 MHz (137.91), and our own placement loses another 11.7 MHz (126.17). So on rv_soc **global placement and packing/detailed placement each account for about half** of the gap that is not imposition overhead.
 - Our slices at Vivado's positions are worse than either (114.90; legaliser displacement 2.87 vs 1.49 grid units): our slices group cells that Vivado's placement keeps apart, so our packing is tied to our global placement and cannot be judged apart from it.
-- bram: both mixes are worse than our own placement (Vivado's slices at our positions 145.82, ours at Vivado's 147.58, against 150.13), so on bram neither packing alone nor global placement alone explains the gap; the bram legaliser control was still queued at the stop.
+- bram: both mixes are worse than our own placement (Vivado's slices at our positions 145.82, ours at Vivado's 147.58, against 150.13), so on bram neither packing alone nor global placement alone explains the gap; the bram legaliser control had not run at the stop.
 
 The fixes under Vivado's timer, seeds 1-3 (Fmax per seed; mean; slices, HPWL and Vivado-routed PIPs are seed means):
 
@@ -1012,7 +1012,7 @@ The fixes under Vivado's timer, seeds 1-3 (Fmax per seed; mean; slices, HPWL and
 | rv_mul | dp1 | 107.42 / 89.31 / 94.44 | 97.06 | 661 | 21419 | 50368 | 23.6 |
 
 - carry-di-bypass is an **area and wirelength** gain on all three (slices -7 to -16 %, bram now 287 against Vivado's 290; HPWL -2 to -8 %; routed PIPs -1 to -3 %; Vivado's routing time equal or lower), and **Fmax-neutral within the seed spread** (mean -4.1 % rv_soc, +2.1 % bram, -4.9 % rv_mul, while single seeds move by up to 18 %). It does not close the Fmax gap.
-- dpl (dp2dp), seed 1: rv_soc 109.45 (dp1 106.35), bram 155.35 (dp1 157.18); more seeds were still queued at the stop.
+- dpl (dp2dp), seed 1: rv_soc 109.45 (dp1 106.35), bram 155.35 (dp1 157.18); more seeds had not run at the stop.
 - The rv_soc seed-1 worst path (FF -> LUT2 -> 4 CARRY4 -> 2 LUT4 -> FDSE S) has the same cells in dp0 and dp1; in dp1 they are spread over SLICE_X30-45 / Y42-68 instead of X34-45 / Y69-82: a different global placement of the same path, not a slower carry.
 - In the imposed placement an S LUT that nextpnr duplicated (`$S_DUP`, 9-11 per design in dp0 and dp1) is not in the yosys netlist, so Vivado drives that S input from the original LUT through a route-through; this penalises both variants alike.
 
@@ -1086,7 +1086,7 @@ nextpnr timer with the rcal chipdb (seed 1; `vimp`), against nextpnr on its own 
 | bram | 131.87 | 125.40 | 172.3 |
 
 - Import fidelity: 1908 (rv_soc), 2387 (rv_mul), 2758 (rv_big) and 1517 (bram) cells bound at Vivado's bel; 35 / 76 / 85 / 9 carry chains could not sit at Vivado's root (nextpnr cuts chains where an intermediate CO is used and duplicates S-driving LUTs, so the chain or one of its LUTs collides with a Vivado cell) and were placed by nextpnr's placer, as were nextpnr's own feed-through LUTs. The placement is therefore Vivado's for most cells but not all.
-- **Routing share (nextpnr timer, not yet Vivado's):** on (mostly) Vivado's placement nextpnr's router reaches 103.9 / 102.2 / 104.1 / 131.9 MHz where Vivado's router reaches 173.2 / 157.9 / 166.7 / 172.3 MHz (Vivado timer) on the exact placement. Read naively that is a 25-40 % routing loss, but it mixes two timers (nextpnr rcal vs Vivado, rcal was -8.4 / +5.4 % from Vivado on identical CPU implementations in Finding 13) and the import's displaced chains. The identical-placement Vivado runs that separate router from import (`<d>_vimp_cal_s1` with nextpnr's pips, `<d>_vimp_cal_s1_vr` with Vivado's) are exported (C:\Users\finnf\open-dfx-xc7-vivado\designs\rte\) and queued, but no Vivado slot was free between 22:00 and 01:30, so they did not run. Placement explains the rest of the gap: nextpnr on its own placement is a further 2-15 % below nextpnr on Vivado's (rcal timer).
+- **Routing share (nextpnr timer, not yet Vivado's):** on (mostly) Vivado's placement nextpnr's router reaches 103.9 / 102.2 / 104.1 / 131.9 MHz where Vivado's router reaches 173.2 / 157.9 / 166.7 / 172.3 MHz (Vivado timer) on the exact placement. Read naively that is a 25-40 % routing loss, but it mixes two timers (nextpnr rcal vs Vivado, rcal was -8.4 / +5.4 % from Vivado on identical CPU implementations in Finding 13) and the import's displaced chains. The identical-placement Vivado runs that separate router from import (`<d>_vimp_cal_s1` with nextpnr's pips, `<d>_vimp_cal_s1_vr` with Vivado's) are exported (C:\Users\finnf\open-dfx-xc7-vivado\designs\rte\), but no Vivado slot was free between 22:00 and 01:30, so they did not run. Placement explains the rest of the gap: nextpnr on its own placement is a further 2-15 % below nextpnr on Vivado's (rcal timer).
 
 ### Router options (draft; nextpnr timer with rcal chipdb, own placement, paired mean of seeds 1-3)
 Each variant is compared seed by seed with the same seed's base run (same placement: the router runs after placement and the placer does not see these options). Router2 seconds are means over the seeds on a shared, loaded machine (indicative).
@@ -1109,7 +1109,7 @@ On Vivado's placement (seed 1, rcal timer): `critSeedDelay=1` + `critRipupIters=
 - What the two options fix: (1) router2 seeds an arc's forward search with every wire of the net's existing tree near the sink at cost 0, so a critical arc branches off whatever tree is there, whatever that tree's delay from the source; `critSeedDelay` charges a seed its routed delay from the source times the arc's criticality. (2) router2 stops as soon as routing is legal, with criticalities from the pre-route estimate; `critRipupIters` re-routes the critical nets with the routed criticalities and keeps the best legal routing. Neither costs router time on these designs (router2 seconds equal or lower; the machine was shared, so only large changes would show). Vivado's timer does not confirm the gain (next section).
 - Rip-up of only the critical arcs of a net (instead of the whole net) tripped router2's tree reconstruction (`cursor_bwd == src_wire_idx`, router2.cc) on rv_big and bram; the draft rips the whole net, as `--tmg-ripup` does.
 - Not worth keeping: a steeper criticality curve (`critExp=8`), a lower A* weight for critical arcs (`critEstWeight=1`): within seed noise or worse.
-- The calibrated routing delays in the router (`rcal` chipdb) are the larger lever by the global-placement agent's measurement (same nextpnr placement, 3 seeds, Vivado routes vs nextpnr routes, Finding 15 work): nextpnr's routes are 15-20 % slower than Vivado's (rv_soc 99.1 vs 117.2 MHz, bram 125.4 vs 149.4, eth 57.1 vs 69.0). The same comparison in this harness (`<d>_own_cal_s1` and `_vr`, and the rcal runs with `--no-vr`) is exported and queued, not run.
+- The calibrated routing delays in the router (`rcal` chipdb) are the larger lever by the global-placement measurement (same nextpnr placement, 3 seeds, Vivado routes vs nextpnr routes, Finding 15 work): nextpnr's routes are 15-20 % slower than Vivado's (rv_soc 99.1 vs 117.2 MHz, bram 125.4 vs 149.4, eth 57.1 vs 69.0). The same comparison in this harness (`<d>_own_cal_s1` and `_vr`, and the rcal runs with `--no-vr`) is exported, not run.
 
 ### Vivado's timer on the router options (same placement per seed; 2026-11-07)
 `critSeedDelay=1` + `critRipupIters=3` against the base router, rcal chipdb, own placement: per seed the two runs share the placement (the options act after placement), and each implementation is imposed on Vivado pip for pip (`<d>_own_rcal_s<n>`, `<d>_own_sd1crk3_rcal_s<n>`, C:\Users\finnf\open-dfx-xc7-vivado\build\rte\). Vivado timer, Fmax excluding ICAPE2; nextpnr's own claim (rcal timer) in brackets. 85-234 nets per run could not take their ROUTE property whole and were completed by `route_design -preserve` (route_log.txt "partial"); the counts are within a few nets of each other in each pair.
@@ -1127,7 +1127,7 @@ On Vivado's placement (seed 1, rcal timer): `critSeedDelay=1` + `critRipupIters=
 - Conclusion: keep the options opt-in and off for now; they cost no router time, and Vivado shows no loss on average (+1.9 %) but no clear gain either (rv_soc -0.0 %, rv_big +0.5 %). A router change has to be judged by Vivado's timer (or a model that is right per route), not by nextpnr's.
 
 ### Router share on the identical placement, and where nextpnr's routes lose (2026-11-08)
-**Correction (2026-11-08 evening): the `_vr` runs below keep nextpnr's LUT input pins locked (lockpins.txt), so the "router share" in this section excludes pin assignment.** With the same placement and Vivado free to re-assign LUT pins (place_design "Re-assign LUT pins", source `rv_soc_p5_dp0_s1_exact_nolock`, flow/exact_src.py with an empty lockpins.txt), rv_soc s1 reaches 119.6 MHz (WNS -3.359) against 103.48 with our pins and 101.40 with our pins and routes: **routing plus pin choice is worth +17-18 % on rv_soc s1**, back in the 15-20 % range. Per-LUT-arc dumps (vivado/build_rte.tcl RTE_LUT_ARCS=1, both runs): Vivado's intrinsic LUT delay (0.124 vs ~0.355 ns) is the same arc by arc in both runs, i.e. not pin-dependent; the gain is net delay. Vivado puts 170 LUTs with 5 or fewer inputs on A6 (nextpnr's chipdb only permutes A1-A5; A6 is reserved for a sixth input), and those 263 arcs get 442 ps shorter on average; on the 200 worst paths 18 arcs moved to A6 save 7.3 ns and 113 arcs moved among A1-A5 save 226 ps each, unchanged pins 0. Worst-100 paths: net 5.54 -> 4.82 ns, logic 2.49 -> 2.08 ns (a different path set). Follow-up: A6 permutation and criticality-aware pin choice in router2 (docs/wip/router.md).
+**Correction (2026-11-08 evening): the `_vr` runs below keep nextpnr's LUT input pins locked (lockpins.txt), so the "router share" in this section excludes pin assignment.** With the same placement and Vivado free to re-assign LUT pins (place_design "Re-assign LUT pins", source `rv_soc_p5_dp0_s1_exact_nolock`, flow/exact_src.py with an empty lockpins.txt), rv_soc s1 reaches 119.6 MHz (WNS -3.359) against 103.48 with our pins and 101.40 with our pins and routes: **routing plus pin choice is worth +17-18 % on rv_soc s1**, back in the 15-20 % range. Per-LUT-arc dumps (vivado/build_rte.tcl RTE_LUT_ARCS=1, both runs): Vivado's intrinsic LUT delay (0.124 vs ~0.355 ns) is the same arc by arc in both runs, i.e. not pin-dependent; the gain is net delay. Vivado puts 170 LUTs with 5 or fewer inputs on A6 (nextpnr's chipdb only permutes A1-A5; A6 is reserved for a sixth input), and those 263 arcs get 442 ps shorter on average; on the 200 worst paths 18 arcs moved to A6 save 7.3 ns and 113 arcs moved among A1-A5 save 226 ps each, unchanged pins 0. Worst-100 paths: net 5.54 -> 4.82 ns, logic 2.49 -> 2.08 ns (a different path set). Follow-up: A6 permutation and criticality-aware pin choice in router2.
 
 Method: the `<d>_own_rcal_s<n>` exports (nextpnr placement imposed exactly by flow/xroute.py; this harness does not use qor_xtime.placement, so the 2026-11-08 cell-miss bug of the place_xtime runs does not apply) are timed twice by Vivado: with nextpnr's pips imposed and with Vivado routing the same placement (`_vr`). vivado/build_rte.tcl with RTE_ROUTE_DUMP=1 (flow/rte_dump_vivado.sh, C:\Users\finnf\open-dfx-xc7-vivado\build\rte_arcs\) also dumps every routed net as node pairs, and flow/route_arcs.py compares the two routings arc by arc (Vivado slow-max arc delays).
 
@@ -1360,7 +1360,7 @@ Method:
 - **Corrected extraction.** Until 2026-11-08 `qor_xtime.placement()` imposed only the `muxcy0` part of nextpnr's
   CARRY4 names, so the other carry chunks were left to Vivado, and nextpnr-only cells (carry DI feed-through LUTs) were
   sent to place_cell. It now uses flow/qor_suite.py's rule (efcb64f). Every earlier Vivado-timed "our placement" number
-  of Findings 13/15/16 and docs/wip/placement-global.md that went through it is biased. Corrected stub baseline:
+  of Findings 13/15/16 that went through it is biased. Corrected stub baseline:
   rv_soc 112.56 (was 116.81), bram 155.87 (unchanged: bram's carries were never split, identical placement and
   result), rv_big 102.32 (was 104.95). With the fix about 60 of 1966 rv_soc rows still fail in place_cell (FFs on a bel
   next to an imposed carry: COUTMUX contention or bel occupied), against 582 of 2503 refused before.
@@ -1403,8 +1403,8 @@ Reading:
 - The worst-path hops fall where Fmax rises, but not one for one: rv_soc tu10 + cq02 shortens them (49.5 -> 42.3) and is
   still -2.9 %; on bram they grow a little (19.1 -> 21.5). Hops are a symptom, not the whole cause.
 - The gap to Vivado placing these designs itself stays large: Finding 16 measured Vivado on its own placement (no opt_design, Vivado timer, ICAP excluded) at rv_soc 173.2, rv_mul 157.9, rv_big 166.7, bram 172.3 MHz. Those builds used the cal netlists of Finding 13, not exactly this run's netlist, so read it as the order of the gap (rv_soc 120 vs 173, rv_mul 117 vs 158), not a ratio. In these runs the ICAPE2 is not Vivado's worst path (Fmax with and without it are equal).
-- Not separated yet: on rv_mul, how much comes from tu10 and how much from cq02 (runs pl15_tu10_dq, pl15_cq02_dq queued),
-  and cq02 alone on the stub designs (pl15_cq02_stub). Queued too: the path-based refinement `-o dpl=2,3,0.8,4,0,0.02`
+- Not separated yet: on rv_mul, how much comes from tu10 and how much from cq02 (runs pl15_tu10_dq, pl15_cq02_dq not run),
+  and cq02 alone on the stub designs (pl15_cq02_stub). Not run either: the path-based refinement `-o dpl=2,3,0.8,4,0,0.02`
   (the detailed placer with the same quantile; it saw only 25 critical cells on rv_soc before, 53 with it).
 
 Path-based refinement (`-o dpl=2,3,0.8,4,0,0.02`, the detailed placer with the same criticality quantile, place_v16),

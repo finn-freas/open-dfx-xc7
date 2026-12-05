@@ -1,7 +1,7 @@
 # nextpnr-carry-macro.patch (draft, experiments only, NOT for the patch stack as it is)
 
 `git diff` of the worktree build/src/nextpnr-cmac against release tree 9c382b6e (4 files, about +880 lines). The
-name is the workstream's (docs/wip/carry-macro.md); no carry macro was built - the patch holds the prototypes of
+name is the workstream's; no carry macro was built - the patch holds the prototypes of
 its second part, all opt-in. Without the options the FASM is identical to cb_all2 (rv_mul and rv_soc, seed 1,
 checked on the first two builds; the later additions are behind the same keys).
 
@@ -19,6 +19,6 @@ checked on the first two builds; the later additions are behind the same keys).
   scored by a slack bound from the arc model (groups: weighted delay change), kept only when a full timing
   analysis confirms it.
 
-Result (docs/wip/carry-macro.md, part 2): `crp=8` alone is the candidate (+1.8 % over 15 runs, no design below
+Result (part 2): `crp=8` alone is the candidate (+1.8 % over 15 runs, no design below
 cb_all2 on its seed mean); the rest is not adoptable. For the stack the crp part has to be cut out into its own
-tree first. Build: build/nextpnr-build/cmac2_build.sh (binary `cmac2`); variants in flow/cmac_bench.py.
+tree first. Build: build/nextpnr-build/cmac2_build.sh (binary `cmac2`); variants in the carry-macro benchmark script.

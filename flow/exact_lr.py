@@ -1,4 +1,4 @@
-"""Complete exact import (docs/wip/exact-import-fix.md "LUT-RAM complete"): the xf import plus the placement of the
+"""Complete exact import: the xf import plus the placement of the
 LUT-RAM macros that flow/xroute.py leaves to Vivado by default (RAM64M, RAM64X1S, RAM256X1S), and a check of EVERY
 leaf cell of the design against nextpnr's site and bel (verify_all.txt).
 
