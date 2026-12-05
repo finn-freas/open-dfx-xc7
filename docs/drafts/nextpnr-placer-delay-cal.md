@@ -48,13 +48,13 @@ both models are low:
     update, up to R.
   - The term switches on once the logic overlap is below 0.3.
   - First runs (nextpnr timer, seed 1): rv_soc 98.2 -> 82.4 MHz with R = 0.2, and 71.8 with R = 0.5 or 1.0.
-    bram 133.1 -> 132.0, rv_big 78.3 -> 84.5. Vivado timing of 3 seeds is queued.
+    bram 133.1 -> 132.0, rv_big 78.3 -> 84.5. Vivado timing of 3 seeds has not been run.
 - `--placer-static-weighted-precond` (build `place_v9`): the static placer's preconditioner uses the cell's summed
   timing net weights (1 + W*crit^E per port) instead of its pin count. This is the idea of Mai, Wang, Lin, TCAD 2024
   (OpenPARF, BSD-3); no code was copied.
   - Seed 1 HPWL after legalisation, with `static-delay`: rv_big 25980 -> 22470, rv_soc 17514 -> 18422,
     bram 21894 -> 21615.
-- `-o static-grad-y=F` / `-o static-hpwl-y=N` (build `place_v10`): y weight of the global wirelength gradient and of the placer1 cost. Negative on rv_soc (docs/wip/placement-global.md).
+- `-o static-grad-y=F` / `-o static-hpwl-y=N` (build `place_v10`): y weight of the global wirelength gradient and of the placer1 cost. Negative on rv_soc.
 - No-op with each new option off: `.frames` identical to place_v4 on rv_soc, 3 seeds each, for place_v6, place_v7,
   place_v8 and place_v9 (build/qor/place/r13/run6b.log, run8.log, run10.log).
 

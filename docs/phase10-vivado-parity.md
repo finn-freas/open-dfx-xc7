@@ -239,7 +239,7 @@ There are 7 partials per option set (rv_pr, rv_b, rv_c, rv_m native builds). Eve
 | `DESIGNS="pr_uart rv_pr rv_b rv_c rv_flash" flow/make_partials.sh` | 24/24 OK, run twice. All 58 .bin hashes in `hash_before.txt` (taken before any change) reappear unchanged in `hash_after.txt`, and the final run reproduces all 24 external .bin files byte for byte (`hash_before_final.txt` = `hash_after_final.txt`) | `build/phase10/make_partials.log`, `make_partials_final.log`, `hash_*.txt` |
 | `flow/byteman_check.sh` | 24/24 PASS, run twice | `build/phase10/byteman_check.log`, `byteman_check_final.log` |
 
-- During this session, other processes added partials under `build/partials/rv_native` and `build/patched/partials/rv2`. Those files are not in `hash_before.txt` and are not compared.
+- In the meantime other processes added partials under `build/partials/rv_native` and `build/patched/partials/rv2`. Those files are not in `hash_before.txt` and are not compared.
 - The `.check.json` records now also contain `frames_differ_last_frame_uncommitted`.
 
 ## 7. Files

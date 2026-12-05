@@ -1,4 +1,4 @@
-"""Functional check of `[build] dsp_pipeline` (docs/wip/dsp-pipeline-default.md): small designs for every corner of
+"""Functional check of `[build] dsp_pipeline`: small designs for every corner of
 xilinx_dsp_qor -pipeline (register merge, two-register A/B cascade, register moved behind the adder tree into PREG)
 and of the DSP register absorption it shares with the default pass (reset, enable, INIT 1, shared fanout,
 signed / unsigned, pre-adder, accumulator, falling edge, two clocks, an instantiated DSP with an inverted clock).

@@ -22,9 +22,9 @@ All opt-in.
   Vivado's fast-min / slow-max ratio over 23.6k routed arcs (Finding 13 data). A clock pin keeps the max on both sides,
   so launch and capture clock routes are judged at the same corner.
 
-## Evidence (nextpnr timer; build/qor/oxc7/hold_*/<design>/s1, flow/hold_bench.py)
+## Evidence (nextpnr timer; build/qor/oxc7/hold_*/<design>/s1, the hold benchmark script)
 - No-op: the hold binary without options gives FASM identical to the release binary on bufr, rv_soc and bram
-  (`hold_bench.py --noop`, 2026-11-06).
+  (the hold benchmark script, no-op run, 2026-11-06).
 - bufr (10 ns): release -0.05 ns, error exit; `hold-fix` alone leaves it (no output mux free); `hold-fix` +
   `hold-fix-upstream` +0.06 ns, rc 0 (1 detour on an earlier arc). With K = 0.39: -0.17 ns before, +0.02 ns after
   (6 detours, 4 on earlier arcs).

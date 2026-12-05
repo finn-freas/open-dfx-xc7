@@ -30,8 +30,7 @@ them off placement, routing, FASM and the timing reports are those of 0049.
 - -o hold-report=FILE[,MARGIN] (per-endpoint hold slack, shortest path, clock route delays) and two more columns in
   -o arc-dump (sink class, pip fast minimum): diagnostics.
 
-No chipdb change. Source: branch hold of build/hold/nextpnr, commits f51d3093..c8aed31b squashed (docs/wip/release-0050.md).
-
+No chipdb change. Source: branch hold of build/hold/nextpnr, commits f51d3093..c8aed31b squashed.
 ---
  common/kernel/timing.cc                     | 155 +++++++-
  common/kernel/timing.h                      |  19 +

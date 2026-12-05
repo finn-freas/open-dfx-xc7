@@ -98,7 +98,7 @@ groups eth_rx/eth_tx/sys.
 | arty_scope | stock | ok | ok | ok | ok | 58.27 + 324.25 + 12.10 + 0.11 | build/eth/arty_scope/stock/status.json |
 | arty_eth_s60 | gapfix | ok | ok | ok | ok | 46.80 + 189.13 + 10.95 + 0.12 | build/eth/arty_eth_s60/gapfix/status.json (log build/eth/build_s60.log) |
 
-Runtimes are indicative only (machine shared with other agents' nextpnr and Vivado runs).
+Runtimes are indicative only (shared machine).
 
 - **Nothing had to be fixed to build either design, with the stock nightly flow or with gapfix.** gapfix vs stock FASM
   differs only in the DSP48E1 tiles of the CPU multiplier (MASK[47:46], AREG_1/BREG_1: the G1 draft) and comment lines
@@ -333,7 +333,7 @@ Host network: plug the Arty's RJ45 into a host NIC and give it 192.168.1.100/24,
 ## Open problems
 - **sys_clk placement.** nextpnr's placement costs 4.6-4.7 ns at 100 MHz in Vivado's timer (Vivado's own placement of
   the same netlist: -0.12 ns). nextpnr's own timer says 87 MHz, so it is also optimistic here (its critical path
-  11.49 ns vs 12.67 ns in Vivado's timer on the same placement). Placement quality is the placement agent's item; this
+  11.49 ns vs 12.67 ns in Vivado's timer on the same placement). Placement quality belongs to the placement work; this
   design is a new benchmark for it (build/eth/xtime/src/). A board build at 100 MHz from our flow fails timing; the 60 MHz build
   (arty_eth_s60) meets all constraints in Vivado's timer on nextpnr's placement (+2.096 ns) and is the one to try
   first. Its routing is still ours, not Vivado's, and no open timer checks our routed result.

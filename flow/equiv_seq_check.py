@@ -1,11 +1,11 @@
 """Self-test of the sequential equivalence check (flow/synth_timing_equiv.py check_seq, used by synth_depth.py equiv,
-synth_area.py equiv, retime_check.py --seq, equiv_negctl.py). Small gold / gate netlist pairs with a known answer;
+the area synthesis script equiv, the retime check script --seq, the negative-control script). Small gold / gate netlist pairs with a known answer;
 the check must fail every non-equivalent pair and prove every equivalent one.
 
   python3 flow/equiv_seq_check.py --run [--out DIR] [--with-unsound]
 
 --with-unsound also runs the pre-2026-11-11 check (UNSOUND_ignore_gold_zero) on every pair and prints what it
-says (expected: it "proves" init01, lutbit and bram_param; docs/wip/equiv-check-fix.md). Exit status 0 = all pass.
+says (expected: it "proves" init01, lutbit and bram_param). Exit status 0 = all pass.
 """
 import argparse
 import json

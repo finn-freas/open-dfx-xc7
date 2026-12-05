@@ -1,6 +1,6 @@
-"""LUT-RAM / SRL timing arcs (docs/wip/lutram-arcs.md): re-time a finished nextpnr build on its own placement and
+"""LUT-RAM / SRL timing arcs: re-time a finished nextpnr build on its own placement and
 routing (-o preplaced / -o prerouted replay, flow/replay_dump.py) with a chosen binary and chipdb, so that two chipdbs
-are compared on identical placement and routing (the difference is the timer's alone). A copy of flow/tmr_replay.py
+are compared on identical placement and routing (the difference is the timer's alone). A copy of the replay script
 without its -o arc-dump (an option of the tmr binary only), with --bin, and with -o lutram-timing-dump when the binary
 has it (--dump). The replay is checked to reproduce placement and routing.
 

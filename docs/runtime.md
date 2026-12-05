@@ -4,7 +4,7 @@ Date: 2026-11-06. Workstream: tool build time.
 
 ## Method and how to read the numbers
 
-- **Machine:** 16 threads, WSL2 with about 11 GB RAM, shared with about 12 other agents. The 1-minute load average
+- **Machine:** 16 threads, WSL2 with about 11 GB RAM, shared with about 12 other jobs. The 1-minute load average
   was 6-18 during every run, with 1-3 other nextpnr processes, so the times move by up to 2x between identical
   runs (rv_soc, unchanged flow: total 80.9-151.0 s). Every cell below is therefore "median (min-max, n)", and the
   load at the start of each run is in the table. Waiting for a nextpnr slot (`ofx/npwait.sh`, limit 3) is not
@@ -139,11 +139,11 @@ Opt-in trade-offs, mc12_a100:
 
 ## Vivado reference
 
-My own Vivado runs (`vivado/run_runtime.sh`) did not start in this session: other agents held the shared Vivado lock
-the whole time, and this workstream yields to them. Until those runs exist, the Vivado reference is
+The Vivado runs (`vivado/run_runtime.sh`) did not start: other jobs held the shared Vivado lock
+the whole time. Until those runs exist, the Vivado reference is
 the earlier runs of `vivado/build_gap.tcl`:
 - It runs the same steps (synth, opt, place, route, write_bitstream) with default directives.
-- The runs were made 2026-11-05 on the same machine, which two other agents were using; the load was not recorded.
+- The runs were made 2026-11-05 on the same machine, which two other jobs were using; the load was not recorded.
 - They give the step times but not the process start-up or the time to read the sources.
 
 | design | Vivado synth | opt | place | route | write_bitstream | sum of steps | open flow "after", total (median) |
@@ -244,7 +244,7 @@ Reading the table:
      - `flow/build_openxc7.py` uses it. `OFX_FAST_F2F=0` turns it off.
    - **Proof:** `flow/fasm2frames_check.sh` compares frames, stderr and exit code on 41 .fasm files:
      - 39 are identical;
-     - 2 are invalid FASM from another agent's experiment, and both versions fail on them;
+     - 2 are invalid FASM from another experiment, and both versions fail on them;
      - blinky end-to-end is also identical.
    - **Effect, minimum over alternating runs:**
      - rv_soc: 3.74 -> 3.43 s CPU (5 runs);
@@ -267,7 +267,7 @@ Reading the table:
 - **exit-bb:** QoR seeds, rv_pr, and the ofx series.
 - **Placement:** the heap placer on large designs (mc12) and the static-placer threshold.
 - **Bitstream:** a C++ fasm2frames, or a resident database process.
-- **Incremental reuse:** belongs to the incremental-compile agent (`ofx build --incremental`).
+- **Incremental reuse:** belongs to the incremental-compile work (`ofx build --incremental`).
 - **Noise:** repeat on a quiet machine.
 
 ## Reproduce

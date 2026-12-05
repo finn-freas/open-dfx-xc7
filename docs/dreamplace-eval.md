@@ -1,7 +1,7 @@
 # DREAMPlaceFPGA as an external global placer: evaluation (2026-11-08)
 
 Question: how much would a state-of-the-art open FPGA placer gain on our designs, judged by Vivado's timer?
-Recommendation of docs/wip/placement-global.md: try DREAMPlaceFPGA as an external oracle before any port.
+Recommendation: try DREAMPlaceFPGA as an external oracle before any port.
 
 ## Short answer
 **On our designs, DREAMPlaceFPGA gains nothing measurable, judged by Vivado's timer.**
@@ -207,5 +207,4 @@ logic legalisation (`--placer-static-gp-out`), seed 1. Neither side is legal at 
      gap is in the detailed packing/legalisation and the delay model, not the global shape.
 - **Effort spent:** about 1 working day, including the environment, two upstream fixes, the bridge, 45 nextpnr runs
   and 36 Vivado runs.
-  - About half of the Vivado time was waiting for slots: other queues held slot 1 back to back, and the coordinator's
-    priority windows applied.
+  - About half of the Vivado time was waiting for slots: other queues held slot 1 back to back.

@@ -5,7 +5,7 @@ af6533a2), build build/nextpnr-build/lram (`bash build/nextpnr-build/lram_build.
 docs/drafts/nextpnr-lutram-srl-arcs.patch (+160 in himbaechel/uarch/xilinx/{gen/xilinx_gen.py, xilinx.cc, xilinx.h};
 applies to 33a16c2a, and on top of docs/drafts/nextpnr-timer-cal2.patch). Generator input and tools:
 docs/drafts/nextpnr-lutram-srl-arcs/ (lutram-timing-xc7a50t.json, vivado-arcs.tsv = every Vivado arc per specimen cell
-with the library / routed values, the net shift and the value taken; gen.sh). Agent note: docs/wip/lutram-arcs.md.
+with the library / routed values, the net shift and the value taken; gen.sh).
 Nothing installed; build/chipdb*, build/tmr/*, install/ untouched. New chipdb: build/lram/chipdb-lram (release inputs
 + this JSON, sha256 fb83151b...).
 
@@ -52,7 +52,7 @@ uarch (xilinx.cc):
   port, taken before fixup_routing).
 
 ## Vivado values
-`flow/lram_timing_specimen.py` writes 13 specimens on xc7a35tcsg324-1 (100 MHz): SRL16E x4 and SRLC32E x4 with LOC /
+the LUT-RAM specimen script writes 13 specimens on xc7a35tcsg324-1 (100 MHz): SRL16E x4 and SRLC32E x4 with LOC /
 BEL on A6LUT..D6LUT, an SRLC32E cascade D->C->B->A, RAM32M, RAM64M, RAM32X1D, RAM64X1D, RAM128X1D, RAM32X1S, RAM64X1S,
 RAM128X1S, RAM256X1S, and a RAM64X1D + SRL16E with inverted clocks; every pin driven from or captured by a flip-flop of
 its own (Vivado disables the arcs of constant pins). `vivado/build_lram_timing.tcl` synthesizes, places and routes
@@ -66,9 +66,8 @@ On the routed design the same arc of the same BEL is either its library value (a
 then 0.171-0.175 ns shorter than get_net_delays) or 0.171 ns less (and the report's net equals get_net_delays); hold
 moves the other way (+0.138 fast / +0.171 slow). Examples: RAMD32 C6LUT `Setup_ramd32_CLK_I` 0.420 library / 0.249
 routed, WADR0 0.111 / -0.060, WE 0.699 / 0.533; SRLC32E D6LUT DI1 0.016 / -0.159; the LUT read arc 0.299 / 0.124 (the
-timer agent's 0.30 / 0.124, docs/wip/timer-accuracy.md). nextpnr adds the full routed net delay to the arc, so the
-JSON takes `routed arc + (report net into the pin) - (get_net_delays into the pin)` (`flow/lram_mktiming.py --values
-fullnet`): measured on 534 setup / hold cell arcs; for 48 arcs of single-port RAM address pins outside the D LUT (ADRn
+timer calibration's 0.30 / 0.124). nextpnr adds the full routed net delay to the arc, so the
+JSON takes `routed arc + (report net into the pin) - (get_net_delays into the pin)` (the LUT-RAM timing script, values fullnet): measured on 534 setup / hold cell arcs; for 48 arcs of single-port RAM address pins outside the D LUT (ADRn
 sits on An and WAn, different site pins there) library value - 171 ps, the median of (taken - library) over the
 measured setups (196 of 212 at -170/-171). Result: every setup value = Vivado's library value - 0.17 ns.
 Clock-to-out arcs are taken as routed (= library; they do not move); the shift seen at an output (~0.105 ns) is an
@@ -152,7 +151,7 @@ seeds 1-3, same binary build/lram/bin/nextpnr-lram4, release-timing chipdb -> ne
 | bram_p5 | mean | 124.35 | 124.70 (+0.3 %) |
 
 nextpnr's own timer, one binary, 3 seeds: hft_tick -4.7 %, rv_soc +5.0 %, bram +0.3 % (means). With a paired sd of
-~5 % per run (docs/RESUME.md, "single-seed screens do not decide anything") that is not a measured effect in either
+~5 % per run ("single-seed screens do not decide anything") that is not a measured effect in either
 direction, and these are nextpnr-timer numbers, not Vivado's (no Vivado invocation was left for exact imports).
 What changed visibly: on the release chipdb two of three hft_tick builds end their critical path at a LUT-RAM write
 pin (WE / DI1, generic 600 / 100 ps setup); with the new arcs (WE 529, DI1 per position) the critical paths of those

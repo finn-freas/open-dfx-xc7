@@ -65,7 +65,7 @@ def mm(a, b):
 
 
 def parse_sdf(path):
-    inter, iopath, setup, hold = {}, {}, {}, {}
+    inter, iopath, setup, hold, hold_min = {}, {}, {}, {}, {}
     inst = None
     for line in Path(path).read_text().splitlines():
         s = line.strip()
@@ -88,8 +88,9 @@ def parse_sdf(path):
         if m:
             k = (inst, m.group(2), m.group(4))
             setup[k] = max(setup.get(k, -1e9), tmax(m.group(5)))
-            hold[k] = max(hold.get(k, -1e9), tmin(m.group(6)))
-    return {"inter": inter, "iopath": iopath, "setup": setup, "hold": hold}
+            hold[k] = max(hold.get(k, -1e9), tmax(m.group(6)))
+            hold_min[k] = max(hold_min.get(k, -1e9), tmin(m.group(6)))
+    return {"inter": inter, "iopath": iopath, "setup": setup, "hold": hold, "hold_min": hold_min}
 
 
 def wire_class(node):
@@ -446,10 +447,12 @@ def compare(name, kind="setup", timer="cal", add=None, classify=None):
         ck_end = None
         ck_cell = ep[0] if ep else None
         chk = None
+        chk_min = None
         if ep:
             for (inst, port, clk), sv in (sdf["setup"] if kind == "setup" else sdf["hold"]).items():
                 if inst == ep[0] and port == ep[1]:
                     chk, ck_end = sv, clk
+                    chk_min = sdf["hold_min"].get((inst, port, clk)) if kind != "setup" else None
                     break
         if chk is None or not sp:
             miss["check"] += 1
@@ -462,7 +465,7 @@ def compare(name, kind="setup", timer="cal", add=None, classify=None):
         else:
             nt = (nsum - chk + cl - cc_) / 1000.0
         prow.append({"start": p["start_pin"], "end": p["end_pin"], "viv_T": vt, "npr_T": nt, "viv_data": p.get("datapath"),
-                     "npr_data": nsum / 1000.0, "viv_check": p["check"][2], "npr_check": chk / 1000.0,
+                     "npr_data": nsum / 1000.0, "viv_check": p["check"][2], "npr_check": chk / 1000.0, "npr_check_min": None if chk_min is None else chk_min / 1000.0,
                      "viv_skew": p.get("skew"), "npr_skew": (cc_ - cl) / 1000.0, "check_kind": p["check"][1],
                      "levels": sum(1 for a in p["arcs"] if a[0] == "cell") - 1})
     for d in list(cells.values()) + list(nets.values()):

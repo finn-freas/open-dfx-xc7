@@ -174,25 +174,29 @@ def check_dsp_pipeline_gate(p, out):
     pipe = "xilinx_dsp_qor -family xc7 -pipeline"
     casc = "-pipeline-cascade"
     needle = defaults.CONFIG["dsp_pipeline_gate_needle"]
-    for tag, mk in (("without", None), ("wrong", wrong), ("with", "link"), ("nogate", "nogate")):
+    deep = "-pipeline-deep-move"
+    mneedle = defaults.CONFIG["dsp_pipeline_move_needle"]
+    for tag, mk in (("without", None), ("wrong", wrong), ("with", "link"), ("nogate", "nogate"), ("nomove", "nomove")):
         tc = out / f"tc_{tag}"
         shutil.rmtree(tc, ignore_errors=True)
         plug = tc / defaults.CONFIG["plugins"]
         plug.mkdir(parents=True)
         (tc / defaults.CONFIG["release_file"]).write_text("gate-test\n")
         for f in p["plugins"].iterdir():
-            if mk == "nogate" and f.name == "xilinx_dsp_qor.so":
-                (plug / f.name).write_bytes(f.read_bytes().replace(needle, b"-" + b"x" * (len(needle) - 1)))
-            elif mk == "nogate" and f.name == marker:
+            if mk in ("nogate", "nomove") and f.name == "xilinx_dsp_qor.so":
+                nd = needle if mk == "nogate" else mneedle
+                (plug / f.name).write_bytes(f.read_bytes().replace(nd, b"-" + b"x" * (len(nd) - 1)))
+            elif mk in ("nogate", "nomove") and f.name == marker:
                 continue
-            elif f.name not in (marker, imarker) or mk in ("link", "nogate"):
+            elif f.name not in (marker, imarker) or mk in ("link", "nogate", "nomove"):
                 (plug / f.name).symlink_to(f)
             elif mk:
                 (plug / f.name).write_text(mk)
-        if mk == "nogate" and not (plug / marker).exists():
+        if mk in ("nogate", "nomove") and not (plug / marker).exists():
             (plug / marker).write_text(f"{defaults.file_sha256(plug / 'xilinx_dsp_qor.so')}  xilinx_dsp_qor.so\n")
         for side, opts in (("pipe", {"dsp_pipeline": True}), ("default", None), ("init", {"dsp_pipeline": False}),
-                           ("cascade", {"dsp_pipeline": True, "dsp_pipeline_cascade": True})):
+                           ("cascade", {"dsp_pipeline": True, "dsp_pipeline_cascade": True}),
+                           ("deep", {"dsp_pipeline": True, "dsp_pipeline_deep_move": True})):
             proj = SimpleNamespace(build_opts=opts, part=CONFIG["part"], device={"fabric": "xc7a50t"})
             try:
                 pl = defaults.plan(proj, Path("x.xdc"), toolchain=tc)
@@ -203,6 +207,9 @@ def check_dsp_pipeline_gate(p, out):
                 elif side == "cascade":
                     got[tag, side] = (f"accepted, {casc} in the script" if f"{pipe} {casc}" in s else
                                       f"accepted WITHOUT {casc}: {s!r}")
+                elif side == "deep":
+                    got[tag, side] = (f"accepted, {deep} in the script" if f"{pipe} {deep}" in s else
+                                      f"accepted WITHOUT {deep}: {s!r}")
                 elif side == "default":
                     note = [n for n in pl["notes"] if n.startswith("dsp_pipeline: default off")]
                     got[tag, side] = ("on, xilinx_dsp_qor -pipeline in the script" + (f" WITH {casc}" if casc in s else "")
@@ -217,6 +224,13 @@ def check_dsp_pipeline_gate(p, out):
         shutil.rmtree(tc, ignore_errors=True)
     own = {m: defaults.plugin_marker(p["plugins"], so, m) for m, so in ((marker, "xilinx_dsp_qor.so"),
                                                                         (imarker, "xilinx_dsp_init.so"))}
+    result(got["nomove", "default"] == "off with a note" and got["with", "deep"] == f"accepted, {deep} in the script"
+           and got["nomove", "deep"].startswith("refused") and got["without", "deep"].startswith("refused") and
+           deep not in got["with", "default"],
+           f"dsp_pipeline one-adder move (install/patches/yosys 0009): by default with a plugin without it: "
+           f"{got['nomove', 'default']}; with the install's: {got['with', 'default']}; dsp_pipeline_deep_move "
+           f"(opt-in): with the install's plugin: {got['with', 'deep']}; without 0009: {got['nomove', 'deep']}; "
+           f"without the marker: {got['without', 'deep']}")
     result(defaults.CONFIG["defaults"]["dsp_pipeline"] is True and got["without", "pipe"].startswith("refused") and
            got["wrong", "pipe"].startswith("refused") and got["with", "pipe"] == "accepted, xilinx_dsp_qor -pipeline in "
            "the script" and got["without", "default"] == "off with a note" and
@@ -551,7 +565,7 @@ def check_candidates(names, p, out, dry):
                 result(new == old, f"{opt} {cells} cells: nextpnr placer arguments {new} = the 3000-cell rule's {old}")
             else:
                 print(f"INFO {opt} {cells} cells: {new} instead of the 3000-cell rule's {old or 'HeAP'} ({why}); "
-                      f"evidence: Vivado-timer runs in docs/wip/placement-global.md", flush=True)
+                      f"evidence: Vivado-timer runs", flush=True)
         for name in spec.get("fixes", []):
             src = ROOT / CONFIG["gap_dir"] / name
             d = {"top": name}

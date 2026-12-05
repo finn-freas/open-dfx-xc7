@@ -18,7 +18,7 @@ All off unless given; with them off routing and FASM are those of 0051.
 
 Variant measured (g1): critRerouteMulti=1 critRerouteExitSwap=200 critRerouteExitWindow=1 -o reroute-outmux-delay=150
 -o reroute-casc-delay=30. No chipdb change. Source: build/rgap/nextpnr branch rgap, commit bb53ee83 on 6964d6a7,
-applied on 0051 (docs/wip/release-0051.md).
+applied on 0051.
 ---
  common/route/router2.cc           | 184 +++++++++++++++++++++++++++---
  common/route/router2.h            |   4 +

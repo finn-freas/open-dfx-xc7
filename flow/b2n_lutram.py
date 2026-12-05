@@ -67,9 +67,14 @@ def _init(c, name="INIT"):
     return _int(c.get("parameters", {}).get(name, 0))
 
 
+def base_type(t):
+    """The falling-edge write clock forms (RAM32X1S_1, ...) are the plain memories with the write clock inverted."""
+    return t[:-2] if t.endswith("_1") and t.startswith("RAM") else t
+
+
 def copies(c):
     """{key: copy} of one LUT-RAM primitive (yosys json cell): depth, wa, ra, d, o, init."""
-    t = c["type"]
+    t = base_type(c["type"])
     we, wclk = _bit(c, "WE"), _bit(c, "WCLK")
     out = {}
 
@@ -77,12 +82,12 @@ def copies(c):
         out[key] = {"depth": depth, "wa": list(wa), "ra": list(ra), "d": d, "o": o, "init": init & ((1 << depth) - 1),
                     "we": we, "wclk": wclk}
 
-    if t in ("RAM32X1S", "RAM64X1S"):
-        n = 5 if t == "RAM32X1S" else 6
+    if t in ("RAM16X1S", "RAM32X1S", "RAM64X1S"):
+        n = {"RAM16X1S": 4, "RAM32X1S": 5, "RAM64X1S": 6}[t]
         a = _sep(c, "A", n)
         cp("O", 1 << n, a, a, _bit(c, "D"), _bit(c, "O"), _init(c))
-    elif t in ("RAM32X1D", "RAM64X1D"):
-        n = 5 if t == "RAM32X1D" else 6
+    elif t in ("RAM16X1D", "RAM32X1D", "RAM64X1D"):
+        n = {"RAM16X1D": 4, "RAM32X1D": 5, "RAM64X1D": 6}[t]
         a = _sep(c, "A", n)
         cp("SP", 1 << n, a, a, _bit(c, "D"), _bit(c, "SPO"), _init(c))
         cp("DP", 1 << n, a, _sep(c, "DPRA", n), _bit(c, "D"), _bit(c, "DPO"), _init(c))
@@ -137,6 +142,12 @@ GOLD_SUB = {
     "RAM64M": {p: (f"DPR{i}",) for i, p in enumerate(LETTERS)},
     "RAM32M": {f"{p}{j}": (f"DPR{i}_{j}",) for i, p in enumerate(LETTERS) for j in (0, 1)},
 }
+
+
+for _n in ("RAM16X1S", "RAM16X1D"):
+    GOLD_SUB[_n] = GOLD_SUB[_n.replace("RAM16", "RAM32")]
+for _n in list(GOLD_SUB):
+    GOLD_SUB[_n + "_1"] = GOLD_SUB[_n]
 
 
 def gold_locator(routed_cells):
@@ -247,6 +258,8 @@ def canon(m, locate, physical=False):
         st["cells"] += 1
         st["types"][c["type"]] = st["types"].get(c["type"], 0) + 1
         inv = c.get("parameters", {}).get("IS_WCLK_INVERTED", 0)
+        if c["type"] != base_type(c["type"]):
+            inv = (_int(inv) & 1) ^ 1
         for key, cp in copies(c).items():
             where = locate(n, c["type"], key)
             if where is None:

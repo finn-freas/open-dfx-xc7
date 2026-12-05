@@ -1,6 +1,6 @@
 # DRAFT issue (not posted): bits Vivado 2025.2 sets that prjxray-db a8b09269 does not decode (xc7a35t)
 
-Target repo: openXC7/prjxray-db or f4pga/prjxray-db. Posting needs the user's approval. Nothing here was tested on hardware.
+Target repo: openXC7/prjxray-db or f4pga/prjxray-db. Nothing here was tested on hardware.
 
 ## Method
 - Part xc7a35tcsg324-1 (fabric xc7a50t). prjxray-db a8b09269. Vivado v2025.2, SW Build 6299465 (ML Standard).

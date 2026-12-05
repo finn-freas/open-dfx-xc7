@@ -1,7 +1,7 @@
 # DREAMPlaceFPGA as an external global placer: evaluation (2026-11-08)
 
 Question: how much would a state-of-the-art open FPGA placer gain on our designs, judged by Vivado's timer?
-Recommendation of docs/wip/placement-global.md: try DREAMPlaceFPGA as an external oracle before any port.
+Recommendation: try DREAMPlaceFPGA as an external oracle before any port.
 
 ## Short answer
 @@RESULT@@

@@ -9,6 +9,7 @@ from . import defaults, vhdl
 
 sys.path.insert(0, str(FLOW))
 import device
+import keepbest
 
 CONFIG = {
     "file": "ofx.toml",
@@ -131,6 +132,15 @@ class Project:
             raise ProjectError(f"{self.file}: [timing] report_paths needs [timing] nextpnr, a build with "
                                f"docs/drafts/nextpnr-timing-report.patch (e.g. {CONFIG['timing_nextpnr']})")
         self.build_opts = dict(self.raw.get("build", {}))
+        try:
+            self.keep_best = keepbest.parse_keys(self.build_opts, self.seed)
+        except ValueError as e:
+            raise ProjectError(f"{self.file}: {e}")
+        if self.keep_best and self.raw.get("dfx"):
+            raise ProjectError(f"{self.file}: [build] keep_best is not supported with [dfx] (the static design and the "
+                               f"reconfigurable modules must be built consistently); remove keep_best")
+        if self.keep_best and "seeds" in p:
+            raise ProjectError(f"{self.file}: [project] seeds and [build] keep_best both choose among seeds; set one")
         try:
             defaults.options(self.build_opts)
         except defaults.DefaultsError as e:

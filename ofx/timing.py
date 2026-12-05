@@ -739,6 +739,49 @@ def path_start(p):
     return body[0]["from"] if body else {"cell": "?", "port": "?"}
 
 
+def path_names(p, nl=None):
+    steps = []
+    for k, st in enumerate(p["path"]):
+        names = set()
+        for end in ("from", "to"):
+            x = st.get(end)
+            if x and x.get("port"):
+                names.add(f"{x['cell']}/{x['port']}")
+                if nl is not None:
+                    names.add(nl.vpin(x["cell"], x["port"]))
+        if st.get("net"):
+            names.add(st["net"])
+        steps.append(names)
+    return steps
+
+
+def vglob(pat):
+    return re.compile("".join(".*" if c == "*" else "." if c == "?" else re.escape(c) for c in pat) + r"\Z", re.S)
+
+
+def through(p, patterns, nl=None):
+    if not patterns:
+        return True
+    steps, i = path_names(p, nl), 0
+    for pat in patterns:
+        rx = vglob(pat)
+        while i < len(steps) and not any(rx.match(n) for n in steps[i]):
+            i += 1
+        if i == len(steps):
+            return False
+    return True
+
+
+def take(sel, n, cap, removed):
+    note = None
+    if len(sel) < n:
+        why = (f"{len(sel)} stored path(s) of this group pass --through ({removed} do not)" if removed else
+               f"report.json holds {len(sel)} for this group (nextpnr wrote at most {cap} per clock pair and check; "
+               f"[timing] report_paths sets it)")
+        note = f"  note: {n} paths requested, {len(sel)} available: {why}"
+    return sel[:n], note
+
+
 def path_stats(p):
     data = [s for s in p["path"] if s["type"] not in CONFIG["drop_from_data_path"]]
     logic = sum(s["delay"] for s in data if s["type"] in CONFIG["logic_types"])
@@ -1056,12 +1099,24 @@ def print_one(d, args):
     paths = [p for p in paths if match(args.from_, path_start(p)["cell"], event_clock(p["from"], names))
              and match(args.to, p["endpoint"]["cell"], pin(p["endpoint"]), vp(p["endpoint"]["cell"], p["endpoint"]["port"]),
                        event_clock(p["to"], names))]
+    removed = defaultdict(int)
+    if args.through:
+        npaths = len(paths)
+        kept = [p for p in paths if through(p, args.through, nl)]
+        for p in paths:
+            if not any(p is q for q in kept):
+                removed[(p["check"], event_clock(p["from"], names), event_clock(p["to"], names),
+                         is_async_check(nl, p["endpoint"]))] += 1
+        paths = kept
+        print(f"\n--through {' '.join(args.through)}: {len(paths)} of {npaths} stored paths pass "
+              f"(steps matched: cell/pin names as nextpnr and as Vivado name them, net names, in path order)")
     untimed = [p for p in paths if on_unconstrained_clock(p, rep, names)]
     paths = [p for p in paths if not on_unconstrained_clock(p, rep, names)]
     paths.sort(key=lambda p: p["slack"])
     per = defaultdict(int)
     for p in rep.get("paths", []):
         per[(p["from"], p["to"], p["check"])] += 1
+    cap = max(per.values()) if per else 0
     print(f"\nTiming Details: per path group, the {args.paths} worst setup (Max Delay) and hold (Min Delay) paths"
           f" (nextpnr wrote up to {max(per.values()) if per else 0} per clock pair and check)")
     print("-" * 60)
@@ -1092,14 +1147,17 @@ def print_one(d, args):
                   f"Total Violation {fmt(x['tns'], 12)}ns")
         print("-" * 99)
         for check, title in (("setup", "Max Delay Paths"), ("hold", "Min Delay Paths")):
-            sel = [p for p in paths if p["check"] == check and event_clock(p["from"], names) == a
-                   and event_clock(p["to"], names) == b and not is_async_check(nl, p["endpoint"])][:args.paths]
+            sel, note = take([p for p in paths if p["check"] == check and event_clock(p["from"], names) == a
+                              and event_clock(p["to"], names) == b and not is_async_check(nl, p["endpoint"])],
+                             args.paths, cap, removed[(check, a, b, False)])
             if not sel:
                 continue
             print(f"\n{title}\n" + "-" * 86)
             for i, p in enumerate(sel, 1):
                 shown += 1
                 print_path(p, names, i, pads, nl, clocks)
+            if note:
+                print("\n" + note)
         if a == b and pw_by.get(a):
             print_pulse(a, clocks, pw_by[a])
     for (a, b), v in sorted(agroups.items()):
@@ -1112,13 +1170,16 @@ def print_one(d, args):
                   f"Total Violation {fmt(x['tns'], 12)}ns")
         print("-" * 99)
         for check, title in (("setup", "Max Delay Paths (recovery)"), ("hold", "Min Delay Paths (removal)")):
-            sel = [p for p in paths if p["check"] == check and event_clock(p["from"], names) == a
-                   and event_clock(p["to"], names) == b and is_async_check(nl, p["endpoint"])][:args.paths]
+            sel, note = take([p for p in paths if p["check"] == check and event_clock(p["from"], names) == a
+                              and event_clock(p["to"], names) == b and is_async_check(nl, p["endpoint"])],
+                             args.paths, cap, removed[(check, a, b, True)])
             if sel:
                 print(f"\n{title}\n" + "-" * 86)
             for i, p in enumerate(sel, 1):
                 shown += 1
                 print_path(p, names, i, pads, nl, clocks)
+            if sel and note:
+                print("\n" + note)
     if not shown:
         print("  (no path matches)")
     return int((s["setup"]["failing"] or 0) > 0 or (s["hold"]["failing"] or 0) > 0)

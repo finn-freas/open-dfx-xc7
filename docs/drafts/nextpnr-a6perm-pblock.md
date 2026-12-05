@@ -40,6 +40,6 @@ pblock is routed again for every module. Designs without a routing-contained pbl
 
 ## Open
 
-- In install/patches/nextpnr as 0041 (0040 is the carry-DI arcs patch); release regression: docs/wip/release-0040.md.
+- In install/patches/nextpnr as 0041 (0040 is the carry-DI arcs patch).
 - The rule is by pblock membership of the net's cells. An output anchor's net is closed too, although only its
   driver is in the pblock; that costs nothing here (the A6 pin in question would be at a static LUT outside).

@@ -118,7 +118,7 @@ separately. `summary.txt` names every cut cell type with the reason.
   the hard-cell comparison.  fasm2bels merges the halves only when their address, write-enable and control pins have
   the same sources; since 2026-11-20 (`flow/b2n_bram.py`) sources that differ only by LUTs whose decoded INIT is a
   buffer of one input (nextpnr LUT route-throughs) count as the same, and each such merge is listed in the summary
-  notes and `b2n/fasm2bels.log` (docs/wip/brameq.md).  That was the cause of every qor_bram `bits` FAILED before.
+  notes and `b2n/fasm2bels.log`.  That was the cause of every qor_bram `bits` FAILED before.
 - Memory contents and DSP arithmetic are not proven (cut); with `coarse` gold neither is the inference itself.
 - Timing, I/O standards and configuration (IOSTANDARD, clock routing type, startup) are outside the check.
 - The decoder is part of the `bits` check: a decoder error shows up as FAILED, an error common to bitstream writer
@@ -154,7 +154,7 @@ separately. `summary.txt` names every cut cell type with the reason.
 | rv_mul | synth | PROVEN | 91.0 | 404/404 | 1063 (+1 const, 67 free, 0 by sim) | 4 DSP48E1, 1 ICAPE2, 14 RAM32M, 2 RAMB36E1 | gold = RTL after synth_xilinx begin:fine (coarse passes trusted); 26 hard-cell pins constant on one side, open on the other | detected |
 | rv_mul | bits | NOT RUN | 0.3 | - | - | - | fasm2bels has no DSP_L/DSP_R tile model; the netlist has 4 DSP48E1 (docs/qor-vivado.md) | - |
 
-- qor_bram `bits`: 858 of 860 partitions proven; FAILED because fasm2bels returns 4 of the 24 RAMB36E1 as two RAMB18E1 each (names, pins and parameters then do not line up). The `DIADI`/`DIPADIP` counterexample of `bank[0]` follows from that (its data input is the output of the split `big` memories), not from bits above a write width. With the 2026-11-20 decoder fix the same bitstream is PROVEN, 933/933 partitions (docs/wip/brameq.md).
+- qor_bram `bits`: 858 of 860 partitions proven; FAILED because fasm2bels returns 4 of the 24 RAMB36E1 as two RAMB18E1 each (names, pins and parameters then do not line up). The `DIADI`/`DIPADIP` counterexample of `bank[0]` follows from that (its data input is the output of the split `big` memories), not from bits above a write width. With the 2026-11-20 decoder fix the same bitstream is PROVEN, 933/933 partitions.
 - vhdl_mixed `synth`: see the row; `bits` of the three designs with DSP48E1 is not run.
 - qor_rv_big is not in the table (not built for it).
 - Before the register cut was introduced the same tool reported blinky100 PROVEN while its negative control went undetected; every PROVEN row above has a detected negative control.

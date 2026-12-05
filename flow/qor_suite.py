@@ -764,7 +764,7 @@ def exact_export(name, rd, top, pd):
     counted as missed). The older 'placed' mode (placement_rows) imposed only cells of the yosys netlist and let Vivado
     choose LUT pins and LUTRAM sites: 7-21 % optimistic on rv_soc against this import (packing agent, 2026-11-08).
     vivado/qor_suite.tcl places these exports in the OLD place_cell order (no xf order, no LUT-RAM macros beyond
-    RAM32M): suite numbers are old-mode and NOT comparable with xf / xr exact imports (docs/wip/exact-import-fix.md)."""
+    RAM32M): suite numbers are old-mode and NOT comparable with xf / xr exact imports."""
     import device
     import xroute
     tmp = CONFIG["out"] / "exact" / pd.name
@@ -925,7 +925,7 @@ def xr_name(name, label, rdir):
 
 
 def cmd_xr(names, a, dry):
-    """xr exact import (docs/wip/exact-import-fix.md: flow/exact_src.py --mode xr, vivado/build_rte.tcl through
+    """xr exact import (flow/exact_src.py --mode xr, vivado/build_rte.tcl through
     flow/rte_dump_vivado.sh and vivado_slot.sh) of every ok open run of the label: Vivado's timer on our placement.
     Sources CONFIG["xr_src"]/qs_<label>_<design>_<p..>_s<seed>_exact, results CONFIG["xr_out"]/<same name>."""
     import exact_src
@@ -1224,7 +1224,7 @@ def cmd_report(names, a, dry):
         L.append("- Open flow (this report): `ofx build --run` of the repository at the time of the run with its defaults "
                  "(the default stack of the installed release: synthesis mapping chosen by synth_depth = \"auto\", "
                  "dsp_pipeline, placer and router options), naming a (ofx's `--rtl-root`). \"ours, Vivado timer\" is the "
-                 "xr exact import (docs/wip/exact-import-fix.md): nextpnr's physical netlist exported by flow/xroute.py, "
+                 "xr exact import: nextpnr's physical netlist exported by flow/xroute.py, "
                  "every cell and LUT-RAM sub-cell fixed at nextpnr's BEL, LUT pins locked, Vivado only routes and times; a "
                  "seed counts only when flow/exact_mode.py calls its import xr (0 refused, moved, unlisted or missing "
                  "cells). Fmax = 1000 / (period - WNS without ICAPE2 paths), best over the valid seeds. The older "

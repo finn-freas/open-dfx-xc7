@@ -83,7 +83,7 @@ digilent_arty.py lines 106-134: DQ/DQS `IN_TERM=UNTUNED_SPLIT_40`, `SLEW=FAST`);
 | qorfix | ok | ok | ok | ok | 35.26 + 88.84 + 9.36 + 0.06 | build/ddr3/arty_ddr3/qorfix/status.json |
 | Vivado | ok | ok | | ok | 134.27 + 18.36 (opt) + 28.61 (place) + 36.91 (route) + 17.65 | build/ddr3/arty_ddr3/viv_ddr3/times.txt |
 
-Runtimes are indicative only (machine shared with four other agents).
+Runtimes are indicative only (shared machine).
 
 gapfix vs stock: the yosys JSON differs only in clkbufmap cell names; FASM differs in 21 lines, all in the four
 DSP48E1 tiles (MASK[47:46], AREG_1/BREG_1: the G1 draft). Placement and routing are otherwise identical.
@@ -171,7 +171,7 @@ sys4x_dqs, 45 = CLKDIV on sys, 118 = OCLK/OCLKM/ILOGIC CLK/CLKB on sys4x).
 - nextpnr times none of the SERDES pins: the chipdb has no timing for them and prjxray-db's IOI SDF files have no
   ISERDESE2/OSERDESE2 cells (draft issue docs/drafts/prjxray-db-ioi-serdes-timing.md). Vivado's timer finds those paths
   positive in all three Vivado-timed runs.
-- "placed" uses flow/ddr_xtime.py + vivado/build_xtime.tcl (the QoR agent's method, docs/qor-vivado.md Finding 3):
+- "placed" uses flow/ddr_xtime.py + vivado/build_xtime.tcl (the method of docs/qor-vivado.md Finding 3):
   9455 cells keep nextpnr's site and BEL, 997 nextpnr-made cells (route-through LUTs, duplicated carry selects) are left to
   Vivado (place_missed.txt). Vivado routes. So this is Vivado's timer on nextpnr's placement, not on our bitstream.
 - On nextpnr's own critical path (RegFilePlugin_regFile ADDRARDADDR6) nextpnr reports 9.006 ns; Vivado's timer on the

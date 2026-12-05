@@ -56,4 +56,4 @@ Everything here was built with the open tools only. Vivado was not used. None of
 
 ## Still open
 - **Upstreaming:** the confinement lives outside nextpnr. The proper upstream form is router region support; that is drafted in docs/drafts/nextpnr-router-region.* and the pblock patch, and is uncompiled.
-- **Timeout tagging:** a timed-out custom instruction plus a late RM answer could be taken by the next instruction (agent note, docs/phase5-rv-soc.md).
+- **Timeout tagging:** a timed-out custom instruction plus a late RM answer could be taken by the next instruction (docs/phase5-rv-soc.md).

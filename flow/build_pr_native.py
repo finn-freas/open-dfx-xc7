@@ -139,6 +139,8 @@ def run(name, out, cmd, dry, ok=(0,)):
     print(f"[{'dry' if dry else 'run'}] {name}")
     if dry:
         return
+    if callable(cmd):
+        cmd = cmd()
     out.parent.mkdir(parents=True, exist_ok=True)
     log = out.with_suffix(".log") if out.suffix else Path(str(out) + ".log")
     with open(log, "w") as f:
@@ -257,7 +259,90 @@ def write(name, out, text, dry):
 
 
 def yosys(script):
+    if callable(script):
+        return lambda: [build_openxc7.tool("yosys"), "-p", script()]
     return [build_openxc7.tool("yosys"), "-p", script]
+
+
+FRONTEND = {"mode": "auto", "cache": {}, "dir": None, "slang_args": [], "incdir": [], "define": []}
+
+
+def read_srcs(files, top=None, plain=(), slang_top=True):
+    """The yosys commands that read one set of design sources (the static design, or the shell and an RM file). With
+    --frontend auto: the `read_verilog -sv` the flow always used when the built-in parser reads and elaborates the set;
+    only when it fails in the front end (build_openxc7.failed_in_frontend) is the set read by yosys-slang with the
+    options `ofx build` uses. One choice per file set, recorded in frontend_dfx.json next to the outputs. plain: files
+    of the set that are always read by the built-in parser (the generated shell and the stub of the RM: they instantiate
+    Xilinx primitives with parameters, which yosys-slang has no cell library for) and before the others, so that the
+    design read by yosys-slang instantiates their modules."""
+    files = files.split() if isinstance(files, str) else files
+    files = [str(f) for f in files]
+    key = (tuple(files), top)
+    mode = FRONTEND["mode"]
+    inc = "".join(f" -I{d}" for d in FRONTEND["incdir"]) + "".join(f" -D{d}" for d in FRONTEND["define"])
+    if key not in FRONTEND["cache"]:
+        sargs = list(build_openxc7.CONFIG["auto_slang_args"]) + list(FRONTEND["slang_args"])
+        fe, why = "builtin", f"--frontend {mode}"
+        if mode == "auto":
+            for f in files:
+                if not Path(f).exists():
+                    sys.exit(f"ERROR: Can't open input file `{f}' for reading: No such file or directory")
+            probe = f"read_verilog -sv{inc} {' '.join(files)}; hierarchy {'-top ' + top if top else '-auto-top'}"
+            r = subprocess.run([build_openxc7.tool("yosys"), "-p", probe], capture_output=True, text=True)
+            text = r.stdout + r.stderr
+            if r.returncode == 0:
+                why = "auto: the built-in parser reads the sources"
+            elif r.returncode < 0 or r.returncode >= 126:
+                sys.exit(f"the built-in parser probe of {', '.join(Path(f).name for f in files)} was killed or crashed "
+                         f"(exit {r.returncode}, out of memory?); not falling back to yosys-slang")
+            elif build_openxc7.failed_in_frontend(text):
+                fe, why = "slang", f"auto: the built-in parser fails: {build_openxc7.first_error(text)}"
+            else:
+                sys.exit(f"yosys failed after reading the sources (not a front-end failure): {build_openxc7.first_error(text)}")
+        elif mode == "slang":
+            fe = "slang"
+        FRONTEND["cache"][key] = (fe, sargs, why)
+        print(f"frontend: {build_openxc7.CONFIG['names'][fe]} for {', '.join(Path(f).name for f in files)} ({why})",
+              flush=True)
+        if FRONTEND["dir"] is not None:
+            rec = FRONTEND["dir"] / "frontend_dfx.json"
+            try:
+                d = json.loads(rec.read_text())
+            except (OSError, ValueError):
+                d = {}
+            if not isinstance(d, dict) or "sets" not in d:
+                d = {"sets": {}}
+            d["slang_plugin_sha256"] = build_openxc7.slang_sha256()
+            d["sets"][" ".join(files)] = {"frontend": fe, "why": why}
+            rec.parent.mkdir(parents=True, exist_ok=True)
+            rec.write_text(json.dumps(d, indent=1) + "\n")
+    fe, sargs, _ = FRONTEND["cache"][key]
+    if fe == "slang":
+        so = build_openxc7.CONFIG["slang_plugin"]
+        so = so if "/" not in so else build_openxc7.slang_plugin()
+        pl = [f for f in files if f in [str(x) for x in plain]]
+        rest = [f for f in files if f not in pl]
+        sinc = [x for d in FRONTEND["incdir"] for x in ("-I", d)] + [x for d in FRONTEND["define"] for x in ("-D", d)]
+        a = ["-DSYNTHESIS"] + (["--top", top] if top and slang_top else []) + sinc + sargs
+        pre = f"read_verilog -sv {' '.join(pl)}; " if pl else ""
+        return f"{pre}plugin -i {so}; read_slang {' '.join(a)} {' '.join(rest)}; "
+    return f"read_verilog -sv{inc} {' '.join(files)}; "
+
+
+def check_sources(a):
+    """Every source file of the static design and of the RMs this run builds exists, before any synthesis starts: a
+    missing file fails at once, not after other modules were synthesized (and never next to an old netlist)."""
+    src = ROOT / "designs" / CONFIG["src"]
+    rmsrc = ROOT / "designs" / CONFIG["rm_dir"]
+    names = [src / f for f in CONFIG["static_rtl"]]
+    if "partitions" in CONFIG:
+        rms = [r for p in CONFIG["partitions"] for r in p["rms"]]
+    else:
+        rms = [r for r in a.rms if r in CONFIG["rms"]]
+    names += [rmsrc / CONFIG["rms"][r] for r in rms if r in CONFIG["rms"]]
+    missing = [str(f) for f in names if not Path(f).exists()]
+    if missing:
+        sys.exit("source file(s) not found: " + ", ".join(missing))
 
 
 def synth_xilinx(top, flags=""):
@@ -359,7 +444,7 @@ def main_multi(a, dry, var):
     tag = lambda cfg: "_".join(cfg)
     static = out / "static_synth.json"
     rtl = " ".join(str(src / f) for f in CONFIG["static_rtl"])
-    run("synth static", static, yosys(f"read_verilog -sv {rtl}; {synth_xilinx(top)}; "
+    run("synth static", static, yosys(lambda: f"{read_srcs(rtl, top, [f for f in rtl.split() if Path(f).name.startswith('stub_')])}{synth_xilinx(top)}; "
                                       f"write_json {static}"), dry)
     nframes = check_partitions(parts)
     write("region.txt", out / "region.txt", "".join(f"{p['name']} {p['inst']} {p['region']}\n" for p in parts), dry)
@@ -377,7 +462,7 @@ def main_multi(a, dry, var):
         for rm in p["rms"]:
             rj = d / f"rm_{rm}_synth.json"
             run(f"synth {p['name']} rm {rm}", rj,
-                yosys(f"read_verilog -sv {shell} {rmsrc / CONFIG['rms'][rm]}; {synth_rm()}; "
+                yosys(lambda: f"{read_srcs([shell, rmsrc / CONFIG['rms'][rm]], 'rm_slot', [shell], False)}{synth_rm()}; "
                       f"rename -enumerate -pattern rmx_% rm_slot; {ren}write_json {rj}"), dry)
             synth[(p["name"], rm)] = rj
     cfg0 = tuple(p["rms"][0] for p in parts)
@@ -488,7 +573,7 @@ def main_auto(a, dry, var):
     inst = CONFIG["rm_inst"]
     static = out / "static_synth.json"
     rtl = " ".join(str(src / f) for f in CONFIG["static_rtl"])
-    run("synth static", static, yosys(f"read_verilog -sv {rtl}; {synth_xilinx(top)}; "
+    run("synth static", static, yosys(lambda: f"{read_srcs(rtl, top, [f for f in rtl.split() if Path(f).name.startswith('stub_')])}{synth_xilinx(top)}; "
                                       f"write_json {static}"), dry)
     viol = region.pair_violations(region.load_grid(), CONFIG["region"])
     if viol:
@@ -519,7 +604,7 @@ def main_auto(a, dry, var):
         linked[key] = link(key, rj)
     for rm in a.rms:
         rj = out / f"rm_{rm}_synth.json"
-        run(f"synth rm {rm}", rj, yosys(f"read_verilog -sv {rm_shell} {rmsrc / CONFIG['rms'][rm]}; {synth_rm()}; "
+        run(f"synth rm {rm}", rj, yosys(lambda: f"{read_srcs([rm_shell, rmsrc / CONFIG['rms'][rm]], 'rm_slot', [rm_shell], False)}{synth_rm()}; "
                                         f"rename -enumerate -pattern rmx_% "
                                         f"rm_slot; write_json {rj}"), dry)
         linked[rm] = link(rm, rj)
@@ -694,8 +779,15 @@ def main():
     ap.add_argument("--report-paths", type=int, default=0,
                     help="pass --report-paths N to every nextpnr run (needs a nextpnr with "
                          "docs/drafts/nextpnr-timing-report.patch, e.g. --variant rel01tr); 0 = off")
+    ap.add_argument("--frontend", choices=["auto", "builtin", "slang"], default="auto",
+                    help="SystemVerilog front end of the static and RM synthesis: auto (default): yosys read_verilog -sv "
+                         "per file set, yosys-slang for a set it fails to read or elaborate; docs/sv-frontend.md")
+    ap.add_argument("--slang-arg", action="append", default=[], help="extra read_slang option")
+    ap.add_argument("--incdir", action="append", default=[], help="include directory of the sources (both front ends)")
+    ap.add_argument("--define", action="append", default=[], help="macro definition (both front ends)")
     ap.add_argument("--run", action="store_true")
     a = ap.parse_args()
+    FRONTEND.update(mode=a.frontend, slang_args=a.slang_arg, incdir=a.incdir, define=a.define)
     CONFIG.update(CONFIG["designs"][a.design])
     a.variant = a.variant or CONFIG["variant"]
     if a.report_paths:
@@ -705,6 +797,8 @@ def main():
         CONFIG["shared_frame_pblock"] = False
     a.rms = a.rms or CONFIG["default_rms"]
     a.out = a.out or CONFIG["out"]
+    FRONTEND["dir"] = ROOT / a.out / a.variant
+    check_sources(a)
     if "partitions" in CONFIG:
         main_multi(a, CONFIG["dry_run"] and not a.run, CONFIG["variants"][a.variant])
         return
@@ -723,7 +817,7 @@ def main():
     top = CONFIG["top"]
     static = out / "static_synth.json"
     rtl = " ".join(str(src / f) for f in CONFIG["static_rtl"])
-    run("synth static", static, yosys(f"read_verilog -sv {rtl}; {synth_xilinx(top)}; "
+    run("synth static", static, yosys(lambda: f"{read_srcs(rtl, top, [f for f in rtl.split() if Path(f).name.startswith('stub_')])}{synth_xilinx(top)}; "
                                       f"write_json {static}"), dry)
     shell = out / "rm_shell_native.v"
     shell_src = rmsrc / CONFIG["rm_shell"]
@@ -752,7 +846,7 @@ def main():
         synth_list.insert(0, (a.rms[0], f"{a.rms[0]}_ref", shell))
     for rm, key, sh in synth_list:
         rj = out / f"rm_{key}_synth.json"
-        run(f"synth rm {key}", rj, yosys(f"read_verilog -sv {sh} {rmsrc / CONFIG['rms'][rm]}; {synth_rm()}; "
+        run(f"synth rm {key}", rj, yosys(lambda: f"{read_srcs([sh, rmsrc / CONFIG['rms'][rm]], 'rm_slot', [sh], False)}{synth_rm()}; "
                                          f"rename -enumerate -pattern rmx_% rm_slot; "
                                          f"write_json {rj}"), dry)
         lj = out / f"cfg_{key}_linked.json"

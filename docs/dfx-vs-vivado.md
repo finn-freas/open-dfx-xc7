@@ -1,6 +1,6 @@
 # Open DFX vs Vivado DFX (7-series): feature matrix
 
-This doc is the working checklist for the user's bar: "as close as you can get to Vivado DFX without testing" (2026-11-05).
+This doc is the working checklist for the bar: "as close as you can get to Vivado DFX without testing" (2026-11-05).
 
 **Status values:**
 - **done:** verified by run, with evidence linked.
@@ -70,4 +70,4 @@ This doc is the working checklist for the user's bar: "as close as you can get t
 | 15 | `ofx dfx` default still on the HeAP variants (release stack opt-in, `[dfx] stack = "release"`: it misses rv_pr's 10 ns clock on nextpnr's timer at seeds 1-3, phase 17 §6.2b); Vivado's DFX build is one seed at 5 ns | offline: close the nextpnr-vs-Vivado timer gap on the tuned chipdb or add DFX seed retries, then make the release stack the default; Vivado slot for a 10 ns run (`vivado/run_dfx_rv.sh dfx_rv_p10 10.0`) |
 | 16 | JTAG partial loading | a board |
 | 18 | meaning of Vivado's 3 ICAP-related bits unknown (mirrored only) | offline: Vivado fuzzing of ICAPE2 attributes (builds exist under icap_probe*); a board to see an effect |
-| "Next" 5 | other dies against Vivado: xc7a200t | offline: Vivado slot (`docs/wip/dfx-gaps/job_vq.sh`, dfx_dev_xc7a200t) |
+| "Next" 5 | other dies against Vivado: xc7a200t | offline: Vivado slot (dfx_dev_xc7a200t) |

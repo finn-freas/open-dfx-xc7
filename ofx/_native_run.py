@@ -18,6 +18,8 @@ def main():
     b.CONFIG["chipdb"] = job["chipdb"]
     if job.get("variant_def"):
         b.CONFIG["variants"][job["variant"]] = dict(job["variant_def"])
+    if job.get("nextpnr"):
+        b.CONFIG["variants"][job["variant"]]["nextpnr"] = job["nextpnr"]
     if job.get("db_root"):
         b.CONFIG["variants"][job["variant"]]["db_root"] = job["db_root"]
     if job.get("npwait"):

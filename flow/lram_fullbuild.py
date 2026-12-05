@@ -1,5 +1,5 @@
 """
-LUT-RAM / SRL timing arcs (docs/wip/lutram-arcs.md): place and route a benchmark again from its netlist with the
+LUT-RAM / SRL timing arcs: place and route a benchmark again from its netlist with the
 options of a finished build (its status.json command), a chosen binary and chipdb and seeds, to see what the new
 arcs do to the build itself (timing-driven placement and routing see them), not only to the timer.
 

@@ -1,4 +1,4 @@
-"""Synthesis gap against Vivado's own netlist on the same RTL (docs/wip/synth-gap.md).
+"""Synthesis gap against Vivado's own netlist on the same RTL.
 
   synth_gap.py stats --designs rv_soc rv_mul rv_big bram hft_tick [--recipes base syn2]   netlist features
   synth_gap.py paths --designs ... [--recipe syn2] [-n 50]                                per-endpoint depth, matched

@@ -1,0 +1,17 @@
+# Reference hold times (ns) of block RAM and DSP inputs, as the reference timer reports them (fast corner), measured on
+# our routes: class, number of timing lines, smallest, median, largest value; source; value used by -o cell-hold;
+# the cell mode the row was measured in (nextpnr applies the row only to a cell in that mode; any other mode keeps
+# the chipdb value). Sources: dumps = 26 hold reports of 5 designs imported from our routes (build/holdres/dump);
+# r3 = 4 identical-route imports (build/xroute/verify/r3/cmp, per-endpoint check term); wm = RAMB36 write-mode test
+# (build/holdres/wmtest_hold.tsv).
+class	n	min	median	max	source	cal	mode
+RAMB_ADDR	3318	0.112	0.183	0.183	dumps	0.183	RAMB36E1 TDP, DOA_REG=DOB_REG=0, no ECC; widths 2/18/36, any write mode
+RAMB_DI_READ_FIRST	1814	0.078	0.155	0.155	dumps	0.155	RAMB36E1 TDP, DOA_REG=DOB_REG=0, no ECC; write mode READ_FIRST
+RAMB_DI_NOT_READ_FIRST	144	0.230	0.296	0.296	wm	0.296	RAMB36E1 TDP, DOA_REG=DOB_REG=0, no ECC; write mode WRITE_FIRST or NO_CHANGE
+RAMB_WE	53	0.089	0.089	0.089	dumps	0.089	RAMB36E1 TDP, DOA_REG=DOB_REG=0, no ECC
+RAMB_EN	9	0.096	0.096	0.096	dumps	0.096	RAMB36E1 TDP, DOA_REG=DOB_REG=0, no ECC; few lines (n=9)
+DSP_A	328	-0.009	0.066	0.066	dumps	0.066	DSP48E1 AREG=BREG=1 MREG=0 CREG=ADREG=DREG=0 DPORT off MULTIPLY direct; PREG 0 or 1
+DSP_B	496	0.028	0.082	0.082	dumps	0.082	DSP48E1 AREG=BREG=1 MREG=0 CREG=ADREG=DREG=0 DPORT off MULTIPLY direct; PREG 0 or 1
+DSP_CEA2	18	0.018	0.018	0.018	dumps	0.018	DSP48E1 AREG=BREG=1 MREG=0 CREG=ADREG=DREG=0 DPORT off MULTIPLY direct; PREG 0 or 1
+DSP_CEB2	21	0.022	0.022	0.022	dumps	0.022	DSP48E1 AREG=BREG=1 MREG=0 CREG=ADREG=DREG=0 DPORT off MULTIPLY direct; PREG 0 or 1
+DSP_PCIN	192	-0.092	-0.092	-0.092	r3	-0.092	DSP48E1 AREG=BREG=1 MREG=0 CREG=ADREG=DREG=0 DPORT off MULTIPLY direct; PREG=1 only (cascade receiver)

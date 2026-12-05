@@ -65,7 +65,7 @@ The reference placement has 2678 placed cells (packer cells included) and 3209 r
 nextpnr-xilinx of the toolchain (openXC7, stock), seed 1, `--freq 100`, same options in every run; only the replay
 options differ. Fmax is nextpnr's final "Max frequency" (nextpnr's timer). CPU is /usr/bin/time's user time of the
 nextpnr process; the wall time includes the wait for a nextpnr slot on a shared machine, so CPU is the number to
-compare. Load is the 1-minute load average when the run started (16 threads, other agents' jobs running).
+compare. Load is the 1-minute load average when the run started (16 threads, other jobs running).
 Runs: `flow/incremental_variants.sh` (`build/incr/var_rv_soc/variants.log`) and `flow/incremental_bench.sh`
 (`build/incr/bench_rv_soc/bench.log`).
 

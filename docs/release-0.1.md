@@ -1,4 +1,4 @@
-# ofx 0.1 release notes (draft, 2026-11-07)
+# ofx 0.1 release notes (2026-11-07)
 
 ofx 0.1 is the first packaged release of the open-dfx-xc7 toolchain for Xilinx 7-series. It is built from pinned
 upstream sources plus our patch series by `install/install.sh` into a user prefix. Use it through `bin/ofx` and an
@@ -32,7 +32,7 @@ results stay reproducible.
 | key | 0.1 default | evidence |
 |---|---|---|
 | `hardblock_timing` | **on** (new in 0.1) | see "hardblock-timing" below |
-| `placer` | `auto` = **static placer at every size** (new: was static up to 3000 cells, else HeAP) | no-op up to 3000 cells (same arguments); above that, Vivado's timer on the placement agent's runs: LiteX DDR SoC static 83.92 MHz vs HeAP 84.46 (-0.6 %), eth SoC 68.64 vs 67.39 (+1.9 %); HeAP does not route mc12_a100 (docs/wip/placement-global.md, commit b82fe04). DDR static mean is over 2 seeds (Vivado could not place seed 3 around the imposed cells) |
+| `placer` | `auto` = **static placer at every size** (new: was static up to 3000 cells, else HeAP) | no-op up to 3000 cells (same arguments); above that, Vivado's timer on the placement runs: LiteX DDR SoC static 83.92 MHz vs HeAP 84.46 (-0.6 %), eth SoC 68.64 vs 67.39 (+1.9 %); HeAP does not route mc12_a100 (commit b82fe04). DDR static mean is over 2 seeds (Vivado could not place seed 3 around the imposed cells) |
 | `dsp_cascade` | on (unchanged) | `.frames` identical to off on blinky and rv_soc (release binary) |
 | `async_reg` | on (unchanged) | yosys JSON identical to plain synth_xilinx on blinky and rv_soc |
 | `clkbuf_keep_buffer_inputs` | **on** (after 0.1; off in 0.1) | 0.1: not a no-op, the plugin's BUFG was named `$auto$clkbufmap_gapfix.cc:278` instead of `$auto$clkbufmap.cc:268`, which changed nextpnr's hash order. Now the installer maps each NEW_ID line of the plugin to the stock line with `#line`: yosys JSON identical on 22 QoR-suite designs plus blinky and rv_soc (`install/synth_noop_suite.py clkbuf_keep_buffer_inputs`, `install/defaults_noop.py --candidates`); bufio_iddr and oserdes build with it and fail without; bufr fails either way (hold). An install whose plugin predates the fix (no `clkbufmap_gapfix.stock-names`) keeps it off |
@@ -129,7 +129,7 @@ was run into an empty prefix and an empty cache, so every download and every bui
   greybox static P&R stops with "Partition pins: no route outside the pblocks for 1 net(s), e.g. 'ready'". The
   same command with the older `partpin2` variant binary routes. The `partpin3` variant fails in the same way, so the regression comes from the pinfeed step (release patch 0012) when the partition net drives a slice CE input; not fixed in 0.1. Anchor-pin DFX (dfx_a50) and
   automatic pins on rv_ppa/rv_ppt are not affected.
-  - **Fixed after 0.1** by install/patches/nextpnr/0028 (docs/drafts/nextpnr-partition-pins-ce-sr.patch, tree 63da8585): a CE pin is fed from the interconnect FAN wires (SR from CTRL), which the pinfeed step did not follow on the direct approach. With it `ofx dfx build` + `dfx verify` of dfxpp_a50 pass (10 PASS, 0 FAIL); `install/noop_check.py` on rv_pp/rv_ppa/rv_ppt: 8/25 `.frames` identical, 17 differ only by the ICAP line, 0 otherwise (docs/wip/fixes.md).
+  - **Fixed after 0.1** by install/patches/nextpnr/0028 (docs/drafts/nextpnr-partition-pins-ce-sr.patch, tree 63da8585): a CE pin is fed from the interconnect FAN wires (SR from CTRL), which the pinfeed step did not follow on the direct approach. With it `ofx dfx build` + `dfx verify` of dfxpp_a50 pass (10 PASS, 0 FAIL); `install/noop_check.py` on rv_pp/rv_ppa/rv_ppt: 8/25 `.frames` identical, 17 differ only by the ICAP line, 0 otherwise.
 - **Latches (LDCE/LDPE) had no BEL** (QoR suite raygentop). Fixed after 0.1 by patches 0029/0030 (tree 7929c4a5): raygentop places, routes and assembles; the latch slice bits of designs/gap/latch_* equal Vivado's (`flow/latch_check.sh`, 4/4); noop_check 0 unexpected differences. Latches are timed like flipflops on their gate.
 - **`ofx power`**: the fitted `ofx/power_model.json` is in the repository since 2026-11-08 (b075540); docs/power.md has its error (held-out total 10 % mean).
 - **bufr-style designs** (a BUFR-divided clock with paths to its source clock):

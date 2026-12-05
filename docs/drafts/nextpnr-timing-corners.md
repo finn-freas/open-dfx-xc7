@@ -51,7 +51,7 @@ The generator folded these into one pair.
   - Other standards fall back to the single value, with a warning.
 
 ## Evidence (offline, 2026-11-06)
-**Report only.** With chipdb `on` and `-o timing-corners`, every one of the 8 validation designs writes FASM identical to its xdc3 build (`flow/corner_compare.py --collect`, `build/corners/compare.json`): x_iodly, x_iodly_minmax, x_iodly_fall, x_mcp_from, x_mcp_thru, x_maxdly_cells, x_maxdly_dp and rv_soc.
+**Report only.** With chipdb `on` and `-o timing-corners`, every one of the 8 validation designs writes FASM identical to its xdc3 build (the corner comparison script, `build/corners/compare.json`): x_iodly, x_iodly_minmax, x_iodly_fall, x_mcp_from, x_mcp_thru, x_maxdly_cells, x_maxdly_dp and rv_soc.
 
 **Binary no-op.** The corners binary with the toolchain chipdb and no option (flow/xdc_noop.py --new corners): blinky and rv_soc have 0 frames differing from the router variant; rv_pr native has 0 in 7/7 against build/patched/rv_pr_native/router.
 
@@ -87,7 +87,7 @@ The generator folded these into one pair.
   - Vivado's router lengthened the four input nets to repair hold (route 5.474 ns at the Slow corner). Our routing has no such detour.
   - nextpnr's own report says those inputs fail hold, at both corners. That is the correct verdict for our routing.
 
-**Register-to-register paths at both corners.** Vivado's per-corner `reg_{setup,hold}_{slow,fast}.rpt` for the 8 designs (rv_soc included) are queued under the Vivado lock. They will be added here.
+**Register-to-register paths at both corners.** Vivado's per-corner `reg_{setup,hold}_{slow,fast}.rpt` for the 8 designs (rv_soc included) have not been run.
 
 ## Open
 - **RC at the Fast corner.** prjxray has one RC set. The RC part is taken at the Slow value times `RC` (default 1, which is pessimistic for Fast-corner setup). The factor is still to be fitted on the register paths.

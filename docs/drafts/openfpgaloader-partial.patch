@@ -11,7 +11,6 @@ and the following 10000-cycle wait are skipped, and JSTART is not sent
 after the data load. The final IR capture / STAT readout is kept.
 
 Local draft, untested on hardware.
-
 ---
  src/main.cpp   |  9 +++++++--
  src/xilinx.cpp | 49 ++++++++++++++++++++++++++++++++++++-------------

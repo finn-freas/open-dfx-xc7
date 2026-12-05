@@ -18,7 +18,7 @@ Options off: `.frames` identical to the combo binary (rv_soc, route-calibrated c
 build (rv_soc, bram s1-3).
 
 ## Results (nextpnr side only; not Vivado-timed)
-flow/legal_cost.py, logic legalisation step, mean of seeds 1-3, stub chipdb, target util 1.0 ("tu") or tu10:
+the legalisation cost script, logic legalisation step, mean of seeds 1-3, stub chipdb, target util 1.0 ("tu") or tu10:
 
 | design | tu: old | tu: ring 8 + clusters | tu10: old | tu10: ring 8 + clusters |
 |---|---|---|---|---|

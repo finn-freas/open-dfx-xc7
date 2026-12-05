@@ -1,4 +1,5 @@
 import argparse
+import copy
 import itertools
 import json
 import os
@@ -18,6 +19,7 @@ from . import hls as hlsmod
 from . import drc as drcmod
 from . import power as powermod
 from .stage import stage
+import keepbest
 
 CONFIG = {
     "dry_run": True,
@@ -57,6 +59,8 @@ def env_for(proj):
     f = proj.freq_mhz()
     if f is not None:
         e["OFX_FREQ_MHZ"] = str(f)
+    if proj.keep_best:
+        e["OFX_SEED_JOBS"] = str(proj.keep_best["jobs"])
     return e
 
 
@@ -190,11 +194,21 @@ def cmd_device(a):
 
 def cmd_build(a):
     proj = load(a)
+    if proj.keep_best and proj.keep_best["synth"]:
+        return keep_best_synth(a, proj)
+    build_project(a, proj)
+
+
+def build_project(a, proj, synth_only=False):
+    """One build of proj into impl_dir(proj). synth_only: stop once the netlist is decided and return its sha256
+    (None when there is no such point, e.g. without release defaults)."""
     dry = is_dry(a)
     st = staged(proj, dry)
     out = impl_dir(proj)
     extra = {"part": proj.part, "seed": proj.seed, "freq": proj.freq_mhz(), "top": proj.top}
-    if proj.seeds > 1:
+    if proj.keep_best:
+        extra["keep_best"] = proj.keep_best["seeds"]
+    elif proj.seeds > 1:
         extra["seeds"] = f"auto:{proj.seeds}" if proj.seeds_auto else proj.seeds
     if st["inputs"] != st["sources"]:
         extra["vhdl"] = {"std": proj.vhdl_std, "units": proj.vhdl_units}
@@ -230,7 +244,9 @@ def cmd_build(a):
            "--part", proj.part, "--seed", str(proj.seed), "--out", out] + npa
     cmd += ["--frontend", fe] + [f"--slang-arg={x}" for x in proj.slang_args]
     cmd += [f"--incdir={d}" for d in proj.include_dirs] + [f"--define={x}" for x in proj.defines]
-    if proj.seeds > 1:
+    if proj.keep_best:
+        cmd += ["--keep-best-seeds", ",".join(str(x) for x in proj.keep_best["seeds"])]
+    elif proj.seeds > 1:
         cmd += ["--seeds", str(proj.seeds)] + (["--seeds-auto"] if proj.seeds_auto else [])
     if proj.device.get("db_extra"):
         cmd += ["--chipdb", proj.device["chipdb"], "--db-root", proj.device["db_root"]]
@@ -274,6 +290,9 @@ def cmd_build(a):
             cmd += ["--chipdb", dec["chipdb"]]
         if not dry:
             (out / "ofx_defaults.json").write_text(json.dumps({**dp, "decision": dec}, indent=1) + "\n")
+    if synth_only:
+        js = out / f"{proj.top}.json"
+        return None if dry or not js.exists() else defaults.file_sha256(js)
     if ref is not None:
         cmd = incremental_cmd(proj, cmd, rtl, ref, out, st["xdc"], dry, {**env_for(proj), **npe},
                               getattr(a, "incremental_routes", False))
@@ -282,6 +301,100 @@ def cmd_build(a):
     runner.run(cmd + ([] if ref is not None else rtl), env={**env_for(proj), **npe})
     if not dry:
         reports.print_report([out])
+
+
+def keep_best_synth(a, proj):
+    """[build] keep_best with keep_best_synth: one build per synthesis mapping (keep_best/<mapping>/ under the impl
+    directory, each placing and routing the keep_best seeds), the best variant by flow/keepbest.py installed in the
+    impl directory with keep_best.json."""
+    dry = is_dry(a)
+    out = impl_dir(proj)
+    setting = proj.build_opts.get("synth_depth", defaults.CONFIG["defaults"]["synth_depth"])
+    cfg = proj.keep_best
+    key = runner.digest([], {"keep_best": cfg, "synth": [keepbest.variant_name(x) for x in keepbest.synth_variants(setting)]})
+    runner.fresh(out, key, dry)
+    vs = []
+    for m in keepbest.synth_variants(setting):
+        v = copy.copy(proj)
+        v.build = out / "keep_best" / keepbest.variant_name(m)
+        v.build_opts = dict(proj.build_opts, synth_depth=m)
+        vs.append((keepbest.variant_name(m), v))
+    skipped, seen, todo = [], {}, []
+    for name, v in vs:
+        print(f"ofx: keep_best: synthesis variant {name}", flush=True)
+        try:
+            sha = build_project(a, v, synth_only=True)
+        except SystemExit as e:
+            print(f"ofx: keep_best: variant {name} skipped: {e}")
+            skipped.append({"synth": name, "why": f"synthesis failed: {e}"})
+            continue
+        if sha and sha in seen:
+            print(f"ofx: keep_best: variant {name} has the netlist of {seen[sha]}: not built again")
+            skipped.append({"synth": name, "why": f"same netlist as {seen[sha]}"})
+            continue
+        if sha:
+            seen[sha] = name
+        todo.append((name, v))
+    built = {}
+    for name, v in todo:
+        print(f"ofx: keep_best: building variant {name}, seeds {cfg['seeds']}", flush=True)
+        t0 = time.time()
+        try:
+            build_project(a, v)
+            built[name] = True
+        except SystemExit as e:
+            built[name] = False
+            print(f"ofx: keep_best: variant {name}: {e}")
+        if not built[name]:
+            f = impl_dir(v) / "keep_best.json"
+            if f.exists() and f.stat().st_mtime < t0:
+                f.unlink()
+    if dry:
+        return
+    entries, locals_ = [], {}
+    for name, v in todo:
+        f = impl_dir(v) / "keep_best.json"
+        try:
+            doc = json.loads(f.read_text())
+        except (OSError, ValueError):
+            print(f"ofx: keep_best: warning: variant {name} left no result, skipped")
+            skipped.append({"synth": name, "why": "no result"})
+            continue
+        for r in doc["variants"]:
+            r = {k: x for k, x in r.items() if k not in ("dq", "rank")}
+            r.update(synth=name, name=f"{name}/s{r['seed']}", dir=f"keep_best/{name}/impl/{r['dir']}")
+            entries.append(r)
+        if doc.get("winner"):
+            locals_[name] = doc["winner"]["seed"]
+    order = keepbest.rank(entries)
+    order = [r for r in order if locals_.get(r["synth"]) == r["seed"]]
+    usable = [r for r in order if built[r["synth"]] or r["rc"] != 0]
+    for r in order:
+        if r not in usable:
+            skipped.append({"synth": r["synth"], "why": "failed after place and route"})
+    order = usable
+    if not order:
+        keepbest.write_report(out / "keep_best.json", entries, None, {"skipped": skipped})
+        sys.exit(f"ofx: keep_best: every variant failed, see {out / 'keep_best'} and {out / 'keep_best.json'}")
+    w = order[0]
+    for f in list(out.iterdir()):
+        if f.name not in ("keep_best", runner.CONFIG["stamp"]):
+            shutil.rmtree(f) if f.is_dir() else f.unlink()
+    src = impl_dir(next(v for n, v in todo if n == w["synth"]))
+    for f in src.iterdir():
+        if f.is_file() and f.name != runner.CONFIG["stamp"]:
+            shutil.copyfile(f, out / f.name)
+    keepbest.write_report(out / "keep_best.json", entries, {"name": w["name"], "synth": w["synth"], "seed": w["seed"]},
+                          {"skipped": skipped})
+    for r in entries:
+        print(f"ofx: keep_best: {r['name']}: " + (", ".join(f"{c} {x:.2f} MHz" for c, x in (r["fmax_mhz"] or {}).items())
+              or "no clock report") + f", rc {r['rc']}, hold {r['hold_violations']}" + ("  (disqualified: hold)" if r["dq"] else "")
+              + ("  <- kept" if r is w else ""))
+    if w["rc"] != 0:
+        sys.exit(f"ofx: keep_best: the best variant {w['name']} fails (rc {w['rc']}), see {out / 'nextpnr.log'}")
+    if not (out / f"{proj.top}.bit").exists():
+        sys.exit(f"ofx: keep_best: the best variant {w['name']} left no bitstream")
+    reports.print_report([out])
 
 
 def cmd_hls(a):
@@ -517,11 +630,30 @@ def slang_stale(out, dry):
         shutil.rmtree(out)
 
 
+def dfx_slang_stale(root, dry):
+    """`ofx dfx build` with frontend = "auto": a DFX build directory in which a file set was read by yosys-slang
+    (build_pr_native.py frontend_dfx.json, with the plugin's sha256) is cleaned as for changed inputs when the plugin
+    now has other bytes. A directory without such a set does not depend on the plugin."""
+    for f in sorted(Path(root).glob("*/frontend_dfx.json")):
+        try:
+            rec = json.loads(f.read_text())
+            sets = rec["sets"].values()
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            continue
+        if any(isinstance(v, dict) and v.get("frontend") == "slang" for v in sets) \
+                and rec.get("slang_plugin_sha256") != defaults.slang_sha256():
+            print(f"[{'dry' if dry else 'run'}] inputs changed since the last build: the yosys-slang plugin changed "
+                  f"since it read a file set of {f.parent}: clean {root}", flush=True)
+            if not dry:
+                shutil.rmtree(root)
+            return
+
+
 def rtl_root_args(sources):
     """yosys runs in the deepest directory holding every source and reads the sources by their path relative to it.
     yosys names cells after the source path and ABC's LUT mapping follows those names, so with absolute paths the
     netlist was another draw than the benches' (read in the source directory; Vivado timer up to 13 % apart on one
-    seed, docs/wip/bench-vs-product.md). With it the netlist is the one the benches measured (flow/ofx_netlist.py)
+    seed). With it the netlist is the one the benches measured (flow/ofx_netlist.py)
     and does not depend on the project's absolute path. yosys looks up an `include or $readmemh file in its working
     directory first, so build_openxc7.py keeps the rtl root only when the frontend elaborates the same design there as
     with the absolute paths in the repository (the way before); otherwise it reads them that way, with a line saying so."""
@@ -614,6 +746,8 @@ def cmd_boot(a):
 
 
 def cmd_timing(a):
+    if a.paths < 0:
+        sys.exit("ofx timing: -n / --max-paths must not be negative")
     if a.build:
         dirs = reports.build_dirs(a.build)
     else:
@@ -821,6 +955,12 @@ def dfx_argv(proj, rms, dry):
         if proj.dfx["timing_allow_fail"]:
             argv += ["--timing-allow-fail"] + proj.dfx["timing_allow_fail"]
     argv += ["--seed", str(proj.seed)]
+    if getattr(proj, "frontend", P.CONFIG["frontend"]) != P.CONFIG["frontend"]:
+        argv += ["--frontend", proj.frontend]
+    argv += [f"--slang-arg={x}" for x in getattr(proj, "slang_args", [])]
+    argv += [f"--incdir={d}" for d in getattr(proj, "include_dirs", [])] + [f"--define={x}" for x in getattr(proj, "defines", [])]
+    if proj.timing["report_paths"]:
+        argv += ["--report-paths", str(proj.timing["report_paths"])]
     if not dry:
         argv.append("--run")
     return argv
@@ -852,7 +992,14 @@ def cmd_dfx_build(a):
         dkey["deps"] = deps
     if proj.seed != P.CONFIG["seed"]:
         dkey["seed"] = proj.seed
+    if proj.frontend != P.CONFIG["frontend"]:
+        dkey["frontend"] = {"frontend": proj.frontend, "slang_plugin_sha256": defaults.slang_sha256()}
+    if proj.slang_args or proj.defines:
+        dkey["frontend_opts"] = {"slang_args": proj.slang_args, "defines": proj.defines}
+    if proj.timing["nextpnr"]:
+        dkey["timing"] = {"nextpnr": str(proj.timing["nextpnr"]), "report_paths": proj.timing["report_paths"]}
     key = runner.digest(dfx_inputs(proj, st), dkey)
+    dfx_slang_stale(dfx_root(proj), dry)
     if not child_runs(proj, st, dd, dkey, key, a, dry):
         runner.fresh(dfx_root(proj), key, dry)
     argv = dfx_argv(proj, a.rms, dry)
@@ -861,6 +1008,11 @@ def cmd_dfx_build(a):
     print(f"dfx {proj.dfx.get('stack_why', proj.dfx['stack'])}", flush=True)
     for n in defaults.dfx_notes():
         print(f"ofx: {n}", flush=True)
+    if proj.timing["nextpnr"]:
+        job["nextpnr"] = str(proj.timing["nextpnr"])
+        print(f"dfx timing: [timing] nextpnr {proj.timing['nextpnr']} replaces the DFX variant's nextpnr binary "
+              f"(placement, routing and bitstream can differ from a build without it); report_paths "
+              f"{proj.timing['report_paths']}", flush=True)
     if proj.dfx["stack"] == "release":
         try:
             vdef, chipdb, why = defaults.dfx_release(proj)
@@ -1181,7 +1333,12 @@ def main(argv=None):
                                       "worst paths) from nextpnr's report")
     t.add_argument("--dfx", action="store_true", help="the DFX builds instead of the flat build")
     t.add_argument("--build", help="a build directory (or a directory of them) instead of the project's")
-    t.add_argument("--paths", type=int, default=1, help="worst paths to print per check (default 1)")
+    t.add_argument("--paths", "--max-paths", "-n", dest="paths", type=int, default=1, metavar="N",
+                   help="worst paths to print per path group and check (default 1; at most what report.json holds: "
+                        "[timing] report_paths, said in the output when fewer exist)")
+    t.add_argument("--through", action="append", metavar="GLOB",
+                   help="only paths through a pin (cell/pin, Vivado or nextpnr name) or net matching GLOB; repeat "
+                        "for several, in path order (the tables above stay unfiltered)")
     t.add_argument("--hold", action="store_true", help="also hold: histogram and worst hold paths")
     t.add_argument("--from", dest="from_", help="glob on the start cell or launch clock")
     t.add_argument("--to", help="glob on the end cell, cell/pin or capture clock")

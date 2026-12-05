@@ -24,8 +24,7 @@ skipped. Without the crash this code path is unchanged.
   LATCH slices, fasm2frames OK (~/ofx-test/fixes/raygentop2). Before: no BEL for LDCE; with the latch patch alone:
   crash in log_fmax.
 - designs/gap/latch_{ldce,ldce_ginv,ldpe,ldpe_ginv}: build; per slice LATCH, ZRST/ZINI and CLKINV/NOCLKINV as in
-  prjxray's decoder. Vivado reference bitstreams of the same four designs: see docs/wip/fixes.md (queued for the
-  Vivado slot).
+  prjxray's decoder. Vivado reference bitstreams of the same four designs (not run yet).
 - No-op: `install/noop_check.py --candidate <binary with latch + gt-unisim-defaults + timing-log>` on blinky,
   rv_soc, rv_ppt: 5/12 identical, 7 differ only by the ICAP line (as for the 0.1 binary), 0 otherwise.
 

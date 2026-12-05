@@ -18,6 +18,6 @@ The A6 chipdb variants must be used with a binary that contains this patch. A bi
 the A6 pips are special, routes through them and fails in FASM ("X_ORIG_PORT_A6 names logical input ''").
 
 ## Evidence
-docs/wip/router.md and docs/qor-vivado.md Finding 16: no-op (lpa/lpb without options, A6 chipdb or rcal chipdb: FASM
+docs/qor-vivado.md Finding 16: no-op (lpa/lpb without options, A6 chipdb or rcal chipdb: FASM
 identical to dp0 on 4 designs x 3 seeds); bitstreams decode and pass the rv_soc firmware bench (lpA, lpAB, lpX, lpXAB
 s1); Vivado-timed exact-import results.
