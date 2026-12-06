@@ -53,13 +53,22 @@ git-ignored), and `docs/buildenv.md` has the exact versions.
 
 Here's what's in the repo:
 
-| Where | What it has |
-|-|-|
-| `PROGRESS.md` | where things are at and what I've actually verified |
-| `docs/dfx-vs-vivado.md` | Vivado DFX feature by feature: what this can do, what it can't yet, and the proof |
-| `docs/hardware-test-plan.md` | the plan for the first time it goes on the board, step by step, with what I expect to see and when to stop |
-| `docs/phase*.md` | the details, one file per phase |
-| `docs/drafts/` | my patches for nextpnr, openFPGALoader, prjxray-db and yosys. I haven't sent any of them upstream yet. `docs/drafts/README.md` lists them |
-| `flow/` | the actual tools. `build_pr_native.py` is the normal flow (it needs the patched nextpnr), `build_pr.py` works with stock nextpnr, `partial.py` writes the partials, and `full_check.sh` / `full_check_native.sh` run all the checks |
-| `designs/` | test designs, plus the ones I build in Vivado to compare against |
-| `vivado/` | the Tcl and PowerShell that build those Vivado bitstreams |
+-- `PROGRESS.md`: where things are at and what I've actually verified
+
+-- `docs/dfx-vs-vivado.md`: Vivado DFX feature by feature: what this can do, what it can't yet, and the proof
+
+-- `docs/hardware-test-plan.md`: the plan for the first time it goes on the board, step by step, with what I expect
+  to see and when to stop
+
+-- `docs/phase*.md`: the details, one file per phase
+
+-- `docs/drafts/`: my patches for nextpnr, openFPGALoader, prjxray-db and yosys. I haven't sent any of them
+  upstream yet. `docs/drafts/README.md` lists them
+
+-- `flow/`: the actual tools. `build_pr_native.py` is the normal flow (it needs the patched nextpnr), `build_pr.py`
+  works with stock nextpnr, `partial.py` writes the partials, and `full_check.sh` / `full_check_native.sh` run all
+  the checks
+
+-- `designs/`: test designs, plus the ones I build in Vivado to compare against
+
+-- `vivado/`: the Tcl and PowerShell that build those Vivado bitstreams
