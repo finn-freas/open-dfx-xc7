@@ -69,7 +69,8 @@ CONFIG = {
         "crit_bel_repair": False,
         "crit_reroute": False,
     },
-    "optin": ("hold_fix", "dsp_pipeline_cascade", "ctl2d", "hold_strict", "hold_fix_budget", "dsp_pipeline_deep_move"),
+    "optin": ("hold_fix", "dsp_pipeline_cascade", "ctl2d", "hold_strict", "hold_fix_budget", "dsp_pipeline_deep_move",
+              "reset_fold", "reset_fold_ce"),
     "dsp_pipeline_gate_needle": b"-pipeline-cascade",
     "dsp_pipeline_move_needle": b"-pipeline-deep-move",
     "choices": {"cell_timing": ("auto", "stub"), "placer": ("auto", "static", "heap"),
@@ -194,12 +195,22 @@ def options(raw):
         if k in CONFIG["choices"]:
             if not any(v is c or (isinstance(c, str) and v == c) for c in CONFIG["choices"][k]):
                 raise DefaultsError(f"[build] {k} must be one of {CONFIG['choices'][k]}, not {v!r}")
+        elif k == "reset_fold":
+            if isinstance(v, bool) or not isinstance(v, int) or v < 0:
+                raise DefaultsError(f"[build] reset_fold must be a number of flip-flops >= 0 (0 = off), not {v!r}")
         elif k == "hold_fix_budget":
             if isinstance(v, bool) or not isinstance(v, (int, float)) or v < 0:
                 raise DefaultsError(f"[build] hold_fix_budget must be a number of seconds >= 0 (0 = none), not {v!r}")
         elif not isinstance(v, bool):
             raise DefaultsError(f"[build] {k} must be true or false, not {v!r}")
         opts[k] = v
+    if opts.get("reset_fold_ce") and not opts.get("reset_fold"):
+        raise DefaultsError("[build] reset_fold_ce needs reset_fold = N > 0 (it folds clock enables of at most N "
+                            "flip-flops); it does nothing on its own")
+    if opts.get("reset_fold") and opts.get("ctl2d"):
+        raise DefaultsError("[build] reset_fold and ctl2d cannot be combined: both fold set / reset into D at "
+                            "synth_xilinx's map_ffs step, and ctl2d finds nothing left to select after reset_fold; "
+                            "use one of them")
     return opts
 
 
@@ -233,10 +244,69 @@ def synth_script(opts, xdc, plugins):
         loads.append(plugins / "clkbufmap_gapfix.so")
         parts += [f"{SYNTH} -run {start}:finalize", "clkbufmap_gapfix -buf BUFG O:I; clean"]
         start = "check"
-    if not parts:
+    if not parts and not opts.get("reset_fold"):
         return None, []
     parts.append(f"{SYNTH} -run {start}:")
-    return "; ".join([f"plugin -i {p}" for p in loads] + parts), loads
+    script = "; ".join([f"plugin -i {p}" for p in loads] + parts)
+    if opts.get("reset_fold"):
+        script = rfold_split(script, rfold_cmds(opts["reset_fold"], opts.get("reset_fold_ce", False)))
+    return script, loads
+
+
+RFOLD_LABELS = ["begin", "prepare", "map_dsp", "coarse", "map_memory", "map_ffram", "fine", "map_cells", "map_ffs",
+                "map_luts", "finalize", "check", "edif", "blif", "json"]
+RFOLD_LEGAL = "dfflegalize -cell $_DFFE_?P?P_ 01 -cell $_SDFFE_?P?P_ 01 -cell $_DLATCH_?P?_ 01"
+
+
+RFOLD_FF = "t:$_*FF*_"
+RFOLD_AR = "a:ASYNC_REG a:async_reg %u"
+RFOLD_KEEP = "a:ASYNC_REG a:async_reg a:keep a:dont_touch a:DONT_TOUCH %u %u %u %u"
+
+
+def rfold_guard():
+    ff = RFOLD_FF
+    return [f"select -set ofx_rf_ar {RFOLD_AR} {ff} %i {RFOLD_AR} w:* %i %ci1:+[Q] {ff} %i %u",
+            f"select -set ofx_rf_no {RFOLD_KEEP} {ff} %i {RFOLD_KEEP} w:* %i %ci1:+[Q] {ff} %i %u "
+            f"@ofx_rf_ar %co1:+[Q] w:* %i %co1:+[D] {ff} %i %u",
+            f"select -set ofx_rf_no @ofx_rf_no {ff} %ci1:+[D] w:* %i %ci1:+[Q] {ff} %i %u"]
+
+
+def rfold_cmds(n, ce=False):
+    seq = "t:$_*FF*_ t:$_DLATCH*_ t:$_SR_*_ %u %u"
+    cmds = rfold_guard() + [
+        f"select -set ofx_rf_comb t:$_*_ {seq} %d t:CARRY4 %u",
+        "select -set ofx_rf_good @ofx_rf_comb %co1 w:* %i",
+        "select -set ofx_rf_bad t:* @ofx_rf_comb %d %co1 w:* %i i:* %u",
+        "select -set ofx_rf_sr @ofx_rf_good %co1:+[R] t:$_SDFF* %i @ofx_rf_bad %co1:+[R] %d @ofx_rf_no %d",
+        "select -set ofx_rf_set @ofx_rf_sr t:$_SDFF_??1_ t:$_SDFFE_??1?_ t:$_SDFFCE_??1?_ %u %u %i",
+        f"{RFOLD_LEGAL} -minsrst {n + 1} @ofx_rf_sr",
+        "select -set ofx_rf_set @ofx_rf_set @ofx_rf_set %ci1:+[R] w:* %i %co1:+[R] %d",
+        "setundef -one -init @ofx_rf_set"]
+    if ce:
+        cmds += rfold_guard() + [
+            "select -set ofx_rf_comb t:$_*_ " + seq + " %d t:CARRY4 %u",
+            "select -set ofx_rf_good @ofx_rf_comb %co1 w:* %i",
+            "select -set ofx_rf_bad t:* @ofx_rf_comb %d %co1 w:* %i i:* %u",
+            "select -set ofx_rf_ce @ofx_rf_good %co1:+[E] t:$_DFFE_* t:$_SDFFE_* t:$_SDFFCE_* %u %u %i "
+            "@ofx_rf_bad %co1:+[E] %d @ofx_rf_no %d",
+            f"{RFOLD_LEGAL} -mince {n + 1} @ofx_rf_ce"]
+    return cmds + ["select -clear"]
+
+
+def rfold_split(script, cmds):
+    """The synthesis script with cmds run right before synth_xilinx's map_ffs step: the one `synth_xilinx ... -run A:B`
+    call whose range holds map_ffs is split there."""
+    hits = []
+    for mm in re.finditer(r"(synth_xilinx -flatten -abc9 -arch xc7 -top \S+) -run (\w*):(\w*)", script):
+        a, b = mm.group(2) or "begin", mm.group(3)
+        ia, ib = RFOLD_LABELS.index(a), (RFOLD_LABELS.index(b) if b else len(RFOLD_LABELS))
+        if ia <= RFOLD_LABELS.index("map_ffs") < ib:
+            hits.append(mm)
+    if len(hits) != 1:
+        raise DefaultsError(f"reset_fold: no single synth_xilinx step range holds map_ffs in the script ({len(hits)})")
+    mm = hits[0]
+    return (script[:mm.start()] + f"{mm.group(1)} -run {mm.group(2)}:map_ffs; " + "; ".join(cmds)
+            + f"; {mm.group(1)} -run map_ffs:{mm.group(3)}" + script[mm.end():])
 
 
 def nextpnr_args(opts):

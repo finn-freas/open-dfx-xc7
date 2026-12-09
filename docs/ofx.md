@@ -225,6 +225,51 @@ mkdelayworker and raygentop); on the depth / stock mapping of the default before
 +0.58 % (t 0.82, n 30). Every changed netlist was proven (strict register correspondence, negative
 controls). Not applied to `ofx dfx` builds (a WARNING says so).
 
+### Opt-in: low-fanout synchronous set / reset into D (`reset_fold`)
+
+`reset_fold = N` in `[build]` (a whole number of flip-flops; `0` or absent = off) adds one step to the yosys script,
+right before synth_xilinx's `map_ffs` step: a synchronous set / reset whose net is driven by logic (fine gates or
+CARRY4, not a flip-flop, a port or a hard block) and reaches at most N flip-flops is unmapped into the D logic
+(`dfflegalize ... -minsrst N+1` on that selection; existing yosys passes only), so abc9 maps it into the D LUT and the
+slice SR pin stays unused. Asynchronous set / reset is never touched. A folded set flip-flop whose power-up value is
+undefined gets INIT 1 (the power-up of the FDSE it was); every other flip-flop keeps its INIT. One synthesis, no
+model and no extra yosys run (unlike `ctl2d`). A folded flip-flop whose enable has lower priority than its
+set / reset (the usual form) loses its CE pin as well: the enable becomes a feedback mux in the D logic. The measured
+setting is `reset_fold = 1`.
+
+Guards: never folded are flip-flops with ASYNC_REG, keep or dont_touch on the cell or on its Q wire, the flip-flop fed
+by an ASYNC_REG flip-flop's Q (a synchroniser stage), and any flip-flop whose Q drives a flip-flop D pin (shift-register
+guard: a folded chain head would become a plain flip-flop that xilinx_srl could pack into a shift register). The
+fanout limit N is counted among the flip-flops left after the guards. `reset_fold_ce = true` does the same for clock
+enables (not recommended: not measured on Vivado's timer; on our own timer it cost hft_tick 10.7 % in one
+screen run, seed 1, `reset_fold = 4`, before the guards). Refused with an
+error: `reset_fold_ce` without `reset_fold = N > 0`, `reset_fold` together with `ctl2d` (both fold at `map_ffs`, and
+ctl2d would find nothing left to select), and a value that is not a whole number >= 0. With the key absent the yosys
+script, the plan and the netlist are those without it (byte-identical yosys JSON on bram, rv_soc, rv_mul, rv_big and
+hft_tick). Not applied to `ofx dfx` builds (their synthesis does not use this script; no warning is printed).
+`flow/reset_fold_test.py` checks the refusals and the guards on an edge design.
+
+Evidence (`reset_fold = 1` against the same build without it): Vivado timer, our placement and routing imported (a
+run counts only if the import of both arms was faithful), seeds 11, 12 and 13, both arms with every other option on
+and the same nextpnr command line, one synthesis netlist per arm. Design means: rv_soc +10.7 %, rv_mul +7.3 %, rv_big
++7.9 %, hft_tick +5.3 %, vexriscv +2.5 %, or1200 +7.8 %, axi_xbar -2.2 %. Unchanged (identical netlists): bram, bgm and
+fir. raygentop could not be imported (every run of both arms was rejected by the importer). Mean over the 7 measured
+designs +5.6 %; over the 10 designs with a number (the 7 measured
+plus the 3 unchanged at 0), +3.9 %. Three of the gainers (rv_soc, rv_mul, rv_big) are
+the same CPU core, so the evidence is narrower than seven designs. The pre-registered verdict was inconclusive:
+axi_xbar's mean is below the registered -1.5 % floor per design (its worst path is in logic the fold did not touch
+but abc9 mapped differently), and raygentop had no valid run. Three further seeds for axi_xbar (14, 15, 16; a
+separate rule written before they ran) gave +2.2, +2.9 and +9.9 % (mean +5.0 %); all six seeds pooled give +1.4 %
+(sd 5.5), so the three-seed loss is within seed noise. The registered verdict stays inconclusive (the extra seeds
+were not part of it, and raygentop has no valid run). With one netlist per arm the seeds vary placement and
+routing only, not the synthesis. No counted run had a hold violation that the build without the option did not have. Every
+timed netlist with the option was proven equivalent from power-up to the one without it (flow/ctl2d_equiv.py, strict
+register correspondence; its negative controls did not prove). A build with the option runs no equivalence check;
+the proofs above were run by hand with flow/ctl2d_equiv.py. That checker cannot prove a folded falling-edge flip-flop
+(it reports NOT PROVEN); such folds are covered by simulation only. axi_xbar was proven on copies of both netlists
+with the $print cells removed. The option can change a netlist even where it folds
+nothing (abc9 then maps a reordered netlist: raygentop, or1200 and others), so it is opt-in.
+
 ### Hold fix (`hold_fix`): default warnings, `true` = failing verdict
 
 - `hold_fix` not set (the default, with an install whose nextpnr has `-o hold-warn`, on xc7a35t-1 / xc7a50t-1): the
@@ -247,6 +292,30 @@ controls). Not applied to `ofx dfx` builds (a WARNING says so).
   pass N undone"). An undone build is the unfixed build as a netlist and routing; its FASM lines may come in another
   order, so an identity check on such a build compares the sorted FASM lines or the frames (the FASM writer does not
   sort and must not).
+- Opt-in, nextpnr only: `-o hold-undo-fallback[=PS]` (patch 0063; off unless given, no `ofx` key; on a direct
+  build pass it with `flow/build_openxc7.py --nextpnr-arg`). Where the rule above would undo a pass whole (undo by
+  target, patch 0061, found none of the pass's fixes on the setup path that lost, or used its reruns), the pass is
+  kept when its setup loss against the start of the fix is within PS. The default is the larger of 50 ps and 0.5 % of
+  the clock's achieved period at the start of the fix, i.e. about 0.5 % of its Fmax; the tolerance only ever applies
+  to a clock that already misses its constraint, so it is measured on what the build reaches, not on the target. A
+  clock that met its constraint, and an all-paths WNS that was >= 0, get no tolerance: the option never makes a
+  passing clock fail. Above the tolerance, the half of the pass's fixes nearest the path that lost is taken back and
+  the pass runs again with the other half, until the loss is within the rule or the tolerance (at most 24 rounds,
+  then the whole-pass undo). `=0` keeps only what the 20 ps rule allows. Each step and each early exit prints a line
+  ("Hold-fix pass N kept ...", "... (hold-undo bisect round r)", "... undone after ..."), and the summary names them.
+  The one failing case found so far is hft_tick at placement seed 2 with the draft router option `--router2-opt
+  critRip=3` (not in the release): in Vivado's timer on the faithful import it leaves 28 failing hold endpoints (WHS
+  -0.160 ns) without the option and 0 (WHS +0.016 ns) with it, at 102.27 -> 102.12 MHz with the default tolerance and
+  102.27 MHz with `=0`. `=0` bisects three passes there and its hold step takes about 1.7-1.9 times as long as with
+  the default (805 s against 423 s; a later pass makes again fixes an earlier bisect took back, and is bisected
+  again). On the five bench designs (seed 1) no pass reaches it.
+- The verdict line names what the closing analysis leaves below 0 hold slack (since 0063, with or without the
+  option): `Hold-fix verdict: N hold violation(s) counted; M endpoint(s) left below 0 hold slack (the worst X ps),
+  reported as warnings, not failing (-o hold-warn).` under the default form; `Hold-fix verdict: N hold violation(s)
+  remain.` only when nothing is below 0. Under `hold_fix = true` and `-o hold-strict` the count is taken against the
+  20 ps guard, not against 0: an endpoint with 0 to 20 ps of hold slack is named as left below 0 and the worst value
+  reads 20 ps too low (the pass/fail result is not affected). Before 0063 the default form printed `0 hold violation(s) remain.` also when
+  the warning lines above it listed endpoints below 0.
 - The fix aims at the 20 ps guard band (unchanged). A cross-clock-buffer hold violation that the timer reports
   without a data path (e.g. BUFR to BUFG crossings) cannot be fixed: it stays a flag ("no arc outside one site on the
   path" with `hold_fix = true`, a warning under the default form). This is a documented limit.
@@ -275,7 +344,8 @@ builds that fail Vivado's hold check (faithful imports of release builds: 7 of 1
   lengthens each flagged path, on the arc with the most setup slack, by a routing detour or a LUT1 feed-through
   buffer, and skips an arc where the added delay would bring it within 50 ps of the worst setup slack. The log ends
   with `Hold-fix: setup WNS ... before the fix, ... after.` (a warning if it got worse) and
-  `Hold-fix verdict: N hold violation(s) remain.`.
+  `Hold-fix verdict: N hold violation(s) remain.` (since 0063, with endpoints below 0: `Hold-fix verdict: N hold
+  violation(s) counted; M endpoint(s) left below 0 hold slack (the worst X ps).`).
 - Guard band (since 0051): an endpoint counts as failing when the model's hold slack is below 20 ps, not below 0, and
   the fix pads to that. The model was refitted in 0051 on faithful Vivado imports of the bench builds and its
   per-endpoint margin on held-out seeds was as small as 5 ps, so the 20 ps stay until more than one die and one clock
@@ -329,6 +399,115 @@ and nextpnr Fmax are unchanged on all 20; in 11 faithful imports of these builds
 Vivado (5 pass in both, WHS +0.066 to +0.103 ns), 5 that the model fails are hold-clean in Vivado, and the one
 Vivado failure (rv_mul seed 1, WHS -0.101 ns) is on the endpoint the model flags, so that build fails; the Vivado
 setup WNS of every imported build equals that of the same seed built without the guard. `ofx build` of the block-RAM design at 7 ns: 144.51 MHz, 7 detours + 4 buffers, 0 left.
+
+### Opt-in, nextpnr only: timing-driven global placement (`--placer-static-tdgp`)
+
+`--placer-static-tdgp W[:key=value...]` (patch 0064) and the two legality checks `-o lane-x-o5carry-check` and
+`-o hold-we-group` (patch 0065) are off unless given and have no `ofx` key. On a direct build pass them with
+`flow/build_openxc7.py --nextpnr-arg` and `--opt` (or on the nextpnr command line). The measured setting, with the
+static placer and the hold fix of the release defaults:
+
+```
+--nextpnr-arg=--placer-static-tdgp=64:te=200:tau=100:cap=256:lord=1
+--opt hold-undo-fallback --opt hold-we-group --opt lane-x-o5carry-check
+```
+
+- What it does: the static placer's global placement minimises wirelength + lambda * phi, where phi = te * ln(sum
+  over endpoints of exp(-slack / te)) is a soft worst path delay on the placer's own delay estimate (lambda = W / the
+  mean delay slope). The derivative of phi gives each driver-to-sink arc a weight, its share of the near-critical
+  endpoints (the worst endpoint counts 1, one te better 1/e; at a cell an output's share is split between its inputs
+  by exp(-(slack_in - slack_min) / tau)), so an arc that feeds many near-worst endpoints is pulled hardest. Every arc
+  is pulled together with min(cap, W * share), smoothed over the timing updates. `lord=1`: in the logic
+  legalisation, among cells of one cluster size, those with the largest share take their sites first.
+- Keys: `te` (ps, default 500), `tau` (ps, 200), `mom` (smoothing, 0.5), `cap` (64), `lord` (0), and `start`,
+  `every`, `ramp`, `netw`, `pre`, which the measured setting leaves at their defaults (active from the first
+  iteration, timing every 10 iterations, no ramp, the placer's usual criticality net weights kept, the arc weights in
+  the preconditioner). Only the measured setting has been checked against Vivado.
+- `-o lane-x-o5carry-check`: a slice position whose 6LUT and 5LUT both have 5 inputs, with the 5LUT output on the
+  carry DI of that position, takes no flip-flop fed through the X bypass pin, neither of that position nor of the next
+  position of the same CARRY4. Vivado refused such slices on import 7 of 7 times and accepted the same LUT pair
+  without the X use 769 of 769 times; the rule is empirical (the next-position case rests on one observation) and may
+  be wider or narrower than Vivado's.
+- `-o hold-we-group` (acts only with the hold fix): when the fix buffers a block RAM write-enable pin (WEA* /
+  WEBWE*), every pin of that group on the same net moves to the buffer too. With a narrow port one logical write
+  enable drives several physical pins; buffering only some of them is a split the netlist cannot express.
+- Multi-clock designs: every endpoint counts with its worst slack over the clock pairs the timing analysis times with
+  a known requirement: a clock edge to itself, opposite edges of one clock, two clocks of one primary, and multicycle
+  / max-delay paths. Paths between unrelated clocks, false paths and paths from or to an unclocked port carry no
+  weight. All five bench designs have one clock edge, so the weighting of the other pairs is untested against Vivado.
+- Measured (Vivado's timer on faithful full imports of our placement and routing, 15 runs: bram, rv_soc, rv_mul,
+  rv_big at placement seeds 4-6, hft_tick at seeds 4, 5, 9; the measured setting above against the release build of
+  the same seed): mean Fmax +2.5 % (sd 3.1, paired t 3.1); per design rv_soc +4.5 %, rv_big +3.7 %, rv_mul +3.7 %,
+  bram +0.3 %, hft_tick +0.2 %; single runs from -3.0 % to +7.5 %; no failing hold endpoint in any run. The noise of
+  one run is about 1.5 %, so the gain is in the mean, not in every build.
+- Cost: the router takes about 1.5 times as long (router2 time on the 15 runs 489 s -> 736 s in all).
+- Without the options of 0064 and 0065 the placement, routing and FASM are those of patch 0063.
+
+### Opt-in, nextpnr only: timing-driven negotiation and LUT pin re-choice after routing (`tdNeg`, `pinRoute`)
+
+Two router2 passes of patch 0066 run after the first legal routing, before the critical re-route. They are off
+unless their keys are given and have no `ofx` key. On a direct build pass them with `flow/build_openxc7.py
+--nextpnr-arg` and `--opt` (or on the nextpnr command line). The measured setting, with the release defaults:
+
+```
+--opt hold-undo-fallback=0
+--nextpnr-arg=--router2-opt=postWork=1.2 --nextpnr-arg=--router2-opt=postIterK=0.8
+--nextpnr-arg=--router2-opt=postFloor=450000 --nextpnr-arg=--router2-opt=pinRouteHold=20
+--nextpnr-arg=--router2-opt=tdNeg=6 --nextpnr-arg=--router2-opt=pinRoute=12
+```
+
+- `tdNeg=N` (timing-driven negotiation): up to N rounds. A round rips up the connections within `tdNegWindow`
+  (0.4 ns) of the worst setup slack and routes them again with the negotiated router, now weighted by their routed
+  criticality; the legal result is judged by one critical re-route round and the timer. The best routing seen is
+  kept; the pass stops after two rounds in a row without a better worst slack, or at its budget.
+- `pinRoute=ROUNDS` (LUT pin re-choice): each round takes the LUT sites with an input in the critical band of the
+  routed timing, rips up their inputs and routes them again site by site, most critical input first, through the
+  LUT's permutation pips, so the physical pin and the route are chosen together. A round is kept when the worst
+  slack goes up (or ties and the total negative slack goes up), else restored; the next round takes half as many
+  sinks.
+- Hold: the pin re-choice makes some inputs faster and has no hold protection of its own beyond `pinRouteHold=PS`
+  (with the hold model, a LUT site is put back when an input that got faster would end below PS of model hold
+  slack; in the 30 screen runs it never fired). It relies on the hold fix after routing, which is why the measured
+  setting runs the hold fix with `-o hold-undo-fallback=0`. On the 15 measured runs Vivado found no failing hold
+  endpoint; our own hold model left 20 endpoints below 0 on one run (hft_tick seed 5, worst -146 ps, against 2 without
+  the passes), where Vivado's worst hold slack was +0.010 ns.
+- Work budget (deterministic, no clock): the two passes share postWork x (the main loop's search steps + its
+  iterations x postIterK x arcs) + postFloor search steps; tdNeg gets half of it when both run (`postShare`), the
+  pin re-choice the rest. Other keys (`tdNeg*`, `pinRoute*`) are listed in the patch's description; only the
+  measured setting has been checked against Vivado.
+- Measured (Vivado's timer on faithful full imports of our placement and routing, 15 runs: bram, rv_soc, rv_mul,
+  rv_big at placement seeds 4-6, hft_tick at seeds 4, 5, 9; the measured setting against the same build without
+  it): mean Fmax +2.5 % (sd 2.7, paired t 3.7); per design bram +2.7 %, rv_soc +0.0 %, rv_mul +5.1 %, rv_big +3.4 %,
+  hft_tick +1.4 %; single runs from -0.3 % to +8.7 %. The gain is in the mean, not in every build.
+- Cost: the router takes about 1.3 times as long (router2 time on the 15 runs 490 s -> 651 s in all).
+- Not yet measured together with `--placer-static-tdgp`.
+- Without the keys the placement, routing and FASM are those of patch 0065.
+
+### Opt-in, nextpnr only: one hold detour per shared pin (`-o hold-shared-pin`)
+
+`-o hold-shared-pin` (patch 0067) acts only with the hold model and the hold fix (on in the release defaults), is
+off unless given and has no `ofx` key. On a direct build pass it with `flow/build_openxc7.py --opt hold-shared-pin`
+(or on the nextpnr command line).
+
+- What it does: the write-address pins of the LUT-RAM cells of one slice end on one physical pin, so one net can
+  have several hold targets on the same pin. Without the option each of them takes its own detour, each one starting
+  from the branch already detoured and adding the full deficit again; the pin is also a setup-timed address, the pass
+  loses setup, and undo by target (patch 0061) takes all fixes on that net back, which leaves the endpoints below 0.
+  With the option the targets of one net on one physical pin take one detour per pass, sized for the largest deficit
+  among them and bounded by the least setup budget, and the others share its result (and its take-back); the setup
+  guard of such a target uses the least setup slack of every timed sink on that pin.
+- Measured (Vivado's timer on faithful full imports, two builds, both with the 0064-0065 setting above and the
+  option, against the same build without it): rv_big placement seed 8: 8 failing hold endpoints (WHS -0.089 ns,
+  the write-address pins of one slice's LUT-RAMs) -> 0 (WHS +0.093 ns), Fmax 141.12 MHz unchanged; hft_tick seed 9:
+  Fmax 106.92 -> 114.01 MHz, WHS +0.058 ns in both, no failing hold endpoint in either. Our own model on the rv_big
+  build: 18 endpoints left below 0 (worst -223 ps) -> 0, no fix taken back by undo by target. Two builds are not a
+  measured mean; the hft_tick gain is one run.
+- What it does not cover: a block RAM address pin that the fix buffered and that is short again after the re-timing
+  once the passes are used up (seen once in Vivado, rv_big seed 6 with the timing-driven negotiation of 0066, WHS
+  -0.024 ns), and endpoints left for other reasons (on the hft_tick build our model still leaves 12 below 0, worst
+  -155 ps, against 14 without the option; Vivado found none failing). Not measured together with the 0066 router
+  passes.
+- Without the option the placement, routing and FASM are those of patch 0066.
 
 ### Opt-in: keep the best of several builds (`keep_best`)
 

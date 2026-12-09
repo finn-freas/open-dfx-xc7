@@ -1,0 +1,531 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Finn Freas <finn.freas@gmail.com>
+Date: Sun, 6 Dec 2026 17:07:48 -0500
+Subject: [PATCH] xilinx: hold fix: opt-in -o hold-undo-fallback[=PS] for a
+ pass the setup rule would undo whole; the verdict names the endpoints left
+ below 0
+
+-o hold-undo-fallback[=PS] (acts only under -o hold-model -o hold-fix; off unless given, no ofx key): where the setup
+rule of 0059 would undo a hold-fix pass whole (undo by target of 0061 found none of its fixes on the path that lost, or
+used its reruns), the pass is kept when its setup loss against the start of the fix is within the tolerance: PS, by
+default the larger of 50 ps and 0.5 % of the clock's achieved period at the start of the fix (for the setup WNS over
+all paths: of the shortest such period). A clock that met its constraint and would miss it, or an all-paths WNS that
+was >= 0 and would fall below 0, has tolerance 0. After such a keep, later passes are judged by the same tolerance
+against the start of the fix. Above the tolerance the pass's fixes are bisected: the half nearest (tile distance) to
+the setup path that lost is taken back, the pass runs again with the other half, until the loss is within the rule or
+the tolerance (at most 24 rounds, then the whole-pass undo as before). The fixes taken back are left out of that pass
+only. Every fix-loop exit during a bisect re-run, and a whole-pass undo after bisect rounds, prints a line; the summary
+names the passes kept, the bisect rounds and the fixes taken back.
+
+Verdict (every build, with or without the option): when the closing analysis leaves endpoints below 0 hold slack, the
+verdict line reads "Hold-fix verdict: N hold violation(s) counted; M endpoint(s) left below 0 hold slack (the worst X
+ps)[, reported as warnings, not failing (-o hold-warn)]."; "N hold violation(s) remain." only when none is below 0. The
+summary line gives the worst slack of its flags below 0. Log text only.
+
+Absent option: the placement, routing and FASM are those of 0062 (the only change is the log text above).
+---
+ himbaechel/uarch/xilinx/hold_fix.cc | 363 +++++++++++++++++++++++++++-
+ himbaechel/uarch/xilinx/xilinx.cc   |   6 +
+ 2 files changed, 356 insertions(+), 13 deletions(-)
+
+diff --git a/himbaechel/uarch/xilinx/hold_fix.cc b/himbaechel/uarch/xilinx/hold_fix.cc
+index 4a429953..84a07894 100644
+--- a/himbaechel/uarch/xilinx/hold_fix.cc
++++ b/himbaechel/uarch/xilinx/hold_fix.cc
+@@ -974,16 +974,21 @@ void XilinxImpl::fixup_hold()
+     };
+ 
+     IdString broken_clock;
+-    auto setup_broken = [this, &fmax_at_entry, &setup_wns, wns_all_at_entry, &broken_clock]() {
++
++
++    auto clock_broke = [this](const ClockFmax &at_entry, const ClockFmax &now) {
++        const bool passed = at_entry.achieved >= at_entry.constraint;
++        const bool passes = now.achieved >= now.constraint;
++        const double lost_ns = 1.0e3 / now.achieved - 1.0e3 / at_entry.achieved;
++        return (passed && !passes) || (!passed && lost_ns > ctx->getDelayNS(SETUP_LOSS));
++    };
++    auto setup_broken = [this, &fmax_at_entry, &setup_wns, wns_all_at_entry, &broken_clock, &clock_broke]() {
+         broken_clock = IdString();
+         for (auto &e : fmax_at_entry) {
+             auto it = ctx->timing_result.clock_fmax.find(e.first);
+             if (it == ctx->timing_result.clock_fmax.end())
+                 continue;
+-            const bool passed = e.second.achieved >= e.second.constraint;
+-            const bool passes = it->second.achieved >= it->second.constraint;
+-            const double lost_ns = 1.0e3 / it->second.achieved - 1.0e3 / e.second.achieved;
+-            if ((passed && !passes) || (!passed && lost_ns > ctx->getDelayNS(SETUP_LOSS))) {
++            if (clock_broke(e.second, it->second)) {
+                 broken_clock = e.first;
+                 return stringf("clock '%s' %.2f -> %.2f MHz (constraint %.2f)", e.first.c_str(ctx), e.second.achieved,
+                                it->second.achieved, e.second.constraint);
+@@ -1000,6 +1005,104 @@ void XilinxImpl::fixup_hold()
+         return std::string();
+     };
+     int undone_pass = -1;
++
++
++
++
++
++
++
++    const bool undo_fallback = args.options.count("hold-undo-fallback") != 0;
++    double undo_tol_fixed = -1;
++    if (undo_fallback) {
++        std::string v = args.options["hold-undo-fallback"].as<std::string>();
++        if (!v.empty()) {
++            try {
++                undo_tol_fixed = std::max(0.0, std::stod(v));
++            } catch (...) {
++                log_error("hold-undo-fallback: expected a tolerance in ps\n");
++            }
++        }
++    }
++    constexpr int MAX_FALLBACK_ROUNDS = 24;
++    int fb_pass = -1, fb_rounds = 0, fb_first_n = 0, fb_taken_pass = 0;
++    int fb_taken_total = 0, fb_bisect_rounds_total = 0, fb_tol_kept = 0;
++    pool<std::string> fb_excluded;
++    pool<std::string> fb_released;
++    std::vector<std::string> fb_events;
++
++
++    auto fallback_open_exit = [&](int pass, const char *why) {
++        if (!undo_fallback || fb_pass != pass || fb_rounds == 0)
++            return;
++        log_warning("Hold-fix pass %d: the re-run after hold-undo bisect round %d %s; the routing and netlist of before "
++                    "the pass are back (%d of its %d fix(es) were taken back, none of the pass is kept) and the fix "
++                    "stops.\n",
++                    pass, fb_rounds, why, fb_taken_pass, fb_first_n);
++        fb_events.push_back(stringf("pass %d undone after %d bisect round(s): the re-run %s", pass, fb_rounds, why));
++        fb_pass = -1;
++        fb_rounds = 0;
++    };
++
++
++    auto fallback_within_tol = [&](std::string &desc) {
++        bool ok = true;
++        std::vector<std::string> parts;
++        double tightest_ps = 0;
++        for (auto &e : fmax_at_entry) {
++            auto it = ctx->timing_result.clock_fmax.find(e.first);
++            if (it == ctx->timing_result.clock_fmax.end())
++                continue;
++            const double per0 = 1.0e6 / e.second.achieved, per1 = 1.0e6 / it->second.achieved;
++            if (tightest_ps == 0 || per0 < tightest_ps)
++                tightest_ps = per0;
++            const bool passed = e.second.achieved >= e.second.constraint;
++            const double lost_ps = per1 - per0;
++            if (!clock_broke(e.second, it->second))
++                continue;
++            const double tol = passed ? 0.0 : undo_tol_fixed >= 0 ? undo_tol_fixed : std::max(50.0, 0.005 * per0);
++            parts.push_back(stringf("clock '%s' %.2f -> %.2f MHz, %.0f ps lost (tolerance %.0f ps)", e.first.c_str(ctx),
++                                    e.second.achieved, it->second.achieved, lost_ps, tol));
++            if (lost_ps > tol)
++                ok = false;
++        }
++        const delay_t none = std::numeric_limits<delay_t>::max();
++        if (wns_all_at_entry != none) {
++            const delay_t w = setup_wns();
++            const bool broke = wns_all_at_entry >= 0 ? w < 0 : w < wns_all_at_entry - SETUP_LOSS;
++            if (w != none && broke) {
++                const double tol = wns_all_at_entry >= 0 ? 0.0
++                                   : undo_tol_fixed >= 0 ? undo_tol_fixed
++                                                         : std::max(50.0, 0.005 * tightest_ps);
++                const double lost_ps = double(wns_all_at_entry - w);
++                parts.push_back(stringf("the setup WNS over all paths %.3f -> %.3f ns, %.0f ps lost (tolerance %.0f ps)",
++                                        ctx->getDelayNS(wns_all_at_entry), ctx->getDelayNS(w), lost_ps, tol));
++                if (lost_ps > tol)
++                    ok = false;
++            }
++        }
++        desc.clear();
++        for (auto &p : parts)
++            desc += (desc.empty() ? "" : "; ") + p;
++        return ok;
++    };
++
++    auto fallback_setup_desc = [&]() {
++        std::string d = "no clock lost setup";
++        double worst = 0;
++        for (auto &e : fmax_at_entry) {
++            auto it = ctx->timing_result.clock_fmax.find(e.first);
++            if (it == ctx->timing_result.clock_fmax.end())
++                continue;
++            const double lost_ps = 1.0e6 / it->second.achieved - 1.0e6 / e.second.achieved;
++            if (lost_ps > worst || d == "no clock lost setup") {
++                worst = lost_ps;
++                d = stringf("clock '%s' %.2f MHz before the fix, %.2f MHz now", e.first.c_str(ctx), e.second.achieved,
++                            it->second.achieved);
++            }
++        }
++        return d;
++    };
+ 
+ 
+ 
+@@ -1047,14 +1150,16 @@ void XilinxImpl::fixup_hold()
+     for (int pass = 0; pass < max_passes; pass++) {
+         const auto &violations = ctx->timing_result.min_delay_violations;
+         if (violations.empty()) {
+-            if (pass == 0)
++            if (pass == 0 && fb_rounds == 0)
+                 log_info("Hold-fix: no hold violations to fix.\n");
++            fallback_open_exit(pass, "found no hold violation");
+             break;
+         }
+         if (over_budget()) {
+             budget_used_up = true;
+             log_warning("Hold-fix: the budget of %.0f s is used up before pass %d; the flags left are warnings.\n",
+                         budget, pass);
++            fallback_open_exit(pass, "did not start (the budget is used up)");
+             break;
+         }
+         const bool check_setup = bool(hold_model_hook.adjust);
+@@ -1154,7 +1259,8 @@ void XilinxImpl::fixup_hold()
+             why_ep[ek] = "tgt:" + key;
+             target_net[key] = last_routing->net;
+             if (excluded_targets.count(key)) {
+-                why_tgt[key] = "fix undone: it cost setup (undo by target)";
++                why_tgt[key] = fb_excluded.count(key) ? "fix taken back: it cost setup (hold-undo bisect)"
++                                                      : "fix undone: it cost setup (undo by target)";
+                 continue;
+             }
+             if (seen.count(key))
+@@ -1170,8 +1276,10 @@ void XilinxImpl::fixup_hold()
+             log_warning("Hold-fix pass %d: %d violation(s) left: every arc of the short path would become setup "
+                         "critical with the added delay.\n",
+                         pass, guarded);
+-        if (targets.empty())
++        if (targets.empty()) {
++            fallback_open_exit(pass, "found no hold target left to fix");
+             break;
++        }
+ 
+         // 1. For small deficits, lengthen the routing with a detour (no cell).
+         //    Anything above the threshold -- and any detour that could not reach
+@@ -1596,7 +1704,7 @@ void XilinxImpl::fixup_hold()
+         log_info("Hold-fix pass %d: %d detour(s), %d feedthrough buffer(s); %zu hold violation(s) remain.\n", pass,
+                  detoured, placed, ctx->timing_result.min_delay_violations.size());
+         if (check_setup && (detoured > 0 || placed > 0 || short_zero > 0)) {
+-            const std::string broken = setup_broken();
++            std::string broken = setup_broken();
+ 
+ 
+             if (!broken.empty() && can_take_back_branch) {
+@@ -1622,6 +1730,16 @@ void XilinxImpl::fixup_hold()
+                 fixup_hold();
+                 return;
+             }
++
++
++            if (!broken.empty() && undo_fallback && fb_tol_kept > 0) {
++                std::string d;
++                if (fallback_within_tol(d)) {
++                    log_info("Hold-fix pass %d kept (-o hold-undo-fallback): %s; within the tolerance kept before.\n",
++                             pass, d.c_str());
++                    broken.clear();
++                }
++            }
+             if (!broken.empty() && target_undo_rounds < MAX_TARGET_UNDO) {
+ 
+ 
+@@ -1672,7 +1790,170 @@ void XilinxImpl::fixup_hold()
+                     continue;
+                 }
+             }
++            if (!broken.empty() && undo_fallback) {
++                std::string d;
++                const bool within = fallback_within_tol(d);
++                if (fb_pass != pass) {
++                    fb_pass = pass;
++                    fb_rounds = 0;
++                    fb_taken_pass = 0;
++                }
++                std::vector<std::string> keys;
++                std::vector<std::vector<size_t>> key_acts;
++                dict<std::string, size_t> kidx;
++                for (size_t i = 0; i < acted.size(); i++) {
++                    if (!kidx.count(acted[i].key)) {
++                        kidx[acted[i].key] = keys.size();
++                        keys.push_back(acted[i].key);
++                        key_acts.emplace_back();
++                    }
++                    key_acts[kidx.at(acted[i].key)].push_back(i);
++                }
++                if (fb_rounds == 0)
++                    fb_first_n = int(keys.size());
++                if (within) {
++                    fb_tol_kept++;
++                    log_warning("Hold-fix pass %d kept (-o hold-undo-fallback): %s; none of its fixes sit on the path "
++                                "that lost and the loss is within the tolerance: its %zu fix(es) (%d detour(s), %d "
++                                "buffer(s), %d short of the guard band) stay and the fix goes on.\n",
++                                pass, d.c_str(), keys.size(), detoured, placed, short_zero);
++                    fb_events.push_back(stringf("pass %d kept within the tolerance", pass));
++                    broken.clear();
++                } else if (fb_rounds < MAX_FALLBACK_ROUNDS && !keys.empty()) {
++
++                    pool<IdString> lnets, lcells;
++                    auto take = [&](const CriticalPath &cp) {
++                        for (const auto &sg : cp.segments) {
++                            if (sg.type == CriticalPath::Segment::Type::ROUTING && sg.net != IdString())
++                                lnets.insert(sg.net);
++                            if (sg.from.first != IdString())
++                                lcells.insert(sg.from.first);
++                            if (sg.to.first != IdString())
++                                lcells.insert(sg.to.first);
++                        }
++                    };
++                    const auto &tr = ctx->timing_result;
++                    if (broken_clock != IdString()) {
++                        auto cp = tr.clock_paths.find(broken_clock);
++                        if (cp != tr.clock_paths.end())
++                            take(cp->second);
++                        for (const auto &xp : tr.xclock_paths)
++                            if (xp.clock_pair.end.clock == broken_clock)
++                                take(xp);
++                    } else {
++                        for (const auto &cp : tr.clock_paths)
++                            take(cp.second);
++                        for (const auto &xp : tr.xclock_paths)
++                            take(xp);
++                    }
++                    pool<std::pair<int, int>> path_xy;
++                    for (IdString c : lcells)
++                        if (ctx->cells.count(c) && ctx->cells.at(c)->bel != BelId()) {
++                            const Loc l = ctx->getBelLocation(ctx->cells.at(c)->bel);
++                            path_xy.insert({l.x, l.y});
++                        }
++                    for (IdString nn : lnets)
++                        if (ctx->nets.count(nn))
++                            for (auto &w : ctx->nets.at(nn)->wires)
++                                if (w.second.pip != PipId()) {
++                                    const Loc l = ctx->getPipLocation(w.second.pip);
++                                    path_xy.insert({l.x, l.y});
++                                }
++                    auto dist = [&](const Loc &l) {
++                        int best = std::numeric_limits<int>::max();
++                        for (auto &p : path_xy)
++                            best = std::min(best, std::abs(p.first - l.x) + std::abs(p.second - l.y));
++                        return best;
++                    };
++
++
++                    dict<IdString, pool<PipId>> old_pips;
++                    auto is_new_pip = [&](IdString nn, PipId p) {
++                        if (!before_pass.wires.count(nn))
++                            return true;
++                        if (!old_pips.count(nn)) {
++                            auto &s = old_pips[nn];
++                            for (auto &w : before_pass.wires.at(nn))
++                                if (std::get<1>(w) != PipId())
++                                    s.insert(std::get<1>(w));
++                        }
++                        return !old_pips.at(nn).count(p);
++                    };
++                    std::vector<int> kd(keys.size(), std::numeric_limits<int>::max());
++                    for (size_t k = 0; k < keys.size(); k++)
++                        for (size_t ai : key_acts[k]) {
++                            const Act &a = acted[ai];
++                            std::vector<Loc> pts;
++                            if (a.buf != IdString() && ctx->cells.count(a.buf)) {
++                                CellInfo *b = ctx->cells.at(a.buf).get();
++                                if (b->bel != BelId())
++                                    pts.push_back(ctx->getBelLocation(b->bel));
++                                const NetInfo *bo = b->getPort(id_O6);
++                                if (bo)
++                                    for (auto &w : bo->wires)
++                                        if (w.second.pip != PipId())
++                                            pts.push_back(ctx->getPipLocation(w.second.pip));
++                                const NetInfo *bi = b->getPort(id_A1);
++                                if (bi && bi->driver.cell && bi->driver.cell->bel != BelId())
++                                    pts.push_back(ctx->getBelLocation(bi->driver.cell->bel));
++                            }
++                            if (a.net != IdString() && ctx->nets.count(a.net))
++                                for (auto &w : ctx->nets.at(a.net)->wires)
++                                    if (w.second.pip != PipId() && is_new_pip(a.net, w.second.pip))
++                                        pts.push_back(ctx->getPipLocation(w.second.pip));
++                            for (auto &l : pts)
++                                kd[k] = std::min(kd[k], dist(l));
++                        }
++                    std::vector<size_t> order(keys.size());
++                    for (size_t i = 0; i < order.size(); i++)
++                        order[i] = i;
++                    std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) { return kd[a] < kd[b]; });
++                    const size_t n_back = (keys.size() + 1) / 2;
++                    for (size_t i = 0; i < n_back; i++) {
++                        excluded_targets.insert(keys[order[i]]);
++                        fb_excluded.insert(keys[order[i]]);
++                    }
++                    auto dstr = [](int v) {
++                        return v == std::numeric_limits<int>::max() ? std::string("-") : std::to_string(v);
++                    };
++                    fb_rounds++;
++                    fb_taken_pass += int(n_back);
++                    fb_taken_total += int(n_back);
++                    fb_bisect_rounds_total++;
++
++                    size_t again = 0;
++                    for (auto &k : keys)
++                        again += fb_released.count(k);
++                    log_warning("Hold-fix pass %d: %s; none of its fixes sit on the path that lost: %zu of its %zu "
++                                "fix(es) are taken back (the nearest to that path first, %s to %s tiles away), the pass "
++                                "runs again with the other %zu (hold-undo bisect round %d)%s.\n",
++                                pass, d.c_str(), n_back, keys.size(), dstr(kd[order[0]]).c_str(),
++                                dstr(kd[order[n_back - 1]]).c_str(), keys.size() - n_back, fb_rounds,
++                                again > 0 ? stringf("; %zu of its fix(es) had been taken back by an earlier pass's "
++                                                    "bisect",
++                                                    again)
++                                                    .c_str()
++                                          : "");
++                    restore_snapshot(before_pass);
++                    total_detours = totals_at_pass_start[0];
++                    total_buffers = totals_at_pass_start[1];
++                    total_short_zero = totals_at_pass_start[2];
++                    timing_analysis(ctx, false , true , false ,
++                                    true , true );
++                    pass--;
++                    continue;
++                }
++            }
+             if (!broken.empty()) {
++                if (undo_fallback && fb_pass == pass && fb_rounds > 0) {
++                    log_warning("Hold-fix pass %d: %d hold-undo bisect round(s) (%d of its %d fix(es) taken back) did "
++                                "not bring the loss within the tolerance; the whole pass is undone.\n",
++                                pass, fb_rounds, fb_taken_pass, fb_first_n);
++                    fb_events.push_back(stringf("pass %d undone after %d bisect round(s), %d of %d fix(es) taken back",
++                                                pass, fb_rounds, fb_taken_pass, fb_first_n));
++                    fb_pass = -1;
++                    fb_rounds = 0;
++                }
+                 log_warning("Hold-fix pass %d undone: %s after it; the routing and netlist of before the pass are "
+                             "back and the fix stops.\n",
+                             pass, broken.c_str());
+@@ -1686,6 +1967,25 @@ void XilinxImpl::fixup_hold()
+                 break;
+             }
+         }
++        if (undo_fallback && fb_pass == pass && fb_rounds > 0) {
++            pool<std::string> kept_keys;
++            for (auto &a : acted)
++                kept_keys.insert(a.key);
++            log_warning("Hold-fix pass %d kept after the hold-undo bisect (-o hold-undo-fallback): %zu fix(es) kept, "
++                        "%d of %d taken back in %d round(s); %s.\n",
++                        pass, kept_keys.size(), fb_taken_pass, fb_first_n, fb_rounds, fallback_setup_desc().c_str());
++            fb_events.push_back(stringf("pass %d: %d of %d fix(es) taken back by bisect in %d round(s)", pass,
++                                        fb_taken_pass, fb_first_n, fb_rounds));
++
++
++            for (auto &k : fb_excluded) {
++                excluded_targets.erase(k);
++                fb_released.insert(k);
++            }
++            fb_excluded.clear();
++            fb_pass = -1;
++            fb_rounds = 0;
++        }
+         if (budget_used_up)
+             break;
+         bool pass_changed_nothing = detoured == 0 && placed == 0 && short_zero == 0;
+@@ -1703,6 +2003,7 @@ void XilinxImpl::fixup_hold()
+     const bool warn_mode = args.options.count("hold-warn") != 0 || budget_used_up;
+     const bool verdict_rule = report_wns && (warn_mode || !args.options.count("hold-strict"));
+     size_t sum_flags = 0, sum_below0 = 0, sum_unbounded = 0;
++    delay_t worst_left = 0;
+     std::vector<std::tuple<IdString, IdString, delay_t>> band;
+     if (verdict_rule && warn_mode) {
+         hold_model_hook.verdict_guard = [](const CellInfo *, IdString) {
+@@ -1781,6 +2082,8 @@ void XilinxImpl::fixup_hold()
+                                               [](const std::tuple<IdString, IdString, delay_t> &x) {
+                                                   return std::get<2>(x) < 0;
+                                               }));
++            if (!bounded.empty())
++                worst_left = std::get<2>(bounded.front());
+             if (warn_mode)
+                 log_warning("Hold-fix: %zu endpoint(s) left below the %d ps guard band by the model (%zu below 0), not "
+                             "failing (-o hold-warn)%s\n",
+@@ -1842,6 +2145,10 @@ void XilinxImpl::fixup_hold()
+         for (auto &c : cls)
+             log_info("Hold-fix left:   %5d  %s\n", c.second, c.first.c_str());
+     }
++
++
++    size_t below0_left = 0;
++    delay_t worst_below0 = 0;
+ 
+ 
+ 
+@@ -1867,6 +2174,14 @@ void XilinxImpl::fixup_hold()
+                     break;
+                 }
+         }
++        for (auto &x : lefts) {
++            const delay_t sl = std::get<2>(x);
++            if (sl >= 0 || sl <= -hold_unmodelled / 2)
++                continue;
++            if (below0_left == 0 || sl < worst_below0)
++                worst_below0 = sl;
++            below0_left++;
++        }
+         auto reason_of = [&](IdString cell, IdString port) {
+             const std::string ek = cell.str(ctx) + "/" + hold_pin_key(port.str(ctx));
+             std::string raw = "not taken in a pass (flagged after the last one, or only by the final analysis)";
+@@ -1961,15 +2276,37 @@ void XilinxImpl::fixup_hold()
+                 << "\t" << blk << "\t" << blk_s << "\t" << blk_dom << "\t" << nsinks << "\n";
+         }
+     }
++    std::string fb_summary;
++    if (undo_fallback) {
++        for (auto &e : fb_events)
++            fb_summary += "; " + e + " (hold-undo fallback)";
++        if (fb_bisect_rounds_total > 0)
++            fb_summary += stringf("; hold-undo bisect: %d round(s), %d fix(es) taken back in all", fb_bisect_rounds_total,
++                                  fb_taken_total);
++    }
+     log_info("Hold-fix summary: %.1f s, %d detour(s), %d buffer(s), %zu flag(s) left below the guard band (%zu below "
+-             "0), %zu unbounded, %zu counted as violations%s%s%s\n",
+-             fix_seconds(), total_detours, total_buffers, sum_flags, sum_below0, sum_unbounded, left,
++             "0%s), %zu unbounded, %zu counted as violations%s%s%s%s\n",
++             fix_seconds(), total_detours, total_buffers, sum_flags, sum_below0,
++             sum_below0 > 0 ? stringf(", the worst %d ps", int(worst_left)).c_str() : "", sum_unbounded, left,
+              budget_used_up ? "; budget used up" : "",
+              undone_pass >= 0 ? stringf("; pass %d undone (setup)", undone_pass).c_str() : "",
+              targets_taken_out > 0
+                      ? stringf("; %d fix(es) taken out by target in %d rerun(s)", targets_taken_out, target_undo_rounds).c_str()
+-                     : "");
+-    log_info("Hold-fix verdict: %zu hold violation(s) remain.\n", left);
++                     : "",
++             fb_summary.c_str());
++
++
++    if (below0_left > 0)
++        log_info("Hold-fix verdict: %zu hold violation(s) counted; %zu endpoint(s) left below 0 hold slack (the worst "
++                 "%d ps)%s.\n",
++                 left, below0_left, int(worst_below0),
++                 warn_mode && left == 0
++                         ? stringf(", reported as warnings, not failing (%s)",
++                                   args.options.count("hold-warn") ? "-o hold-warn" : "the budget is used up")
++                                   .c_str()
++                         : "");
++    else
++        log_info("Hold-fix verdict: %zu hold violation(s) remain.\n", left);
+ 
+ 
+     if (left > 0) {
+diff --git a/himbaechel/uarch/xilinx/xilinx.cc b/himbaechel/uarch/xilinx/xilinx.cc
+index 53108008..f3e8995a 100644
+--- a/himbaechel/uarch/xilinx/xilinx.cc
++++ b/himbaechel/uarch/xilinx/xilinx.cc
+@@ -108,6 +108,12 @@ po::options_description XilinxImpl::getUArchOptions()
+     specific.add_options()("hold-fix-budget", po::value<std::string>(),
+                            "S: with -o hold-fix, start no pass and place no buffer once S seconds of the fix are used "
+                            "up; the flags left are then warnings (0 = no budget)");
++    specific.add_options()("hold-undo-fallback", po::value<std::string>()->implicit_value(""),
++                           "[PS]: with -o hold-model -o hold-fix, a pass the setup rule would undo whole (none of its "
++                           "fixes on the path that lost) is kept when its loss is within PS (default the larger of 50 ps "
++                           "and 0.5 % of the clock's achieved period at the start of the fix; a clock that met its "
++                           "constraint gets none), else half of its fixes, the nearest to that path first, are taken "
++                           "back until it is");
+     specific.add_options()("hold-warn", "with -o hold-model -o hold-fix: what the model leaves below the guard band after "
+                            "the fix is a warning (count and the five worst); hold never fails the run");
+     specific.add_options()("hold-strict", "with -o hold-model -o hold-fix: the build fails on every endpoint left below the "

@@ -1,0 +1,142 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Finn Freas <finn.freas@gmail.com>
+Date: Mon, 7 Dec 2026 14:13:06 -0500
+Subject: [PATCH] xilinx: hold fix: opt-in -o hold-shared-pin (sinks of one net
+ on one physical pin take one detour per pass, sized for the largest deficit;
+ the setup guard uses the least setup slack on that pin)
+
+---
+ himbaechel/uarch/xilinx/hold_fix.cc | 82 ++++++++++++++++++++++++++++-
+ himbaechel/uarch/xilinx/xilinx.cc   |  5 ++
+ 2 files changed, 85 insertions(+), 2 deletions(-)
+
+diff --git a/himbaechel/uarch/xilinx/hold_fix.cc b/himbaechel/uarch/xilinx/hold_fix.cc
+index 314fbf1c..13f31a4d 100644
+--- a/himbaechel/uarch/xilinx/hold_fix.cc
++++ b/himbaechel/uarch/xilinx/hold_fix.cc
+@@ -1014,6 +1014,8 @@ void XilinxImpl::fixup_hold()
+ 
+     const bool undo_fallback = args.options.count("hold-undo-fallback") != 0;
+     const bool hold_we_group = args.options.count("hold-we-group") != 0;
++
++    const bool shared_pin = args.options.count("hold-shared-pin") != 0;
+     double undo_tol_fixed = -1;
+     if (undo_fallback) {
+         std::string v = args.options["hold-undo-fallback"].as<std::string>();
+@@ -1218,7 +1220,21 @@ void XilinxImpl::fixup_hold()
+                     const bool inside_one_site = ctx->getNetinfoRouteDelay(ctx->nets.at(seg.net).get(), pr) <= 40;
+                     if (inside_one_site)
+                         continue;
+-                    const delay_t s = delay_t(sta->get_setup_slack(CellPortKey(seg.to.first, seg.to.second)));
++                    delay_t s = delay_t(sta->get_setup_slack(CellPortKey(seg.to.first, seg.to.second)));
++                    if (shared_pin) {
++                        NetInfo *sn = ctx->nets.at(seg.net).get();
++                        const WireId sw = ctx->getNetinfoSinkWire(sn, pr, 0);
++                        if (sw != WireId())
++                            for (auto &u : sn->users) {
++                                if (u.cell == nullptr || ctx->getNetinfoSinkWire(sn, u, 0) != sw)
++                                    continue;
++
++
++                                const float us = sta->get_setup_slack(CellPortKey(u.cell->name, u.port));
++                                if (us > -1.0e9f && us < 1.0e9f)
++                                    s = std::min(s, delay_t(us));
++                            }
++                    }
+                     if (s > best) {
+                         best = s;
+                         last_routing = &seg;
+@@ -1294,7 +1310,58 @@ void XilinxImpl::fixup_hold()
+             IdString net, buf;
+         };
+         std::vector<Act> acted;
+-        for (const auto &t : targets) {
++
++
++        struct PinFix
++        {
++            delay_t extra = 0, extra_max = std::numeric_limits<delay_t>::max();
++            bool done = false, lutram = false;
++            DetourResult r = DetourResult::NONE;
++            std::string why;
++        };
++        dict<std::pair<IdString, WireId>, PinFix> pin_fix;
++        auto pin_of = [&](const Target &t) {
++            std::pair<IdString, WireId> k{t.net, WireId()};
++            if (!ctx->nets.count(t.net) || !ctx->cells.count(t.sink_cell))
++                return k;
++            PortRef pr;
++            pr.cell = ctx->cells.at(t.sink_cell).get();
++            pr.port = t.sink_port;
++            k.second = ctx->getNetinfoSinkWire(ctx->nets.at(t.net).get(), pr, 0);
++            return k;
++        };
++        if (shared_pin && model)
++            for (const auto &t : targets) {
++                const auto k = pin_of(t);
++                if (k.second == WireId())
++                    continue;
++                auto &pf = pin_fix[k];
++                pf.extra = std::max(pf.extra, t.extra);
++                pf.extra_max = std::min(pf.extra_max, t.extra_max);
++            }
++        for (const auto &t0 : targets) {
++            Target t = t0;
++            std::pair<IdString, WireId> tpin{IdString(), WireId()};
++            if (shared_pin && model) {
++                tpin = pin_of(t0);
++                auto it = pin_fix.find(tpin);
++                if (it != pin_fix.end()) {
++                    const PinFix &pf = it->second;
++                    const std::string k0 = t0.sink_cell.str(ctx) + "/" + hold_pin_key(t0.sink_port.str(ctx));
++                    if (pf.done) {
++
++                        why_tgt[k0] = pf.why;
++                        if (pf.r != DetourResult::NONE)
++                            acted.push_back({k0, t0.net, IdString()});
++                        if (pf.r == DetourResult::GUARD || (pf.r == DetourResult::ZERO && pf.lutram))
++                            continue;
++                        ft.push_back(t0);
++                        continue;
++                    }
++                    t.extra = pf.extra;
++                    t.extra_max = pf.extra_max;
++                }
++            }
+             if (over_budget()) {
+                 budget_used_up = true;
+                 break;
+@@ -1367,6 +1434,17 @@ void XilinxImpl::fixup_hold()
+                                 partner_failed = true;
+                         }
+                     }
++                    if (shared_pin && pin_fix.count(tpin)) {
++                        PinFix &pf = pin_fix.at(tpin);
++                        pf.done = true;
++                        pf.r = partner_failed ? DetourResult::NONE : r;
++                        pf.lutram = sink->type == id_SLICE_LUTX && sink->getPort(id_CLK) != nullptr;
++                        pf.why = partner_failed ? std::string("RAMB36 half detoured, the other half not (went on to a buffer)")
++                                 : r == DetourResult::GUARD ? std::string("detour to the guard made (short again after re-timing)")
++                                 : r == DetourResult::ZERO  ? std::string("detour kept short of the guard (zero level)")
++                                                            : "detour: " + (dwhy.empty() ? std::string("none kept") : dwhy);
++                        pf.why += " (one detour for the shared pin)";
++                    }
+                     if (partner_failed) {
+                         why_tgt[tkey] = "RAMB36 half detoured, the other half not (went on to a buffer)";
+                         ft.push_back(t);
+diff --git a/himbaechel/uarch/xilinx/xilinx.cc b/himbaechel/uarch/xilinx/xilinx.cc
+index 9692f3de..d760162d 100644
+--- a/himbaechel/uarch/xilinx/xilinx.cc
++++ b/himbaechel/uarch/xilinx/xilinx.cc
+@@ -135,6 +135,11 @@ po::options_description XilinxImpl::getUArchOptions()
+     specific.add_options()("hold-we-group",
+                            "with -o hold-fix: a buffer on a block RAM write-enable pin takes every write-enable pin of "
+                            "that RAM port on the same net (a narrow port has one logical WE bit on all its WE pins)");
++    specific.add_options()("hold-shared-pin",
++                           "with -o hold-model -o hold-fix: sinks of one net that end on one physical pin (the write "
++                           "address pins of the LUT-RAMs of one slice) take one detour per pass, sized for the largest "
++                           "deficit among them, and its setup guard uses the least setup slack of every sink on that pin "
++                           "(off: each sink takes its own detour, the later ones on top of the earlier)");
+     specific.add_options()("lut-a6-perm","with a chipdb that has the A6 LUT permutation pips: let the router put "
+                            "an input of a LUT that sits alone on the 6LUT on the A6 pin (off: those pips are unused)");
+     specific.add_options()("carry-di-bypass", po::value<std::string>()->implicit_value(""),
