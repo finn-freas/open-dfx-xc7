@@ -1,0 +1,1719 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Finn Freas <215077526+finn-freas@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 06:01:51 -0500
+Subject: [PATCH] router2: opt-in timing-driven negotiation rounds
+ (--router2-opt tdNeg=N) and joint LUT pin + route rounds (--router2-opt
+ pinRoute=ROUNDS) after the first legal routing, with a shared deterministic
+ work budget
+
+Both passes are off unless their key is given (no ofx key); every other key below is read only when tdNeg or
+pinRoute is given, so a build without them creates no new settings. Without the keys placement, routing and FASM
+are those of 0065.
+
+tdNeg=N: up to N rounds after the main loop. A round rips the connections whose setup slack is within tdNegWindow
+of the worst (at most tdNegMax), routes them again by the negotiated router with their routed criticality (a ripped
+connection may branch off its net's tree at the tree's delay, tdNegSeed), for at most tdNegIters iterations, and
+judges the legal result by one critical re-route round over the tdNegPolish worst sinks and the timer; the best
+routing seen is kept (keep-best), and the pass stops after tdNegStall rounds without a better worst slack or at its
+budget. Keys: tdNegWindow (0.4 ns), tdNegMax (1500), tdNegIters (30), tdNegSeed (1), tdNegReset (1), tdNegStall (2),
+tdNegKeep (0.005 ns), tdNegTns (0), tdNegProtect (0), tdNegHist (1), tdNegChase (15), tdNegPolish (100),
+tdNegBudget (60 iterations).
+
+pinRoute=ROUNDS: each round takes the LUT sites with an input in the critical band of the routed timing, rips up
+their rippable inputs and routes them again site by site in criticality order through the LUT permutation pips, so
+pin and route are chosen together (a shortest-delay search per critical input, kept only when faster); a round is
+kept when the worst slack goes up, or ties and TNS goes up (without pinRouteHold also: the router's own count of
+sinks below 0 hold does not go up), else restored, and the next round takes half as many sinks. pinRouteHold=PS (off unless given): with the hold model, a LUT site is put back when an input whose route got
+faster would end below PS of hold slack by the model's minimum route delay (Context::hold_route_min, set by the
+hold model). The pass has no other hold protection; the hold fix after routing handles what it leaves. Keys:
+pinRouteWindow (1.0 ns), pinRouteFrac (0.10), pinRouteMax (3000), pinRouteIters (30), pinRouteKeep, pinRouteTie,
+pinRouteTns, pinRouteWhole, pinRouteFresh, pinRouteHalve, pinRouteEvery, pinRouteSearch, pinRouteMinGain,
+pinRouteSiteCheck, pinRoutePops (300000), pinRouteBudget (0), pinRouteMargin (4 tiles), pinRouteHold (-1 = off).
+
+Work budget (no clock): route_arc counts its queue pops. After the main loop the two passes share
+postWork x (main loop pops + main loop iterations x postIterK x arcs) + postFloor pops; tdNeg is charged its route
+and polish pops and a per-iteration charge and stops at its share (postShare, 0.5, when pinRoute also runs), each
+polish capped at a quarter of that share; pinRoute gets the rest and at least (1 - postShare). tdNeg's final timing
+is reused by pinRoute. Order: main loop, tdNeg, pinRoute, then the existing post-route passes.
+
+Measured setting: -o hold-undo-fallback=0 --router2-opt postWork=1.2 --router2-opt postIterK=0.8
+--router2-opt postFloor=450000 --router2-opt pinRouteHold=20 --router2-opt tdNeg=6 --router2-opt pinRoute=12.
+---
+ common/kernel/context.h               |    7 +
+ common/kernel/timing.cc               |   19 +
+ common/kernel/timing.h                |    4 +
+ common/route/router2.cc               | 1426 ++++++++++++++++++++++++-
+ common/route/router2.h                |   45 +
+ himbaechel/uarch/xilinx/hold_model.cc |    1 +
+ himbaechel/uarch/xilinx/xilinx.cc     |    7 +
+ 7 files changed, 1506 insertions(+), 3 deletions(-)
+
+diff --git a/common/kernel/context.h b/common/kernel/context.h
+index 66dc118a..d23b4779 100644
+--- a/common/kernel/context.h
++++ b/common/kernel/context.h
+@@ -46,6 +46,13 @@ struct Context : Arch, DeterministicRNG
+ 
+ 
+     dict<IdString, std::vector<std::tuple<WireId, PipId, PlaceStrength>>> crit_branch_before;
++
++    std::function<int(PipId)> lut_perm_pip;
++
++    int pin_route_runs = 0;
++
++
++    std::function<delay_t(const NetInfo *, const PortRef &, delay_t)> hold_route_min;
+     bool force = false;
+ 
+     // Should we disable printing of the location of nets in the critical path?
+diff --git a/common/kernel/timing.cc b/common/kernel/timing.cc
+index 86726482..1db4216d 100644
+--- a/common/kernel/timing.cc
++++ b/common/kernel/timing.cc
+@@ -1244,6 +1244,25 @@ std::vector<CellPortKey> TimingAnalyser::get_worst_eps(domain_id_t domain_pair,
+     return worst_eps;
+ }
+ 
++double TimingAnalyser::get_total_negative_slack() const
++{
++    double tns = 0;
++    pool<CellPortKey> seen;
++    for (const auto &d : domains)
++        for (const auto &ep : d.endpoints) {
++            if (seen.count(ep.first))
++                continue;
++            seen.insert(ep.first);
++            auto fnd = ports.find(ep.first);
++            if (fnd == ports.end())
++                continue;
++            const delay_t s = fnd->second.worst_setup_slack;
++            if (s < 0)
++                tns += double(s);
++        }
++    return tns;
++}
++
+ std::vector<PortRef> TimingAnalyser::walk_crit_path(domain_id_t domain_pair, CellPortKey endpoint, bool longest_path)
+ {
+     const auto &dp = domain_pairs.at(domain_pair);
+diff --git a/common/kernel/timing.h b/common/kernel/timing.h
+index a65437f3..6a6a7b16 100644
+--- a/common/kernel/timing.h
++++ b/common/kernel/timing.h
+@@ -138,6 +138,10 @@ struct TimingAnalyser
+         return slack;
+     }
+ 
++    float get_hold_slack(CellPortKey port) const { return ports.at(port).worst_hold_slack; }
++
++    double get_total_negative_slack() const;
++
+     dict<std::pair<IdString, IdString>, delay_t> get_clock_delays() const { return clock_delays; }
+ 
+     TimingResult &get_timing_result() { return result; }
+diff --git a/common/route/router2.cc b/common/route/router2.cc
+index 9d5221f0..1426fccc 100644
+--- a/common/route/router2.cc
++++ b/common/route/router2.cc
+@@ -29,6 +29,7 @@
+ #include "router2.h"
+ 
+ #include <algorithm>
++#include <atomic>
+ #include <boost/container/flat_map.hpp>
+ #include <chrono>
+ #include <deque>
+@@ -76,6 +77,13 @@ struct Router2
+ 
+ 
+         bool keep_out_exempt = false;
++
++
++        bool td_rip = false;
++
++        bool td_prot = false;
++
++        bool td_sel = false;
+     };
+ 
+     // As we allow overlap at first; the nextpnr bind functions can't be used
+@@ -689,6 +697,8 @@ struct Router2
+         float base_cost = cfg.get_base_cost(ctx, wire, pip, crit_weight);
+         int overuse = wd.curr_cong;
+         float hist_cost = 1.0f + crit_weight * (wd.hist_cong_cost - 1.0f);
++        if (cfg.td_neg > 0 && cfg.td_neg_hist < 1.0f && nd.arcs.at(user.idx()).at(phys_pin).td_sel)
++            hist_cost = 1.0f + cfg.td_neg_hist * crit_weight * (wd.hist_cong_cost - 1.0f);
+         float bias_cost = 0;
+         float resource_hist_cost = 0.0f;
+         float resource_present_cost = 0.0f;
+@@ -746,6 +756,50 @@ struct Router2
+         return (ctx->getDelayNS(est_delay) / (1 + source_uses * crit_weight)) + cfg.ipin_cost_adder;
+     }
+ 
++
++    float td_tree_delay_ns(const PerNetData &nd, WireId wire)
++    {
++        delay_t d = 0;
++        WireId cursor = wire;
++        for (int hops = 0; cursor != nd.src_wire && hops < 10000; hops++) {
++            auto fnd = nd.wires.find(cursor);
++            if (fnd == nd.wires.end() || fnd->second.first == PipId())
++                break;
++            d += ctx->getPipDelay(fnd->second.first).maxDelay() + ctx->getWireDelay(cursor).maxDelay() +
++                 ctx->getDelayEpsilon();
++            cursor = ctx->getPipSrcWire(fnd->second.first);
++        }
++        return ctx->getDelayNS(d);
++    }
++
++
++    dict<int, int> td_prot_use;
++
++
++    bool td_arc_keepable(NetInfo *net, store_index<PortRef> usr, size_t phys_pin)
++    {
++        auto &nd = nets.at(net->udata);
++        auto &ad = nd.arcs.at(usr.idx()).at(phys_pin);
++        WireId cursor = ad.sink_wire;
++        while (nd.wires.count(cursor)) {
++            int wi = wire_to_idx.at(cursor);
++            auto &wd = flat_wires.at(wi);
++            if (wd.curr_cong != 1) {
++                auto fnd = td_prot_use.find(wi);
++                if (fnd == td_prot_use.end() || fnd->second > 1)
++                    return false;
++            }
++            auto &uh = nd.wires.at(cursor).first;
++            if (uh == PipId())
++                break;
++            auto resource_key = ctx->getResourceKeyForPip(uh);
++            if (resource_key != GroupId() && resource_data(resource_key).value_count.size() > 1)
++                return false;
++            cursor = ctx->getPipSrcWire(uh);
++        }
++        return cursor == nd.src_wire;
++    }
++
+     bool check_arc_routing(NetInfo *net, store_index<PortRef> usr, size_t phys_pin)
+     {
+         auto &nd = nets.at(net->udata);
+@@ -1236,7 +1290,7 @@ struct Router2
+         //     0. starting within a small range of existing routing
+         //     1. expanding from all routing
+         int mode = 0;
+-        if (net->users.entries() < 4 || nd.wires.empty() || (crit > 0.95))
++        if (net->users.entries() < 4 || nd.wires.empty() || (crit > 0.95) || ad.td_rip)
+             mode = 1;
+ 
+         // This records the point where forwards and backwards routing met
+@@ -1264,10 +1318,14 @@ struct Router2
+                 WireScore base_score;
+                 base_score.delay = 0;
+                 base_score.cost = 0;
++                if (ad.td_rip && cfg.td_neg_seed && wire != fwd_root) {
++                    base_score.delay = td_tree_delay_ns(nd, wire);
++                    base_score.cost = base_score.delay;
++                }
+                 int wire_idx = wire_to_idx.at(wire);
+                 base_score.togo_cost = get_togo_cost(net, i, wire_idx, bwd_root, false, crit_weight);
+                 t.fwd_queue.push(QueuedWire(wire_idx, base_score));
+-                set_visited_fwd(t, wire_idx, PipId(), 0.0);
++                set_visited_fwd(t, wire_idx, PipId(), base_score.delay);
+             };
+             auto &dst_data = flat_wires.at(bwd_root_idx);
+             // Look for nearby existing routing
+@@ -1462,6 +1520,7 @@ struct Router2
+             if (midpoint_wire != -1)
+                 break;
+         }
++        arc_pops.fetch_add(explored, std::memory_order_relaxed);
+         ArcRouteResult result = ARC_SUCCESS;
+         if (midpoint_wire != -1) {
+             ROUTE_LOG_DBG("   Routed (explored %d wires): ", explored);
+@@ -1607,7 +1666,10 @@ struct Router2
+ 
+ 
+ 
+-                const bool arc_is_routed_already = !failed_slack && check_arc_routing(net, usr.index, j);
++                const bool arc_is_routed_already =
++                        !failed_slack && !ad.at(j).td_rip &&
++                        (check_arc_routing(net, usr.index, j) ||
++                         (ad.at(j).td_prot && ad.at(j).routed && td_arc_keepable(net, usr.index, j)));
+                 const bool arc_route_must_move = arc_is_routed_already &&
+                                                  arc_route_breaks_region(net, usr.index, j) &&
+                                                  !arc_route_is_locked(net, usr.index, j);
+@@ -1672,6 +1734,9 @@ struct Router2
+                 }
+             }
+         }
++        if (cfg.td_neg > 0)
++            for (auto a : t.route_arcs)
++                nd.arcs.at(a.first.idx()).at(a.second).td_rip = false;
+         if (cfg.perf_profile) {
+             auto rend = std::chrono::high_resolution_clock::now();
+             nets.at(net->udata).total_route_us +=
+@@ -3817,6 +3882,1247 @@ struct Router2
+                  cr_search_s);
+     }
+ 
++
++
++
++
++
++
++    std::vector<int> cp_owner;
++    std::vector<float> cp_wslack;
++    std::vector<int> cp_marked;
++    int64_t cp_pops = 0;
++
++    std::atomic<int64_t> arc_pops{0};
++    int64_t main_pops = 0;
++    int main_iters = 0;
++    float main_secs = 0;
++
++
++    int64_t post_budget = -1, post_used = 0, iter_charge = 0, main_arcs = 0;
++
++    bool timing_fresh = false;
++
++    int64_t cp_pops_cap = 2000000;
++
++    bool cp_box_on = false;
++    BoundingBox cp_box;
++    int cp_budget_hits = 0;
++
++    int cp_search_back = 1024;
++
++    void cp_bind(PerNetData &nd, store_index<PortRef> usr, const std::vector<CrHop> &path)
++    {
++        const int n = int(&nd - &nets.at(0));
++        for (auto it = path.rbegin(); it != path.rend(); ++it) {
++            bind_pip_internal(nd, usr, it->wire, it->pip);
++            cp_owner.at(it->wire) = n;
++            cp_marked.push_back(it->wire);
++        }
++        nd.arcs.at(usr.idx()).at(0).routed = true;
++    }
++
++
++
++
++
++    bool cp_search(NetInfo *net, store_index<PortRef> usr, delay_t limit, float floor, std::vector<CrHop> &path,
++                   delay_t &delay)
++    {
++        auto &nd = nets.at(net->udata);
++        auto &ad = nd.arcs.at(usr.idx()).at(0);
++        const int src_idx = wire_to_idx.at(nd.src_wire), dst_idx = wire_to_idx.at(ad.sink_wire);
++        if (cr_epoch.size() != flat_wires.size()) {
++            cr_epoch.assign(flat_wires.size(), 0);
++            cr_delay.assign(flat_wires.size(), 0);
++            cr_pip.assign(flat_wires.size(), PipId());
++        }
++        if (cr_hepoch.size() != flat_wires.size()) {
++            cr_hepoch.assign(flat_wires.size(), 0);
++            cr_hset.assign(flat_wires.size(), 0);
++            cr_hval.assign(flat_wires.size(), 0);
++        }
++        ++cr_now;
++        typedef std::pair<int64_t, int> QE;
++        int64_t back_floor = 0;
++        const bool back = cp_search_back > 0;
++        if (back) {
++            const int64_t unreachable = int64_t(1) << 50;
++            std::priority_queue<QE, std::vector<QE>, std::greater<QE>> bq;
++            cr_hepoch.at(dst_idx) = cr_now;
++            cr_hval.at(dst_idx) = 0;
++            bq.push(QE(0, dst_idx));
++            int settled = 0;
++            back_floor = unreachable;
++            while (!bq.empty()) {
++                QE t = bq.top();
++                if (cr_hset.at(t.second) == cr_now || t.first > cr_hval.at(t.second)) {
++                    bq.pop();
++                    continue;
++                }
++                if (settled >= cp_search_back) {
++                    back_floor = t.first;
++                    break;
++                }
++                bq.pop();
++                cr_hset.at(t.second) = cr_now;
++                ++settled;
++                ++cp_pops;
++                WireId uw = flat_wires.at(t.second).w;
++                const int64_t through = t.first + ctx->getWireDelay(uw).maxDelay();
++                for (PipId up : ctx->getPipsUphill(uw)) {
++                    const int vi = wire_to_idx.at(ctx->getPipSrcWire(up));
++                    const int64_t nv = through + std::max<delay_t>(0, cr_pip_delay(up));
++                    if (cr_hepoch.at(vi) == cr_now && cr_hval.at(vi) <= nv)
++                        continue;
++                    cr_hepoch.at(vi) = cr_now;
++                    cr_hval.at(vi) = nv;
++                    bq.push(QE(nv, vi));
++                }
++            }
++        }
++        auto lower_bound = [&](int idx) -> int64_t {
++            if (!back)
++                return 0;
++            return cr_hset.at(idx) == cr_now ? cr_hval.at(idx) : back_floor;
++        };
++        int forbidden_exit = 0;
++        if (cfg.crit_reroute_no_split && ctx->crit_reroute_exit_class) {
++            const int used = cr_exits(nd);
++            if (used == 1)
++                forbidden_exit = 2;
++            else if (used == 2)
++                forbidden_exit = 1;
++        }
++        std::priority_queue<QE, std::vector<QE>, std::greater<QE>> queue;
++        cr_epoch.at(src_idx) = cr_now;
++        cr_delay.at(src_idx) = ctx->getWireDelay(nd.src_wire).maxDelay();
++        cr_pip.at(src_idx) = PipId();
++        queue.push(QE(cr_delay.at(src_idx) + lower_bound(src_idx), src_idx));
++        bool found = false;
++        int64_t pops = 0;
++        while (!queue.empty()) {
++            QE top = queue.top();
++            queue.pop();
++            const int w = top.second;
++            if (top.first > cr_delay.at(w) + lower_bound(w))
++                continue;
++            if (w == dst_idx) {
++                found = true;
++                break;
++            }
++            ++cp_pops;
++            if (cp_pops_cap > 0 && ++pops > cp_pops_cap) {
++                ++cp_budget_hits;
++                break;
++            }
++            for (PipId dh : ctx->getPipsDownhill(flat_wires.at(w).w)) {
++                if (forbidden_exit != 0 && flat_wires.at(w).w.tile == nd.src_wire.tile &&
++                    ctx->crit_reroute_exit_class(dh) == forbidden_exit)
++                    continue;
++                WireId next = ctx->getPipDstWire(dh);
++                delay_t key = delay_t(cr_delay.at(w)) + cr_pip_delay(dh) + ctx->getWireDelay(next).maxDelay();
++                const int next_idx = wire_to_idx.at(next);
++                if (cp_box_on && (flat_wires.at(next_idx).x < cp_box.x0 || flat_wires.at(next_idx).x > cp_box.x1 ||
++                                 flat_wires.at(next_idx).y < cp_box.y0 || flat_wires.at(next_idx).y > cp_box.y1))
++                    continue;
++                const int64_t bound = lower_bound(next_idx);
++                if (key + bound >= limit)
++                    continue;
++                if (cr_epoch.at(next_idx) == cr_now && cr_delay.at(next_idx) <= key)
++                    continue;
++                if (!ctx->checkPipAvailForNet(dh, net))
++                    continue;
++                auto &nwd = flat_wires.at(next_idx);
++                if (nwd.unavailable)
++                    continue;
++                if (nwd.reserved_net != -1 && nwd.reserved_net != net->udata)
++                    continue;
++                if (!hop_allowed_for_arc(ad, dh, nwd))
++                    continue;
++                auto own = nd.wires.find(next);
++                bool foreign = false;
++                if (own != nd.wires.end()) {
++                    if (own->second.first != dh) {
++                        const bool own_sinks_may_move =
++                                nwd.curr_cong == 1 && next != nd.src_wire && cp_wslack.at(next_idx) >= floor;
++                        if (!own_sinks_may_move)
++                            continue;
++                        foreign = true;
++                    }
++                } else if (nwd.curr_cong > 0) {
++                    const bool held_by_a_less_critical_net = nwd.curr_cong == 1 && cp_owner.at(next_idx) >= 0 &&
++                                                             cp_wslack.at(next_idx) >= floor;
++                    if (!held_by_a_less_critical_net)
++                        continue;
++                    foreign = true;
++                }
++                auto resource_key = ctx->getResourceKeyForPip(dh);
++                if (resource_key != GroupId()) {
++                    int value = ctx->getResourceValueForPip(dh);
++                    auto mine = nd.resources.find(resource_key);
++                    if (mine != nd.resources.end() && mine->second.value != value)
++                        continue;
++                    bool held_with_another_value = false;
++                    for (auto &vc : resource_data(resource_key).value_count)
++                        if (vc.first != value && vc.second > 0)
++                            held_with_another_value = true;
++                    if (held_with_another_value)
++                        continue;
++                }
++                if (foreign) {
++                    key += ctx->getDelayEpsilon();
++                    if (key + bound >= limit || (cr_epoch.at(next_idx) == cr_now && cr_delay.at(next_idx) <= key))
++                        continue;
++                }
++                cr_epoch.at(next_idx) = cr_now;
++                cr_delay.at(next_idx) = key;
++                cr_pip.at(next_idx) = dh;
++                queue.push(QE(key + bound, next_idx));
++            }
++        }
++        if (!found)
++            return false;
++        path.clear();
++        delay = ctx->getWireDelay(nd.src_wire).maxDelay();
++        int cursor = dst_idx;
++        while (cursor != src_idx) {
++            PipId pip = cr_pip.at(cursor);
++            path.push_back(CrHop{cursor, pip});
++            delay += cr_pip_delay(pip) + ctx->getWireDelay(flat_wires.at(cursor).w).maxDelay();
++            cursor = wire_to_idx.at(ctx->getPipSrcWire(pip));
++        }
++        return true;
++    }
++
++
++
++
++
++
++
++
++
++
++
++
++
++
++
++    struct PrArc
++    {
++        int net;
++        store_index<PortRef> usr;
++        int group;
++        int allowed;
++        int logical;
++        bool eligible;
++    };
++
++    bool path_is_free(const PerNetData &nd, const std::vector<CrHop> &path) const
++    {
++        if (path.empty())
++            return false;
++        for (auto &h : path) {
++            const auto &fw = flat_wires.at(h.wire);
++            auto own = nd.wires.find(fw.w);
++            if (own != nd.wires.end() ? own->second.first != h.pip : fw.curr_cong > 0)
++                return false;
++        }
++        return true;
++    }
++
++    void set_cp_box(const PerNetData &nd, store_index<PortRef> usr)
++    {
++        cp_box_on = cfg.pin_route_margin >= 0;
++        if (!cp_box_on)
++            return;
++        const auto &sw = flat_wires.at(wire_to_idx.at(nd.arcs.at(usr.idx()).at(0).sink_wire));
++        const auto &rw = flat_wires.at(wire_to_idx.at(nd.src_wire));
++        cp_box.x0 = std::min(sw.x, rw.x) - cfg.pin_route_margin;
++        cp_box.y0 = std::min(sw.y, rw.y) - cfg.pin_route_margin;
++        cp_box.x1 = std::max(sw.x, rw.x) + cfg.pin_route_margin;
++        cp_box.y1 = std::max(sw.y, rw.y) + cfg.pin_route_margin;
++    }
++
++    int pr_bound_pin(const PerNetData &nd, WireId sink) const
++    {
++        auto it = nd.wires.find(sink);
++        if (it == nd.wires.end() || it->second.first == PipId())
++            return -1;
++        const int c = ctx->lut_perm_pip(it->second.first);
++        return c < 0 ? -1 : ((c >> 4) & 0xF);
++    }
++
++    void pin_route(ThreadContext &)
++    {
++        if (cfg.pin_route <= 0 || !timing_driven || !ctx->lut_perm_pip)
++            return;
++        if (ctx->pin_route_runs++ > 0 && !cfg.pin_route_every)
++            return;
++        update_congestion();
++        if (overused_wires > 0 || overused_resources > 0) {
++            log_info("Pin route: skipped, the routing has %d overused wires\n", overused_wires);
++            failed_nets.clear();
++            return;
++        }
++        failed_nets.clear();
++        ThreadContext st;
++        st.rng.rngseed(ctx->rngstate * 0x9E3779B97F4A7C15ULL + 1);
++        st.bb = BoundingBox(0, 0, std::numeric_limits<int>::max(), std::numeric_limits<int>::max());
++        auto t0 = std::chrono::high_resolution_clock::now();
++
++
++
++        std::function<delay_t(const NetInfo *, const PortRef &, delay_t)> rmin;
++        if (cfg.pin_route_hold >= 0)
++            rmin = hold_model_hook.route_min ? hold_model_hook.route_min : ctx->hold_route_min;
++        const bool hg = bool(rmin);
++        const float hold_floor = hg ? float(cfg.pin_route_hold) : 0.0f;
++        if (cfg.pin_route_hold >= 0 && !hg)
++            log_info("Pin route: no hold model, the hold guard is off\n");
++        auto min_delay_of = [&](const NetInfo *ni, const PortRef &pr, delay_t d) -> delay_t {
++            int nclk = 0;
++            if (ctx->getPortTimingClass(pr.cell, pr.port, nclk) == TMG_CLOCK_INPUT)
++                return d;
++            return std::min(d, rmin(ni, pr, d));
++        };
++
++        const int64_t pr_a0 = arc_pops.load(), pr_c0 = cp_pops;
++        int64_t pr_charges = 0;
++        auto pr_used_now = [&]() { return (arc_pops.load() - pr_a0) + (cp_pops - pr_c0) + pr_charges * iter_charge; };
++
++
++        const int64_t pr_cap =
++                post_budget < 0 ? -1
++                                : std::max<int64_t>(std::max<int64_t>(0, post_budget - post_used),
++                                                    cfg.td_neg > 0 ? int64_t((1.0 - cfg.post_share) * double(post_budget))
++                                                                   : 0);
++        auto set_all_delays = [&]() {
++            ++pr_charges;
++            for (size_t n = 0; n < nets_by_udata.size(); n++) {
++                NetInfo *ni = nets_by_udata.at(n);
++                if (ni == nullptr)
++                    continue;
++                auto &nd = nets.at(n);
++                for (auto usr : ni->users.enumerate()) {
++                    delay_t arc_delay = 0;
++                    for (int j = 0; j < int(nd.arcs.at(usr.index.idx()).size()); j++)
++                        arc_delay = std::max(arc_delay, cr_route_delay(int(n), usr.index, j));
++                    if (hg)
++                        tmg.set_route_delay(CellPortKey(usr.value),
++                                            DelayPair(min_delay_of(ni, usr.value, arc_delay), arc_delay));
++                    else
++                        tmg.set_route_delay(CellPortKey(usr.value), DelayPair(arc_delay));
++                }
++            }
++        };
++        int timed = 0;
++        auto measure = [&](float &wns, double &tns, int &hold_neg) {
++            wns = std::numeric_limits<float>::max();
++            hold_neg = 0;
++            timed = 0;
++            for (auto ni : nets_by_udata) {
++                if (ni == nullptr)
++                    continue;
++                for (auto usr : ni->users.enumerate()) {
++                    CellPortKey key(usr.value);
++                    const float s = tmg.get_setup_slack(key);
++                    if (s < 1.0e8f) {
++                        wns = std::min(wns, s);
++                        ++timed;
++                    }
++                    const float h = tmg.get_hold_slack(key);
++                    if (h < hold_floor && h > -1.0e8f)
++                        ++hold_neg;
++                }
++            }
++            tns = tmg.get_total_negative_slack();
++        };
++        if (timing_fresh && !hg) {
++
++            timing_fresh = false;
++        } else {
++            set_all_delays();
++            tmg.run(false);
++        }
++        float wns_cur;
++        double tns_cur;
++        int hold_cur;
++        measure(wns_cur, tns_cur, hold_cur);
++        if (wns_cur >= 1.0e8f)
++            return;
++        const float wns_start = wns_cur;
++        const double tns_start = tns_cur;
++        const int hold_start = hold_cur;
++        auto all_snap = snapshot_all();
++        const int arch_fail_before = arch_fail;
++        unbind_arch_routing();
++
++
++        std::vector<PrArc> arcs;
++        std::vector<std::vector<int>> group_arcs;
++        dict<std::pair<int, int>, int> group_of;
++        int by_allowed[8] = {0, 0, 0, 0, 0, 0, 0, 0};
++        int fixed_a6 = 0, n_eligible = 0;
++        int64_t pin_delay_sum[6] = {0, 0, 0, 0, 0, 0};
++        int pin_delay_n[6] = {0, 0, 0, 0, 0, 0};
++        for (size_t n = 0; n < nets_by_udata.size(); n++) {
++            NetInfo *ni = nets_by_udata.at(n);
++            if (ni == nullptr || ni->driver.cell == nullptr)
++                continue;
++            auto &nd = nets.at(n);
++            const bool net_ok = !is_dedi_const_net(ni) && ni->constant_value == IdString() &&
++                                nd.src_wire != WireId() && !driven_by_clock_resource(ni);
++            dict<WireId, int> sink_uses;
++            for (auto usr : ni->users.enumerate())
++                for (auto &ad : nd.arcs.at(usr.index.idx()))
++                    ++sink_uses[ad.sink_wire];
++            for (auto usr : ni->users.enumerate()) {
++                const auto &uarcs = nd.arcs.at(usr.index.idx());
++                if (uarcs.size() != 1 || uarcs.at(0).sink_wire == WireId())
++                    continue;
++                const WireId sw = uarcs.at(0).sink_wire;
++                int allowed = 0, lut = -1, logical = -1;
++                for (PipId up : ctx->getPipsUphill(sw)) {
++                    const int c = ctx->lut_perm_pip(up);
++                    if (c < 0)
++                        continue;
++                    lut = (c >> 8) & 0xF;
++                    logical = c & 0xF;
++                    if (!ctx->checkPipAvailForNet(up, ni))
++                        continue;
++                    ++allowed;
++                    const int phys = (c >> 4) & 0xF;
++                    if (phys < 6) {
++                        pin_delay_sum[phys] += ctx->getPipDelay(up).maxDelay();
++                        ++pin_delay_n[phys];
++                    }
++                }
++                if (lut < 0)
++                    continue;
++                const auto key = std::make_pair(int(sw.tile), lut);
++                auto fg = group_of.find(key);
++                int g;
++                if (fg == group_of.end()) {
++                    g = int(group_arcs.size());
++                    group_of[key] = g;
++                    group_arcs.emplace_back();
++                } else {
++                    g = fg->second;
++                }
++                const bool eligible = net_ok && allowed >= 2 && cr_arc_is_eligible(ni, nd, usr.index) &&
++                                      sink_uses.at(sw) == 1;
++                group_arcs.at(g).push_back(int(arcs.size()));
++                arcs.push_back(PrArc{int(n), usr.index, g, allowed, logical, eligible});
++                ++by_allowed[std::min(allowed, 7)];
++                if (allowed == 1 && logical == 5)
++                    ++fixed_a6;
++                if (eligible)
++                    ++n_eligible;
++            }
++        }
++        std::vector<int> start_pin(arcs.size(), -1);
++        for (size_t a = 0; a < arcs.size(); a++)
++            start_pin.at(a) = pr_bound_pin(nets.at(arcs.at(a).net),
++                                           nets.at(arcs.at(a).net).arcs.at(arcs.at(a).usr.idx()).at(0).sink_wire);
++        log_info("Pin route: %d rounds, window %.3f ns, worst %.1f %% of the timed sinks (at most %d), %s inputs, %d "
++                 "negotiation iterations; worst slack %.3f ns, TNS %.3f ns, %d sinks below 0 hold\n",
++                 cfg.pin_route, cfg.pin_route_window, 100.0 * cfg.pin_route_frac, cfg.pin_route_max,
++                 cfg.pin_route_whole ? "all" : "critical", cfg.pin_route_iters, wns_cur / 1000.0, tns_cur / 1000.0,
++                 hold_cur);
++        log_info("    pinRoute: %d LUT input arcs on %d LUT sites, %d rippable; pins the arch allows: 0: %d, 1: %d "
++                 "(of them logical A6 of a 6-input LUT: %d), 2-4: %d, 5: %d, 6: %d\n",
++                 int(arcs.size()), int(group_arcs.size()), n_eligible, by_allowed[0], by_allowed[1], fixed_a6,
++                 by_allowed[2] + by_allowed[3] + by_allowed[4], by_allowed[5], by_allowed[6] + by_allowed[7]);
++        log_info("    pinRoute: mean permutation pip delay by physical pin A1..A6 (ps): %.0f %.0f %.0f %.0f %.0f %.0f\n",
++                 pin_delay_n[0] ? double(pin_delay_sum[0]) / pin_delay_n[0] : -1.0,
++                 pin_delay_n[1] ? double(pin_delay_sum[1]) / pin_delay_n[1] : -1.0,
++                 pin_delay_n[2] ? double(pin_delay_sum[2]) / pin_delay_n[2] : -1.0,
++                 pin_delay_n[3] ? double(pin_delay_sum[3]) / pin_delay_n[3] : -1.0,
++                 pin_delay_n[4] ? double(pin_delay_sum[4]) / pin_delay_n[4] : -1.0,
++                 pin_delay_n[5] ? double(pin_delay_sum[5]) / pin_delay_n[5] : -1.0);
++
++        const double saved_cong_weight = curr_cong_weight;
++        const delay_t min_gain = std::max<delay_t>(0, delay_t(cfg.pin_route_min_gain * 1000.0f));
++        const float no_foreign = std::numeric_limits<float>::infinity();
++        if (cp_owner.size() != flat_wires.size()) {
++            cp_owner.assign(flat_wires.size(), -1);
++            cp_wslack.assign(flat_wires.size(), std::numeric_limits<float>::lowest());
++        }
++        std::vector<char> site_done(group_arcs.size(), 0);
++        cp_pops_cap = cfg.pin_route_pops;
++        const int64_t pops_at_start = cp_pops;
++        bool budget_hit = false;
++        const int full_cap = std::min<int>(cfg.pin_route_max, int(std::ceil(cfg.pin_route_frac * timed)));
++        int take_cap = full_cap;
++        int kept_rounds = 0;
++        for (int round = 1; round <= cfg.pin_route && take_cap > 0; round++) {
++            if (pr_cap >= 0 && pr_used_now() >= pr_cap) {
++                budget_hit = true;
++                break;
++            }
++            auto rt0 = std::chrono::high_resolution_clock::now();
++            const float window_top = wns_cur + cfg.pin_route_window * 1000.0f;
++            std::vector<std::pair<float, int>> cands;
++            for (size_t a = 0; a < arcs.size(); a++) {
++                const auto &pa = arcs.at(a);
++                if (!pa.eligible || !nets.at(pa.net).arcs.at(pa.usr.idx()).at(0).routed)
++                    continue;
++                const float s = tmg.get_setup_slack(CellPortKey(nets_by_udata.at(pa.net)->users.at(pa.usr)));
++                if (s < window_top && s < 1.0e8f)
++                    cands.emplace_back(s, int(a));
++            }
++            std::stable_sort(cands.begin(), cands.end(),
++                             [](const std::pair<float, int> &x, const std::pair<float, int> &y) {
++                                 return x.first < y.first;
++                             });
++            const int take = std::min<int>(take_cap, int(cands.size()));
++            if (take <= 0)
++                break;
++            std::vector<int> groups;
++            pool<int> group_seen, cand_taken;
++            for (int k = 0; k < take; k++) {
++                cand_taken.insert(cands.at(k).second);
++                const int g = arcs.at(cands.at(k).second).group;
++                if (group_seen.insert(g).second && !site_done.at(g))
++                    groups.push_back(g);
++            }
++            if (groups.empty())
++                break;
++            dict<int, NetRouteSnapshot> snap;
++            auto keep_copy = [&](int id) {
++                if (!snap.count(id))
++                    snap[id] = snapshot_net(nets_by_udata.at(id));
++            };
++            if (cfg.pin_route_fresh)
++                curr_cong_weight = cfg.init_curr_cong_weight;
++            int ripped = 0, route_errors = 0, searched = 0, faster = 0, renegotiated = 0, displaced = 0,
++                sites_undone = 0, sites_hold = 0;
++            int64_t gain_sum = 0;
++            for (int g : groups) {
++                if ((cfg.pin_route_budget > 0 && cp_pops - pops_at_start >= cfg.pin_route_budget) ||
++                    (pr_cap >= 0 && pr_used_now() >= pr_cap)) {
++                    budget_hit = true;
++                    break;
++                }
++                std::vector<std::pair<float, int>> members;
++                for (int a : group_arcs.at(g)) {
++                    const auto &pa = arcs.at(a);
++                    if (!pa.eligible || !nets.at(pa.net).arcs.at(pa.usr.idx()).at(0).routed)
++                        continue;
++                    if (!cfg.pin_route_whole && !cand_taken.count(a))
++                        continue;
++                    members.emplace_back(
++                            tmg.get_setup_slack(CellPortKey(nets_by_udata.at(pa.net)->users.at(pa.usr))), a);
++                }
++                std::stable_sort(members.begin(), members.end(),
++                                 [](const std::pair<float, int> &x, const std::pair<float, int> &y) {
++                                     return x.first < y.first;
++                                 });
++                std::vector<std::vector<CrHop>> old_paths;
++                std::vector<delay_t> old_delays;
++                for (auto &m : members) {
++                    const auto &pa = arcs.at(m.second);
++                    auto &pnd = nets.at(pa.net);
++                    old_paths.push_back(cr_arc_path(pnd, pnd.arcs.at(pa.usr.idx()).at(0)));
++                    old_delays.push_back(cr_route_delay(pa.net, pa.usr, 0));
++                }
++                for (auto &m : members) {
++                    const auto &pa = arcs.at(m.second);
++                    keep_copy(pa.net);
++                    ripup_arc(nets_by_udata.at(pa.net), pa.usr, 0);
++                    ++ripped;
++                }
++                bool site_negotiated = false, site_failed = false;
++                int site_faster = 0;
++                int64_t site_gain = 0;
++                for (size_t k = 0; k < members.size(); k++) {
++                    const auto &pa = arcs.at(members.at(k).second);
++                    NetInfo *pni = nets_by_udata.at(pa.net);
++                    auto &pnd = nets.at(pa.net);
++                    if (pnd.arcs.at(pa.usr.idx()).at(0).routed)
++                        continue;
++                    const auto &old_path = old_paths.at(k);
++                    if (cfg.pin_route_search && members.at(k).first < window_top && !old_path.empty()) {
++
++
++                        std::vector<CrHop> new_path;
++                        delay_t new_delay = old_delays.at(k);
++                        ctx->crit_reroute_no_thru = !cfg.crit_reroute_thru;
++                        set_cp_box(pnd, pa.usr);
++                        const bool better =
++                                cp_search(pni, pa.usr, old_delays.at(k) - min_gain, no_foreign, new_path, new_delay);
++                        ctx->crit_reroute_no_thru = false;
++                        ++searched;
++                        if (better) {
++                            cp_bind(pnd, pa.usr, new_path);
++                            ++site_faster;
++                            site_gain += old_delays.at(k) - new_delay;
++                            continue;
++                        }
++                    }
++                    if (cfg.pin_route_search && path_is_free(pnd, old_path)) {
++                        cp_bind(pnd, pa.usr, old_path);
++                        continue;
++                    }
++                    if (cfg.pin_route_search && !old_path.empty()) {
++
++                        std::vector<CrHop> new_path;
++                        delay_t new_delay = 0;
++                        ctx->crit_reroute_no_thru = !cfg.crit_reroute_thru;
++                        const delay_t dlimit =
++                                cfg.pin_route_site_check
++                                        ? old_delays.at(k) + delay_t(members.at(k).first - members.front().first)
++                                        : std::numeric_limits<delay_t>::max() / 4;
++                        set_cp_box(pnd, pa.usr);
++                        const bool found = dlimit > 0 && cp_search(pni, pa.usr, dlimit, no_foreign, new_path, new_delay);
++                        ctx->crit_reroute_no_thru = false;
++                        ++searched;
++                        if (found) {
++                            cp_bind(pnd, pa.usr, new_path);
++                            ++displaced;
++                            continue;
++                        }
++                        if (cfg.pin_route_site_check) {
++                            site_failed = true;
++                            break;
++                        }
++                    }
++                    ++renegotiated;
++                    site_negotiated = true;
++                    try {
++                        route_net(st, pni, false);
++                    } catch (log_execution_error_exception &) {
++                        reset_wires(st);
++                        ++route_errors;
++                    }
++                }
++                if (cfg.pin_route_search && cfg.pin_route_site_check && !site_negotiated) {
++
++
++                    float worst_old = std::numeric_limits<float>::max(), worst_new = worst_old;
++                    for (size_t k = 0; k < members.size() && !site_failed; k++) {
++                        const auto &pa = arcs.at(members.at(k).second);
++                        const delay_t now_delay = cr_route_delay(pa.net, pa.usr, 0);
++                        worst_old = std::min(worst_old, members.at(k).first);
++                        worst_new = std::min(worst_new, members.at(k).first - float(now_delay - old_delays.at(k)));
++                    }
++                    bool hold_bad = false;
++                    for (size_t k = 0; hg && k < members.size() && !site_failed && !hold_bad; k++) {
++                        const auto &pa = arcs.at(members.at(k).second);
++                        const delay_t now_delay = cr_route_delay(pa.net, pa.usr, 0);
++                        if (now_delay >= old_delays.at(k))
++                            continue;
++                        const NetInfo *mni = nets_by_udata.at(pa.net);
++                        const PortRef &mpr = mni->users.at(pa.usr);
++                        const delay_t lost = min_delay_of(mni, mpr, old_delays.at(k)) - min_delay_of(mni, mpr, now_delay);
++                        const float h = tmg.get_hold_slack(CellPortKey(mpr));
++                        if (lost > 0 && h < 1.0e8f && h - float(lost) < hold_floor)
++                            hold_bad = true;
++                    }
++                    if (hold_bad && !(worst_new < worst_old + float(min_gain) + 0.5f))
++                        ++sites_hold;
++                    if (site_failed || hold_bad || worst_new < worst_old + float(min_gain) + 0.5f) {
++                        for (size_t k = 0; k < members.size(); k++) {
++                            const auto &pa = arcs.at(members.at(k).second);
++                            ripup_arc(nets_by_udata.at(pa.net), pa.usr, 0);
++                        }
++                        for (size_t k = 0; k < members.size(); k++) {
++                            const auto &pa = arcs.at(members.at(k).second);
++                            auto &pnd = nets.at(pa.net);
++                            if (path_is_free(pnd, old_paths.at(k)))
++                                cp_bind(pnd, pa.usr, old_paths.at(k));
++                        }
++                        ++sites_undone;
++                        site_done.at(g) = 1;
++                        continue;
++                    }
++                }
++                if (site_faster == 0)
++                    site_done.at(g) = 1;
++                faster += site_faster;
++                gain_sum += site_gain;
++            }
++            auto rt1 = std::chrono::high_resolution_clock::now();
++            ++pr_charges;
++
++
++            update_congestion();
++            bool legal = false;
++            int iters = 0;
++            const char *why = "";
++            pool<int> todo;
++            for (auto &kv : snap)
++                todo.insert(kv.first);
++            pool<int> queued;
++            while (iters < cfg.pin_route_iters) {
++                std::vector<int> q;
++                for (int qn : todo) {
++                    auto &qd = nets.at(qn);
++                    const auto &qs = snap.at(qn);
++                    bool open = false;
++                    for (size_t u = 0; u < qd.arcs.size() && !open; u++)
++                        for (size_t j = 0; j < qd.arcs.at(u).size(); j++)
++                            if (qs.arcs.at(u).at(j).first && !qd.arcs.at(u).at(j).routed && !qd.wires.count(qd.arcs.at(u).at(j).sink_wire))
++                                open = true;
++                    if (open)
++                        q.push_back(qn);
++                }
++                const bool any_open = !q.empty();
++                for (int fn : failed_nets) {
++                    NetInfo *fi = nets_by_udata.at(fn);
++                    if (fi != nullptr && !is_dedi_const_net(fi) && !driven_by_clock_resource(fi))
++                        q.push_back(fn);
++                }
++                if (!any_open && overused_wires == 0 && overused_resources == 0) {
++                    legal = true;
++                    break;
++                }
++                ++iters;
++                ++pr_charges;
++                std::sort(q.begin(), q.end());
++                q.erase(std::unique(q.begin(), q.end()), q.end());
++                for (int qn : q) {
++                    keep_copy(qn);
++                    queued.insert(qn);
++                    try {
++                        route_net(st, nets_by_udata.at(qn), false);
++                    } catch (log_execution_error_exception &) {
++                        reset_wires(st);
++                        ++route_errors;
++                    }
++                }
++                for (int qn : queued)
++                    todo.insert(qn);
++                update_congestion();
++                if (curr_cong_weight < 1e9)
++                    curr_cong_weight += cfg.curr_cong_mult;
++            }
++            if (!legal) {
++                bool any_open = false;
++                for (int qn : todo) {
++                    auto &qd = nets.at(qn);
++                    const auto &qs = snap.at(qn);
++                    for (size_t u = 0; u < qd.arcs.size(); u++)
++                        for (size_t j = 0; j < qd.arcs.at(u).size(); j++)
++                            if (qs.arcs.at(u).at(j).first && !qd.arcs.at(u).at(j).routed && !qd.wires.count(qd.arcs.at(u).at(j).sink_wire))
++                                any_open = true;
++                }
++                legal = !any_open && overused_wires == 0 && overused_resources == 0;
++                if (!legal) {
++                    why = "not legal after the negotiation";
++                    int shown = 0;
++                    for (int fn : failed_nets) {
++                        if (shown >= 3)
++                            break;
++                        NetInfo *fi = nets_by_udata.at(fn);
++                        for (auto &w : nets.at(fn).wires) {
++                            if (wire_data(w.first).curr_cong <= 1)
++                                continue;
++                            log_info("    pinRoute: overused %s (x%d) by net %s%s\n", ctx->nameOfWire(w.first),
++                                     wire_data(w.first).curr_cong, ctx->nameOf(fi),
++                                     (is_dedi_const_net(fi) || driven_by_clock_resource(fi)) ? " (not re-routed)"
++                                                                                             : "");
++                            ++shown;
++                            break;
++                        }
++                    }
++                }
++            }
++            if (legal) {
++                failed_nets.clear();
++                const bool was_verbose = ctx->verbose;
++                ctx->verbose = true;
++                const bool bound = bind_and_check_all() && failed_nets.empty();
++                ctx->verbose = was_verbose;
++                if (!bound)
++                    for (int fn : failed_nets)
++                        log_info("    pinRoute: arch refused net %s\n", ctx->nameOf(nets_by_udata.at(fn)));
++                failed_nets.clear();
++                arch_fail = arch_fail_before;
++                unbind_arch_routing();
++                if (!bound) {
++                    legal = false;
++                    why = "the arch would not bind it";
++                }
++            }
++            float wns_new = wns_cur;
++            double tns_new = tns_cur;
++            int hold_new = hold_cur;
++            bool keep = false;
++            if (legal) {
++                set_all_delays();
++                tmg.run(false);
++                measure(wns_new, tns_new, hold_new);
++                const bool wns_better = wns_new >= wns_cur + cfg.pin_route_keep * 1000.0f;
++                const bool wns_tie = std::abs(wns_new - wns_cur) <= cfg.pin_route_tie * 1000.0f;
++                const bool tns_better = tns_cur < 0 && (tns_new - tns_cur) >= cfg.pin_route_tns * std::abs(tns_cur);
++
++
++                keep = (wns_better || (wns_tie && tns_better)) && (hg || hold_new <= hold_cur);
++                if (!keep)
++                    why = hold_new > hold_cur ? "more sinks below 0 hold" : "no timing gain";
++            }
++            int moved = 0;
++            for (int g : groups)
++                for (int a : group_arcs.at(g)) {
++                    const auto &pa = arcs.at(a);
++                    const auto &pnd = nets.at(pa.net);
++                    const auto it = snap.find(pa.net);
++                    if (it == snap.end())
++                        continue;
++                    const WireId sw = pnd.arcs.at(pa.usr.idx()).at(0).sink_wire;
++                    auto old = it->second.wires.find(sw);
++                    const int before = (old == it->second.wires.end() || old->second.first == PipId())
++                                               ? -1
++                                               : ((ctx->lut_perm_pip(old->second.first) >> 4) & 0xF);
++                    if (before != pr_bound_pin(pnd, sw))
++                        ++moved;
++                }
++            if (!keep) {
++                restore_all(snap);
++                update_congestion();
++                failed_nets.clear();
++                set_all_delays();
++                tmg.run(false);
++            }
++            auto rt2 = std::chrono::high_resolution_clock::now();
++            log_info("    pinRoute round %d: %d sinks of %d in the window on %d LUT sites, %d inputs ripped (%d searched, %d "
++                     "faster by %.3f ns in all, %d displaced re-searched, %d by the negotiated router, %d sites put back, %d for hold), "
++                     "%d on another pin, %d nets re-routed by "
++                     "%d negotiation iterations, %d route errors; worst slack %.3f -> %.3f ns, TNS %.3f -> %.3f ns, "
++                     "hold<0 sinks %d -> %d; %s%s%s; site routing %.2fs, rest %.2fs\n",
++                     round, take, int(cands.size()), int(groups.size()), ripped, searched, faster,
++                     ctx->getDelayNS(gain_sum), displaced, renegotiated, sites_undone, sites_hold, moved, int(snap.size()), iters, route_errors, wns_cur / 1000.0, wns_new / 1000.0, tns_cur / 1000.0, tns_new / 1000.0, hold_cur,
++                     hold_new, keep ? "KEPT" : "RESTORED", keep ? "" : ": ", why,
++                     std::chrono::duration<float>(rt1 - rt0).count(), std::chrono::duration<float>(rt2 - rt1).count());
++            if (keep) {
++                ++kept_rounds;
++                wns_cur = wns_new;
++                tns_cur = tns_new;
++                hold_cur = hold_new;
++                take_cap = std::min(full_cap, std::max(take_cap, 2 * take));
++            } else {
++                if (!cfg.pin_route_halve)
++                    break;
++                take_cap = take / 2;
++            }
++            if (budget_hit)
++                break;
++        }
++        curr_cong_weight = saved_cong_weight;
++        cp_pops_cap = 2000000;
++        cp_box_on = false;
++        post_used += pr_used_now();
++        if (pr_cap >= 0)
++            log_info("    pinRoute: work %lld of %lld%s\n", (long long)pr_used_now(), (long long)pr_cap,
++                     budget_hit ? " (budget reached)" : "");
++        failed_nets.clear();
++        const bool refused = !bind_and_check_all() || !failed_nets.empty();
++        if (refused) {
++            log_info("    pinRoute: the arch would not bind the result, restoring the routing from before the pass\n");
++            restore_all(all_snap);
++            failed_nets.clear();
++            arch_fail = arch_fail_before;
++            unbind_arch_routing();
++            if (!bind_and_check_all())
++                log_error("Internal error: the routing from before the pin route pass no longer binds.\n");
++            kept_rounds = 0;
++            wns_cur = wns_start;
++            tns_cur = tns_start;
++            hold_cur = hold_start;
++        }
++        int changed = 0, changed_eligible = 0;
++        for (size_t a = 0; a < arcs.size(); a++) {
++            const auto &pa = arcs.at(a);
++            const auto &pnd = nets.at(pa.net);
++            if (pr_bound_pin(pnd, pnd.arcs.at(pa.usr.idx()).at(0).sink_wire) != start_pin.at(a)) {
++                ++changed;
++                if (pa.eligible)
++                    ++changed_eligible;
++            }
++        }
++        auto t1 = std::chrono::high_resolution_clock::now();
++        log_info("    pinRoute: %d rounds kept, worst slack %.3f -> %.3f ns, TNS %.3f -> %.3f ns, hold<0 sinks %d -> %d; "
++                 "%d of %d LUT input arcs (%d of %d rippable) on another physical pin; search %lld pops%s; %.2fs\n",
++                 kept_rounds, wns_start / 1000.0, wns_cur / 1000.0, tns_start / 1000.0, tns_cur / 1000.0, hold_start,
++                 hold_cur, changed, int(arcs.size()), changed_eligible, n_eligible,
++                 (long long)(cp_pops - pops_at_start), budget_hit ? " (work budget reached)" : "", std::chrono::duration<float>(t1 - t0).count());
++    }
++
++
++
++
++
++
++
++
++    float td_eval(float *tns_out = nullptr)
++    {
++        for (size_t n = 0; n < nets_by_udata.size(); n++) {
++            NetInfo *ni = nets_by_udata.at(n);
++            if (ni == nullptr)
++                continue;
++            auto &nd = nets.at(n);
++            for (auto usr : ni->users.enumerate()) {
++                delay_t arc_delay = 0;
++                for (int j = 0; j < int(nd.arcs.at(usr.index.idx()).size()); j++)
++                    arc_delay = std::max(arc_delay, cr_route_delay(int(n), usr.index, j));
++                tmg.set_route_delay(CellPortKey(usr.value), DelayPair(arc_delay));
++            }
++        }
++        tmg.run(false);
++        float wns = std::numeric_limits<float>::max();
++        double tns = 0;
++        for (auto ni : nets_by_udata) {
++            if (ni == nullptr)
++                continue;
++            for (auto usr : ni->users.enumerate()) {
++                float s = tmg.get_setup_slack(CellPortKey(usr.value));
++                if (s >= 1.0e8f)
++                    continue;
++                wns = std::min(wns, s);
++                if (s < 0)
++                    tns += s;
++            }
++        }
++        if (tns_out)
++            *tns_out = float(tns);
++        return wns;
++    }
++
++
++
++
++
++    int64_t td_polish(int64_t pop_cap = -1)
++    {
++        if (cfg.td_neg_polish <= 0 || cfg.crit_reroute_rounds <= 0)
++            return 0;
++        const int rounds = cfg.crit_reroute_rounds, mx = cfg.crit_reroute_max;
++        const int64_t bud = cfg.crit_reroute_budget;
++        cfg.crit_reroute_rounds = 1;
++        cfg.crit_reroute_max = cfg.td_neg_polish;
++        if (pop_cap >= 0)
++            cfg.crit_reroute_budget = std::min<int64_t>(bud < 0 ? pop_cap : bud, std::max<int64_t>(1, pop_cap));
++        ThreadContext pst;
++        crit_reroute(pst);
++        cfg.crit_reroute_rounds = rounds;
++        cfg.crit_reroute_max = mx;
++        cfg.crit_reroute_budget = bud;
++        return cr_pops;
++    }
++
++    void td_negotiate()
++    {
++        if (cfg.td_neg <= 0 || !timing_driven)
++            return;
++        int arcs_total = 0, arcs_pre = 0;
++        for (auto ni : nets_by_udata) {
++            if (ni == nullptr)
++                continue;
++            for (auto &arcs : nets.at(ni->udata).arcs)
++                for (auto &ad : arcs) {
++                    ++arcs_total;
++                    arcs_pre += ad.pre_routed ? 1 : 0;
++                }
++        }
++        if (arcs_pre * 2 > arcs_total) {
++            log_info("Timing-driven negotiation: skipped, %d of %d arcs were routed before this run\n", arcs_pre,
++                     arcs_total);
++            return;
++        }
++        auto t0 = std::chrono::high_resolution_clock::now();
++        const int arch_fail_before = arch_fail;
++
++
++        const int64_t td_a0 = arc_pops.load();
++        int64_t td_charges = 0, td_polish_pops = 0;
++        auto td_used_now = [&]() {
++            return (arc_pops.load() - td_a0) + td_polish_pops + td_charges * iter_charge;
++        };
++        const int64_t td_cap =
++                post_budget < 0 ? -1
++                                : (cfg.pin_route > 0 ? int64_t(cfg.post_share * double(post_budget)) : post_budget);
++
++        const int64_t polish_cap = td_cap < 0 ? -1 : td_cap / 4;
++        bool td_cap_hit = false;
++        auto td_over = [&]() {
++            if (td_cap >= 0 && td_used_now() >= td_cap)
++                td_cap_hit = true;
++            return td_cap_hit;
++        };
++        float tns0 = 0;
++        td_polish_pops += td_polish(polish_cap);
++        td_charges += 2;
++        float wns0 = td_eval(&tns0);
++        float best_wns = wns0, best_tns = tns0;
++        auto best = snapshot_all();
++        bool current_is_best = true;
++        int stall = 0, rounds_run = 0, kept = 0;
++        log_info("Timing-driven negotiation: %d round(s), window %.3f ns, at most %d connections, %d iterations "
++                 "per round; worst slack %.3f ns, TNS %.1f ns\n",
++                 cfg.td_neg, cfg.td_neg_window, cfg.td_neg_max, cfg.td_neg_iters, wns0 / 1000.0, tns0 / 1000.0);
++        int iters_total = 0;
++        for (int round = 1; round <= cfg.td_neg; round++) {
++            if (cfg.td_neg_budget > 0 && iters_total >= cfg.td_neg_budget)
++                break;
++            if (td_over())
++                break;
++            auto r0 = std::chrono::high_resolution_clock::now();
++            float wns_r = td_eval();
++            ++td_charges;
++            struct TdCand
++            {
++                float slack;
++                int net;
++                store_index<PortRef> usr;
++            };
++            std::vector<TdCand> cands;
++            const float limit = wns_r + cfg.td_neg_window * 1000.0f;
++            for (size_t n = 0; n < nets_by_udata.size(); n++) {
++                NetInfo *ni = nets_by_udata.at(n);
++                if (ni == nullptr || ni->driver.cell == nullptr || is_dedi_const_net(ni))
++                    continue;
++                auto &nd = nets.at(n);
++                if (nd.src_wire == WireId() || driven_by_clock_resource(ni))
++                    continue;
++                dict<WireId, int> sink_uses;
++                for (auto usr : ni->users.enumerate())
++                    for (auto &ad : nd.arcs.at(usr.index.idx()))
++                        ++sink_uses[ad.sink_wire];
++                for (auto usr : ni->users.enumerate()) {
++                    if (!cr_arc_is_eligible(ni, nd, usr.index))
++                        continue;
++                    if (sink_uses.at(nd.arcs.at(usr.index.idx()).at(0).sink_wire) != 1)
++                        continue;
++                    if (arc_route_is_locked(ni, usr.index, 0))
++                        continue;
++                    float s = tmg.get_setup_slack(CellPortKey(usr.value));
++                    if (s < 1.0e8f && s <= limit)
++                        cands.push_back(TdCand{s, int(n), usr.index});
++                }
++            }
++            if (cands.empty())
++                break;
++            std::stable_sort(cands.begin(), cands.end(),
++                             [](const TdCand &a, const TdCand &b) { return a.slack < b.slack; });
++            const int take = std::min<int>(cfg.td_neg_max, int(cands.size()));
++            unbind_arch_routing();
++            std::vector<int> queued;
++            pool<int> queued_set;
++            std::vector<delay_t> delay_before(take);
++            for (int k = 0; k < take; k++) {
++                auto &c = cands.at(k);
++                delay_before.at(k) = cr_route_delay(c.net, c.usr, 0);
++                nets.at(c.net).arcs.at(c.usr.idx()).at(0).td_rip = true;
++                nets.at(c.net).arcs.at(c.usr.idx()).at(0).td_sel = true;
++                if (!queued_set.count(c.net)) {
++                    queued_set.insert(c.net);
++                    queued.push_back(c.net);
++                }
++            }
++            route_queue = queued;
++            failed_nets.clear();
++            if (cfg.td_neg_reset)
++                curr_cong_weight = cfg.init_curr_cong_weight;
++            int iter = 0;
++            bool legal = false;
++            while (true) {
++                ++iter;
++                ctx->sorted_shuffle(route_queue);
++                for (auto n : route_queue) {
++                    NetInfo *ni = nets_by_udata.at(n);
++                    auto &net = nets.at(n);
++                    net.max_crit = 0;
++                    for (auto &usr : ni->users)
++                        net.max_crit = std::max(net.max_crit, tmg.get_criticality(CellPortKey(usr)));
++                }
++                std::stable_sort(route_queue.begin(), route_queue.end(),
++                                 [&](int na, int nb) { return nets.at(na).max_crit > nets.at(nb).max_crit; });
++                const int queued_now = int(route_queue.size());
++                td_prot_use.clear();
++                const bool protect_now = iter > 1 && iter <= cfg.td_neg_protect;
++                for (int k = 0; k < take; k++) {
++                    auto &c = cands.at(k);
++                    auto &ad = nets.at(c.net).arcs.at(c.usr.idx()).at(0);
++                    ad.td_prot = protect_now && ad.routed;
++                }
++                if (protect_now) {
++                    for (int n : queued) {
++                        auto &nd = nets.at(n);
++                        pool<int> wires_of_net;
++                        for (auto &arcs : nd.arcs)
++                            for (auto &ad : arcs) {
++                                if (!ad.td_prot)
++                                    continue;
++                                WireId cursor = ad.sink_wire;
++                                while (cursor != nd.src_wire) {
++                                    auto fnd = nd.wires.find(cursor);
++                                    if (fnd == nd.wires.end())
++                                        break;
++                                    wires_of_net.insert(wire_to_idx.at(cursor));
++                                    if (fnd->second.first == PipId())
++                                        break;
++                                    cursor = ctx->getPipSrcWire(fnd->second.first);
++                                }
++                            }
++                        for (int wi : wires_of_net)
++                            ++td_prot_use[wi];
++                    }
++                }
++                do_route();
++                update_route_delays();
++                route_queue.clear();
++                update_congestion();
++                tmg.run(false);
++                ++td_charges;
++
++
++                int chased = 0;
++                if (iter < cfg.td_neg_chase && !td_over()) {
++                    const float target = wns_r - float(ctx->getDelayEpsilon());
++                    for (size_t n = 0; n < nets_by_udata.size(); n++) {
++                        NetInfo *ni = nets_by_udata.at(n);
++                        if (ni == nullptr || ni->driver.cell == nullptr || is_dedi_const_net(ni))
++                            continue;
++                        auto &nd = nets.at(n);
++                        if (nd.src_wire == WireId() || driven_by_clock_resource(ni))
++                            continue;
++                        for (auto usr : ni->users.enumerate()) {
++                            float s = tmg.get_setup_slack(CellPortKey(usr.value));
++                            if (s >= target || s >= 1.0e8f || !cr_arc_is_eligible(ni, nd, usr.index))
++                                continue;
++                            auto &ad = nd.arcs.at(usr.index.idx()).at(0);
++                            if (arc_route_is_locked(ni, usr.index, 0))
++                                continue;
++                            bool shared_sink = false;
++                            for (auto u2 : ni->users.enumerate())
++                                for (auto &a2 : nd.arcs.at(u2.index.idx()))
++                                    shared_sink |= u2.index != usr.index && a2.sink_wire == ad.sink_wire;
++                            if (shared_sink)
++                                continue;
++                            ad.td_rip = true;
++                            ad.td_sel = true;
++                            failed_nets.insert(int(n));
++                            ++chased;
++                        }
++                    }
++                }
++                if (overused_wires == 0 && overused_resources == 0 && chased == 0)
++                    bind_and_check_all();
++                for (auto cn : failed_nets)
++                    route_queue.push_back(cn);
++                if (ctx->verbose || iter == 1 || failed_nets.empty())
++                    log_info("    tdNeg round %d iter=%d nets=%d overused=%d overuse=%d chased=%d archfail=%s\n", round,
++                             iter, queued_now, overused_wires, total_wire_overuse, chased,
++                             overused_wires > 0 ? "NA" : std::to_string(arch_fail).c_str());
++                if (curr_cong_weight < 1e9)
++                    curr_cong_weight += cfg.curr_cong_mult;
++                if (failed_nets.empty()) {
++                    legal = true;
++                    break;
++                }
++                if (iter >= cfg.td_neg_iters)
++                    break;
++            }
++            ++rounds_run;
++            iters_total += iter;
++            td_prot_use.clear();
++            for (auto &nd : nets)
++                for (auto &arcs : nd.arcs)
++                    for (auto &ad : arcs)
++                        ad.td_prot = ad.td_sel = ad.td_rip = false;
++            int faster = 0, slower = 0;
++            int64_t delta_sum = 0;
++            if (legal)
++                for (int k = 0; k < take; k++) {
++                    auto &c = cands.at(k);
++                    if (!nets.at(c.net).arcs.at(c.usr.idx()).at(0).routed)
++                        continue;
++                    delay_t d = cr_route_delay(c.net, c.usr, 0) - delay_before.at(k);
++                    delta_sum += d;
++                    faster += d < 0 ? 1 : 0;
++                    slower += d > 0 ? 1 : 0;
++                }
++            if (legal)
++                log_info("  tdNeg round %d: ripped connections %d faster, %d slower, sum %+.3f ns\n", round, faster,
++                         slower, ctx->getDelayNS(delta_sum));
++            float tns_r = 0;
++            if (legal)
++                td_polish_pops += td_polish(polish_cap);
++            td_charges += legal ? 2 : 0;
++            float wns_new = legal ? td_eval(&tns_r) : -std::numeric_limits<float>::max();
++            auto r1 = std::chrono::high_resolution_clock::now();
++            const bool better = legal && (wns_new > best_wns + cfg.td_neg_keep * 1000.0f ||
++                                          (wns_new > best_wns - 1.0f && tns_r > best_tns + std::abs(best_tns) * 0.01f &&
++                                           cfg.td_neg_tns));
++            log_info("  tdNeg round %d: %d connections of %d nets ripped (slack <= %.3f ns), %d iteration(s), %s; "
++                     "worst slack %.3f -> %.3f ns, TNS %.1f -> %.1f ns; %s (%.2fs)\n",
++                     round, take, int(queued.size()), limit / 1000.0, iter, legal ? "legal" : "NOT legal",
++                     wns_r / 1000.0, legal ? wns_new / 1000.0 : 0.0, best_tns / 1000.0, legal ? tns_r / 1000.0 : 0.0,
++                     better ? "new best" : "not better", std::chrono::duration<float>(r1 - r0).count());
++            if (better) {
++                best = snapshot_all();
++                best_wns = wns_new;
++                best_tns = tns_r;
++                current_is_best = true;
++                stall = 0;
++                ++kept;
++            } else {
++                current_is_best = false;
++                ++stall;
++            }
++            if (!legal) {
++
++                for (auto &nd : nets)
++                    for (auto &arcs : nd.arcs)
++                        for (auto &ad : arcs)
++                            ad.td_rip = false;
++                break;
++            }
++            if (stall >= cfg.td_neg_stall)
++                break;
++        }
++        failed_nets.clear();
++        route_queue.clear();
++        if (!current_is_best) {
++            unbind_arch_routing();
++            int restored = 0;
++            for (auto &kv : best) {
++                auto &nd = nets.at(kv.first);
++                bool same = nd.wires == kv.second.wires;
++                for (size_t u = 0; same && u < nd.arcs.size(); u++)
++                    for (size_t j = 0; same && j < nd.arcs.at(u).size(); j++)
++                        same = nd.arcs.at(u).at(j).routed == kv.second.arcs.at(u).at(j).first &&
++                               nd.arcs.at(u).at(j).pre_routed == kv.second.arcs.at(u).at(j).second;
++                if (same)
++                    continue;
++                restore_net(nets_by_udata.at(kv.first), kv.second);
++                ++restored;
++            }
++            log_info("Timing-driven negotiation: restoring the best routing (%d nets)\n", restored);
++            arch_fail = arch_fail_before;
++            if (!bind_and_check_all() || !failed_nets.empty())
++                log_error("Internal error: the best routing of the timing-driven negotiation no longer binds.\n");
++        }
++        float tns1 = 0;
++        float wns1 = td_eval(&tns1);
++        ++td_charges;
++        timing_fresh = true;
++        auto t1 = std::chrono::high_resolution_clock::now();
++        log_info("Timing-driven negotiation: %d round(s) run, %d better; worst slack %.3f -> %.3f ns, TNS %.1f -> "
++                 "%.1f ns (%.2fs)\n",
++                 rounds_run, kept, wns0 / 1000.0, wns1 / 1000.0, tns0 / 1000.0, tns1 / 1000.0,
++                 std::chrono::duration<float>(t1 - t0).count());
++        const int64_t used = td_used_now();
++        post_used += used;
++        if (td_cap >= 0)
++            log_info("Timing-driven negotiation: work %lld of %lld%s, %d iterations\n", (long long)used,
++                     (long long)td_cap, td_cap_hit ? " (budget reached)" : "", iters_total);
++    }
++
+     void operator()()
+     {
+         log_info("Running router2...\n");
+@@ -3962,9 +5268,46 @@ struct Router2
+                 curr_cong_weight += cfg.curr_cong_mult;
+         } while (!failed_nets.empty());
+ 
++        const bool post_on = cfg.td_neg > 0 || cfg.pin_route > 0;
++        if (post_on) {
++            main_pops = arc_pops.load();
++            main_iters = iter - 1;
++            main_secs = std::chrono::duration<float>(std::chrono::high_resolution_clock::now() - rstart).count();
++            int64_t n_arcs = 0;
++            for (auto &nd : nets)
++                for (auto &arcs : nd.arcs)
++                    n_arcs += int64_t(arcs.size());
++            iter_charge = int64_t(cfg.post_iter_k * float(n_arcs));
++            main_arcs = n_arcs;
++
++            if (cfg.post_work > 0)
++                post_budget = int64_t(cfg.post_work * double(main_pops + int64_t(main_iters) * iter_charge)) +
++                              cfg.post_floor;
++        }
++        float td_secs = 0;
++        {
++            auto p0 = std::chrono::high_resolution_clock::now();
++            td_negotiate();
++            td_secs = std::chrono::duration<float>(std::chrono::high_resolution_clock::now() - p0).count();
++        }
++        const int64_t td_used = post_used;
++
+         // Routing is legal here.  Only now is it meaningful to redistribute:
+         // before this point the router is still negotiating overuse, and
+         // pulling nets out of dense tiles would fight it.
++        float pr_secs = 0;
++        {
++            auto p0 = std::chrono::high_resolution_clock::now();
++            pin_route(st);
++            pr_secs = std::chrono::duration<float>(std::chrono::high_resolution_clock::now() - p0).count();
++        }
++        timing_fresh = false;
++        if (post_on)
++            log_info("post-route work: main %lld pops %d iters %.2fs; %lld arcs, iteration charge %lld; budget %lld; "
++                     "tdNeg %lld %.2fs; pinRoute %lld %.2fs\n",
++                     (long long)main_pops, main_iters, main_secs, (long long)main_arcs, (long long)iter_charge,
++                     (long long)post_budget,
++                     (long long)td_used, td_secs, (long long)(post_used - td_used), pr_secs);
+         smooth_congestion(st);
+         crit_reroute(st);
+         crit_branch(st);
+@@ -4140,6 +5483,83 @@ Router2Cfg::Router2Cfg(Context *ctx)
+ 
+         crit_branch_own = ctx->setting<bool>("router2/critBranchOwn", true);
+     }
++
++
++    bool pin_route_given = false;
++    for (auto &s : ctx->settings)
++        if (s.first.str(ctx) == "router2/pinRoute")
++            pin_route_given = true;
++    if (pin_route_given) {
++        pin_route = ctx->setting<int>("router2/pinRoute", 0);
++        pin_route_window = ctx->setting<float>("router2/pinRouteWindow", 1.0f);
++        pin_route_frac = ctx->setting<float>("router2/pinRouteFrac", 0.10f);
++        pin_route_max = ctx->setting<int>("router2/pinRouteMax", 3000);
++        pin_route_iters = ctx->setting<int>("router2/pinRouteIters", 30);
++        pin_route_keep = ctx->setting<float>("router2/pinRouteKeep", 0.03f);
++        pin_route_tie = ctx->setting<float>("router2/pinRouteTie", 0.01f);
++        pin_route_tns = ctx->setting<float>("router2/pinRouteTns", 0.01f);
++        pin_route_whole = ctx->setting<bool>("router2/pinRouteWhole", true);
++        pin_route_fresh = ctx->setting<bool>("router2/pinRouteFresh", true);
++        pin_route_halve = ctx->setting<bool>("router2/pinRouteHalve", true);
++        pin_route_every = ctx->setting<bool>("router2/pinRouteEvery", false);
++
++
++        pin_route_search = ctx->setting<bool>("router2/pinRouteSearch", true);
++        pin_route_min_gain = ctx->setting<float>("router2/pinRouteMinGain", 0.0f);
++
++
++        pin_route_site_check = ctx->setting<bool>("router2/pinRouteSiteCheck", true);
++
++        pin_route_pops = ctx->setting<int64_t>("router2/pinRoutePops", 300000);
++        pin_route_budget = ctx->setting<int64_t>("router2/pinRouteBudget", 0);
++
++        pin_route_margin = ctx->setting<int>("router2/pinRouteMargin", 4);
++
++        pin_route_hold = ctx->setting<int>("router2/pinRouteHold", -1);
++    }
++
++
++    bool td_neg_given = false;
++    for (auto &s : ctx->settings)
++        if (s.first.str(ctx) == "router2/tdNeg")
++            td_neg_given = true;
++    if (td_neg_given) {
++        td_neg = ctx->setting<int>("router2/tdNeg", 0);
++
++        td_neg_window = ctx->setting<float>("router2/tdNegWindow", 0.4f);
++        td_neg_max = ctx->setting<int>("router2/tdNegMax", 1500);
++
++        td_neg_iters = ctx->setting<int>("router2/tdNegIters", 30);
++
++        td_neg_seed = ctx->setting<bool>("router2/tdNegSeed", true);
++
++        td_neg_reset = ctx->setting<bool>("router2/tdNegReset", true);
++
++        td_neg_stall = ctx->setting<int>("router2/tdNegStall", 2);
++
++        td_neg_keep = ctx->setting<float>("router2/tdNegKeep", 0.005f);
++
++        td_neg_tns = ctx->setting<bool>("router2/tdNegTns", false);
++
++
++        td_neg_protect = ctx->setting<int>("router2/tdNegProtect", 0);
++
++        td_neg_hist = ctx->setting<float>("router2/tdNegHist", 1.0f);
++
++
++        td_neg_chase = ctx->setting<int>("router2/tdNegChase", 15);
++
++        td_neg_polish = ctx->setting<int>("router2/tdNegPolish", 100);
++
++        td_neg_budget = ctx->setting<int>("router2/tdNegBudget", 60);
++    }
++    if (td_neg_given || pin_route_given) {
++
++        post_work = ctx->setting<float>("router2/postWork", 0.0f);
++        post_iter_k = ctx->setting<float>("router2/postIterK", 0.0f);
++        post_share = ctx->setting<float>("router2/postShare", 0.5f);
++        post_floor = ctx->setting<int64_t>("router2/postFloor", 0);
++    }
+     perf_profile = ctx->setting<bool>("router2/perfProfile", false);
+     if (ctx->settings.count(ctx->id("router2/heatmap")))
+         heatmap = ctx->settings.at(ctx->id("router2/heatmap")).as_string();
+diff --git a/common/route/router2.h b/common/route/router2.h
+index f6f6d95b..fa7a89fc 100644
+--- a/common/route/router2.h
++++ b/common/route/router2.h
+@@ -130,6 +130,51 @@ struct Router2Cfg
+     int64_t crit_branch_budget = 20000000;
+     bool crit_branch_own = true;
+ 
++
++    int pin_route = 0;
++    float pin_route_window = 1.0f;
++    float pin_route_frac = 0.10f;
++    int pin_route_max = 3000;
++    int pin_route_iters = 30;
++    float pin_route_keep = 0.03f;
++    float pin_route_tie = 0.01f;
++    float pin_route_tns = 0.01f;
++    bool pin_route_whole = true;
++    bool pin_route_fresh = true;
++    bool pin_route_halve = true;
++    bool pin_route_every = false;
++    bool pin_route_search = true;
++    float pin_route_min_gain = 0.0f;
++    bool pin_route_site_check = true;
++    int64_t pin_route_pops = 300000;
++    int64_t pin_route_budget = 0;
++    int pin_route_margin = 4;
++
++    int pin_route_hold = -1;
++
++
++
++    float post_work = 0.0f;
++    float post_iter_k = 0.0f;
++    float post_share = 0.5f;
++    int64_t post_floor = 0;
++
++
++    int td_neg = 0;
++    float td_neg_window = 0.25f;
++    int td_neg_max = 600;
++    int td_neg_iters = 40;
++    bool td_neg_seed = true;
++    bool td_neg_reset = true;
++    int td_neg_stall = 2;
++    float td_neg_keep = 0.005f;
++    bool td_neg_tns = false;
++    int td_neg_protect = 0;
++    float td_neg_hist = 1.0f;
++    int td_neg_chase = 0;
++    int td_neg_polish = 0;
++    int td_neg_budget = 0;
++
+     // Print additional performance profiling information
+     bool perf_profile = false;
+ 
+diff --git a/himbaechel/uarch/xilinx/hold_model.cc b/himbaechel/uarch/xilinx/hold_model.cc
+index d9c52410..99cfb070 100644
+--- a/himbaechel/uarch/xilinx/hold_model.cc
++++ b/himbaechel/uarch/xilinx/hold_model.cc
+@@ -380,6 +380,7 @@ void XilinxImpl::init_hold_model()
+     }
+     hold_model_on = true;
+     install_hold_model(ctx->args.options.at("hold-model").as<std::string>());
++    ctx->hold_route_min = hold_model_hook.route_min;
+ 
+ 
+ 
+diff --git a/himbaechel/uarch/xilinx/xilinx.cc b/himbaechel/uarch/xilinx/xilinx.cc
+index 21539f9b..9692f3de 100644
+--- a/himbaechel/uarch/xilinx/xilinx.cc
++++ b/himbaechel/uarch/xilinx/xilinx.cc
+@@ -1649,6 +1649,13 @@ void XilinxImpl::preRoute()
+             return 2;
+         return 0;
+     };
++    ctx->lut_perm_pip = [this](PipId pip) -> int {
++        const auto &pd = chip_pip_info(ctx->chip_info, pip);
++        if (pd.flags != PIP_LUT_PERMUTATION)
++            return -1;
++        const auto &ed = *reinterpret_cast<const XlnxPipExtraDataPOD *>(pd.extra_data.get());
++        return int(ed.pip_config) & 0xFFF;
++    };
+     if (!cell_tags_set) {
+         // We loaded a pre-placed design. Need to set tags and update bel-cell map
+         assign_cell_tags();

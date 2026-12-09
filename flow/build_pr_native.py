@@ -173,7 +173,7 @@ def failed_timing(d):
 
 
 TIMING_FAIL = re.compile(r"(?:Warning|ERROR): +((?:Max frequency for|Max delay for) .*\(FAIL at .*|Hold/min time violation.*)")
-HOLD_VERDICT = re.compile(r"Info: Hold-fix verdict: (\d+) hold violation\(s\) remain\.")
+HOLD_VERDICT = re.compile(r"Info: Hold-fix verdict: (\d+) hold violation\(s\) (?:remain\.|counted;)")
 HOLD_LEFT = re.compile(r"(Warning|ERROR): Hold/min time violation: \d+ remain after hold-fix")
 
 

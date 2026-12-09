@@ -1,0 +1,213 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Finn Freas <215077526+finn-freas@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 05:05:24 -0500
+Subject: [PATCH] xilinx: opt-in -o lane-x-o5carry-check (no X-fed flip-flop
+ beside a 5+5 LUT pair whose 5LUT feeds the carry DI) and -o hold-we-group (a
+ hold buffer on a block RAM WE pin takes the whole WE group of that port on
+ the net)
+
+-o lane-x-o5carry-check (off unless given, no ofx key): xc7_logic_tile_valid rejects a slice position whose 6LUT and
+5LUT both have 5 inputs (not memory / SRL) with the 5LUT output on the carry DI of that position (xCY0 = O5), when a
+flip-flop of that position (main FF or 5FF) or of the next position of the same CARRY4 is fed through the X bypass
+pin. Checked on every call, not behind the per-position cache, because the next-position case spans two positions.
+The rule is empirical: the vendor import refused such slices 7 of 7 times and took the same LUT pair without the X
+use 769 of 769 times; the next-position case rests on one observation.
+
+-o hold-we-group (acts only under -o hold-model -o hold-fix; off unless given, no ofx key): when the hold fix moves a
+RAMB18E1 / RAMB36E1 write-enable pin (WEA* or WEBWE*) onto a new hold buffer, every other pin of the same cell and
+family on the same net moves too, so one logical write enable is never split between the buffer and the original
+net. Each such move prints "Hold-fix: <ram>.<pin> buffered with N other pin(s) of its write-enable group". Every undo
+path moves all users of the buffer net back, so the group is undone whole.
+
+Absent options: placement, routing and FASM those of 0064.
+---
+ himbaechel/uarch/xilinx/hold_fix.cc     | 22 +++++++-
+ himbaechel/uarch/xilinx/xilinx.cc       | 12 ++++-
+ himbaechel/uarch/xilinx/xilinx.h        |  5 ++
+ himbaechel/uarch/xilinx/xilinx_place.cc | 71 +++++++++++++++++++++++++
+ 4 files changed, 108 insertions(+), 2 deletions(-)
+
+diff --git a/himbaechel/uarch/xilinx/hold_fix.cc b/himbaechel/uarch/xilinx/hold_fix.cc
+index 84a07894..314fbf1c 100644
+--- a/himbaechel/uarch/xilinx/hold_fix.cc
++++ b/himbaechel/uarch/xilinx/hold_fix.cc
+@@ -1013,6 +1013,7 @@ void XilinxImpl::fixup_hold()
+ 
+ 
+     const bool undo_fallback = args.options.count("hold-undo-fallback") != 0;
++    const bool hold_we_group = args.options.count("hold-we-group") != 0;
+     double undo_tol_fixed = -1;
+     if (undo_fallback) {
+         std::string v = args.options["hold-undo-fallback"].as<std::string>();
+@@ -1445,6 +1446,21 @@ void XilinxImpl::fixup_hold()
+                 continue;
+ 
+             const std::string pin_key = hold_pin_key(t.sink_port.str(ctx));
++
++
++
++
++
++            const std::string sink_port_name = t.sink_port.str(ctx);
++            auto we_family = [](const std::string &p) -> int {
++                if (p.rfind("WEBWE", 0) == 0)
++                    return 2;
++                if (p.rfind("WEA", 0) == 0)
++                    return 1;
++                return 0;
++            };
++            const bool sink_is_bram = sink->type == id_RAMB18E1_RAMB18E1 || sink->type == id_RAMB36E1_RAMB36E1;
++            const int sink_we_family = hold_we_group && sink_is_bram ? we_family(sink_port_name) : 0;
+             std::vector<std::pair<CellInfo *, IdString>> same_pin;
+             for (auto &u : net->users) {
+                 const bool other_sink = !(u.cell == sink && u.port == t.sink_port);
+@@ -1452,9 +1468,13 @@ void XilinxImpl::fixup_hold()
+                     continue;
+                 const bool same_wire = pin_wire != WireId() && ctx->getNetinfoSinkWire(net, u, 0) == pin_wire;
+                 const bool other_half = u.cell == sink && hold_pin_key(u.port.str(ctx)) == pin_key;
+-                if (same_wire || other_half)
++                const bool same_we_group = sink_we_family != 0 && u.cell == sink && we_family(u.port.str(ctx)) == sink_we_family;
++                if (same_wire || other_half || same_we_group)
+                     same_pin.emplace_back(u.cell, u.port);
+             }
++            if (sink_we_family != 0 && !same_pin.empty())
++                log_info("Hold-fix: %s.%s buffered with %d other pin(s) of its write-enable group\n", ctx->nameOf(sink),
++                         sink_port_name.c_str(), int(same_pin.size()));
+             for (auto &sp : same_pin) {
+                 PortRef pr;
+                 pr.cell = sp.first;
+diff --git a/himbaechel/uarch/xilinx/xilinx.cc b/himbaechel/uarch/xilinx/xilinx.cc
+index f3e8995a..21539f9b 100644
+--- a/himbaechel/uarch/xilinx/xilinx.cc
++++ b/himbaechel/uarch/xilinx/xilinx.cc
+@@ -128,7 +128,14 @@ po::options_description XilinxImpl::getUArchOptions()
+                            "(default 0) off the secondary positions of a slice: a critical LUT shares no physical "
+                            "LUT with another cluster (RULES bit 0), is not on the 5LUT (bit 1), a critical flip-flop "
+                            "is not on the x5FF (bit 2); default 7, repair radius 6 tiles");
+-    specific.add_options()("lut-a6-perm", "with a chipdb that has the A6 LUT permutation pips: let the router put "
++    specific.add_options()("lane-x-o5carry-check",
++                           "placement validity: no flip-flop fed through the X pin of a slice position (or of the next "
++                           "position of the same carry) whose 6LUT and 5LUT both use 5 inputs with the 5LUT on the carry "
++                           "DI; such slices were refused by the vendor import");
++    specific.add_options()("hold-we-group",
++                           "with -o hold-fix: a buffer on a block RAM write-enable pin takes every write-enable pin of "
++                           "that RAM port on the same net (a narrow port has one logical WE bit on all its WE pins)");
++    specific.add_options()("lut-a6-perm","with a chipdb that has the A6 LUT permutation pips: let the router put "
+                            "an input of a LUT that sits alone on the 6LUT on the A6 pin (off: those pips are unused)");
+     specific.add_options()("carry-di-bypass", po::value<std::string>()->implicit_value(""),
+                            "feed a carry DI that no LUT of its own position drives through the slice X pin "
+@@ -294,6 +301,9 @@ void XilinxImpl::init(Context *ctx)
+     h.init(ctx);
+     HimbaechelAPI::init(ctx);
+     dsp_cascade_place = ctx->args.options.count("dsp-cascade-place");
++    lane_x_o5carry_check = ctx->args.options.count("lane-x-o5carry-check");
++    for (int i = 0; i < 4; i++)
++        carry_di_ids[i] = ctx->idf("DI%d", i);
+ 
+     // Resolve the repeated-name bel types once (the placer looks buckets up per
+     // cell); everything else buckets as its own type.
+diff --git a/himbaechel/uarch/xilinx/xilinx.h b/himbaechel/uarch/xilinx/xilinx.h
+index 53c87642..94737de7 100644
+--- a/himbaechel/uarch/xilinx/xilinx.h
++++ b/himbaechel/uarch/xilinx/xilinx.h
+@@ -163,6 +163,11 @@ struct XilinxImpl : HimbaechelAPI
+     BelId dsp_cascade_next(BelId bel) const;
+     BelId cascade_next(BelId bel, IdString cascade_out, IdString cascade_in, IdString bel_type) const;
+     bool dsp_cascade_place = false;
++
++    bool lane_x_o5carry_check = false;
++    IdString carry_di_ids[4];
++    bool lane_ff_uses_x(const LogicTileStatus &lts, int i) const;
++    bool lane_x_o5carry_violation(const LogicTileStatus &lts, int i) const;
+ 
+     // Pips
+     // Lazily-built copy of fasm.cc's pseudo-pip table, so is_pip_unavail can
+diff --git a/himbaechel/uarch/xilinx/xilinx_place.cc b/himbaechel/uarch/xilinx/xilinx_place.cc
+index c360df74..e71fef39 100644
+--- a/himbaechel/uarch/xilinx/xilinx_place.cc
++++ b/himbaechel/uarch/xilinx/xilinx_place.cc
+@@ -40,6 +40,65 @@ NEXTPNR_NAMESPACE_BEGIN
+ #define DBG()
+ #endif
+ 
++
++
++
++bool XilinxImpl::lane_ff_uses_x(const LogicTileStatus &lts, int i) const
++{
++    CellInfo *carry4_cell = lts.cells[((i / 4) << 6) | BEL_CARRY4];
++    auto carry4 = get_tags(carry4_cell);
++    CellInfo *l6c = lts.cells[(i << 4) | BEL_6LUT];
++    CellInfo *l5c = lts.cells[(i << 4) | BEL_5LUT];
++    CellInfo *out_fmux_cell = nullptr;
++    if (i == 0 || i == 2 || i == 4 || i == 6)
++        out_fmux_cell = lts.cells[(i << 4) | BEL_F7MUX];
++    if (i == 1 || i == 5)
++        out_fmux_cell = lts.cells[(i - 1) << 4 | BEL_F8MUX];
++    auto ff1 = get_tags(lts.cells[(i << 4) | BEL_FF]);
++    if (ff1 != nullptr && ff1->ff.d != nullptr && ff1->ff.d->driver.cell != nullptr) {
++        auto &drv = ff1->ff.d->driver;
++        const bool own_carry = carry4 != nullptr && drv.cell == carry4_cell &&
++                               (carry4->carry.out_sigs[i % 4] == ff1->ff.d || carry4->carry.cout_sigs[i % 4] == ff1->ff.d);
++        const bool direct = (drv.cell == l6c && drv.port != id_MC31) || drv.cell == l5c ||
++                            (out_fmux_cell != nullptr && drv.cell == out_fmux_cell) || own_carry;
++        if (!direct)
++            return true;
++    }
++    auto ff2 = get_tags(lts.cells[(i << 4) | BEL_FF2]);
++    if (ff2 != nullptr && ff2->ff.d != nullptr && ff2->ff.d->driver.cell != nullptr) {
++        if (ff2->ff.d->driver.cell != l5c)
++            return true;
++    }
++    return false;
++}
++
++bool XilinxImpl::lane_x_o5carry_violation(const LogicTileStatus &lts, int i) const
++{
++    CellInfo *l6c = lts.cells[(i << 4) | BEL_6LUT];
++    CellInfo *l5c = lts.cells[(i << 4) | BEL_5LUT];
++    if (l6c == nullptr || l5c == nullptr)
++        return false;
++    auto l6 = get_tags(l6c);
++    auto l5 = get_tags(l5c);
++    if (l6 == nullptr || l5 == nullptr || l6->lut.is_memory || l6->lut.is_srl || l5->lut.is_memory || l5->lut.is_srl)
++        return false;
++    if (l6->lut.input_count != 5 || l5->lut.input_count != 5)
++        return false;
++    CellInfo *carry4_cell = lts.cells[((i / 4) << 6) | BEL_CARRY4];
++    if (carry4_cell == nullptr || l5->lut.output_count < 1 || l5->lut.output_sigs[0] == nullptr)
++        return false;
++    bool o5_on_carry_di = false;
++    for (auto &usr : l5->lut.output_sigs[0]->users)
++        if (usr.cell == carry4_cell && usr.port == carry_di_ids[i % 4])
++            o5_on_carry_di = true;
++    if (!o5_on_carry_di)
++        return false;
++    if (lane_ff_uses_x(lts, i))
++        return true;
++    const bool next_in_same_carry = (i % 4) != 3;
++    return next_in_same_carry && lane_ff_uses_x(lts, i + 1);
++}
++
+ bool XilinxImpl::xc7_logic_tile_valid(IdString tile_type, const LogicTileStatus &lts) const
+ {
+     bool is_slicem = (tile_type == id_CLBLM_L) || (tile_type == id_CLBLM_R);
+@@ -186,6 +245,18 @@ bool XilinxImpl::xc7_logic_tile_valid(IdString tile_type, const LogicTileStatus
+         }
+     }
+ 
++
++
++
++
++
++    if (lane_x_o5carry_check)
++        for (int i = 0; i < 8; i++)
++            if (lane_x_o5carry_violation(lts, i)) {
++                DBG();
++                return false;
++            }
++
+     // Check eight-tiles (mostly LUT-related validity)
+     for (int i = 0; i < 8; i++) {
+         if (lts.eights[i].dirty) {
