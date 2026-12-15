@@ -1,0 +1,2123 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Finn Freas <215077526+finn-freas@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 22:51:47 -0500
+Subject: [PATCH] xilinx: opt-in hold fix that converges (-o hold-converge=1)
+
+Under -o hold-model -o hold-fix the fix left endpoints below 0 model slack: the re-route after a pass with buffers
+ripped up every net around the touched ones and ran router2's post-route passes on the whole design again (undoing
+earlier detours and moving setup-critical routes), the fix aimed at the timer's shortest path while the model's
+slack is that of the worst startpoint of the endpoint's cone, and it stopped after 8 passes.
+
+With -o hold-converge=1 (default 0):
+ - the re-route rips up only the wires a moved sink left dangling and runs no post-route pass; a failed re-route
+   is restored and the pass runs again without its buffered targets (a pass that fails more than 4 times ends its
+   phase); the router's ERROR lines of a handled failure become warnings;
+ - every startpoint of the model's cone below the guard band gets a target on its own path;
+ - an arc that took no fix in an earlier pass is passed over while its path has another arc outside one site; a
+   fix that left the model slack where it was is followed by a buffer only, then the endpoint is left;
+ - fixes a hold-undo bisect takes back are held out of the phase; phase 1 retries them with a wider detour search
+   (box margin 16, 200000 expansions; a flip-flop D's entry up to 5 pips above the sink) and buffer search
+   (radius 24); phase 2 fixes the endpoints still below 0 with no per-endpoint setup guard; a phase 2 pass is
+   undone when it costs more than -o hold-converge-cost=PS|none (default 100, setup slack lost below 0) or makes a
+   clock miss a constraint it met at the entry of the fix;
+ - -o hold-lutram=0|1 (default 1): a LUT-RAM pin may take a buffer together with every pin of the net in its tile;
+   -o hold-bypass=0|1 (default 0): a flip-flop D fed from inside its own slice may take a buffer on that arc;
+   -o hold-share=0|1|2 (default 1): a buffer that finds no free tile may take a free slice of a tile in use (1) or
+   a free letter of a slice in use (2);
+ - every buffer is placed only after the tiles of its driver, its sinks and the cells whose pins moved are
+   evaluated again and found legal (XilinxImpl::invalidate_logic_tile); the A6 = VCC tie of a 6LUT beside a 5LUT
+   is left out of the LUT input rules while the fix runs (lut_a6_tie_exempt); at the end every buffer, its sinks
+   and its driver are checked again and a cell left in an illegal slice fails the run;
+ - endpoints left below 0 are logged with the model's startpoints and the arcs of their least-arrival paths.
+
+In every build under -o hold-model (log text only): a closing line "Hold-fix result: violations before N, fixed F,
+remaining R, setup cost C ps" or the warning "HOLD NOT CLOSED: ..."; the verdict line ends "; remaining R"
+(remaining = endpoints below 0 model slack plus hold checks the model cannot bound, the worst launch domain of
+each endpoint, from the timer's own slack, CriticalPath::hold_slack / hold_requirement); the closing table keeps
+the worst slack per endpoint; a partitioned build says "HOLD FIX NOT RUN". Without -o hold-converge placement,
+routing and FASM are unchanged.
+---
+ common/kernel/nextpnr_types.h           |    7 +
+ common/kernel/timing.cc                 |    3 +-
+ himbaechel/uarch/xilinx/hold_fix.cc     | 1544 +++++++++++++++++++++--
+ himbaechel/uarch/xilinx/xilinx.cc       |   39 +
+ himbaechel/uarch/xilinx/xilinx.h        |    9 +
+ himbaechel/uarch/xilinx/xilinx_place.cc |   28 +-
+ 6 files changed, 1507 insertions(+), 123 deletions(-)
+
+diff --git a/common/kernel/nextpnr_types.h b/common/kernel/nextpnr_types.h
+index 85a77f86..29e5470c 100644
+--- a/common/kernel/nextpnr_types.h
++++ b/common/kernel/nextpnr_types.h
+@@ -526,6 +526,13 @@ struct CriticalPath
+ 
+     // Individual path segments
+     std::vector<Segment> segments;
++
++
++
++    delay_t hold_requirement = 0;
++
++
++    delay_t hold_slack = 0;
+ };
+ 
+ // Holds timing information of a single source to sink path of a net
+diff --git a/common/kernel/timing.cc b/common/kernel/timing.cc
+index 644acba0..855d850b 100644
+--- a/common/kernel/timing.cc
++++ b/common/kernel/timing.cc
+@@ -1690,7 +1690,6 @@ void TimingAnalyser::build_slack_histogram_report()
+ 
+ HoldModelHook hold_model_hook;
+ pool<std::pair<IdString, IdString>> timing_unsigned_clock_pairs;
+-
+ 
+ static delay_t hold_adjustment(const Context *ctx, const CriticalPath &report, const CellInfo *capture,
+                                IdString capture_port, bool clock_skew)
+@@ -1915,6 +1914,8 @@ std::vector<CriticalPath> TimingAnalyser::get_min_delay_violations()
+                         seg.from = seg.to = std::make_pair(ci->name, ep.first.port);
+                         seg.net = IdString();
+                         report.segments.push_back(seg);
++                        report.hold_requirement = hold_requirement;
++                        report.hold_slack = hold_slack;
+                         violations.emplace_back(report);
+                     }
+                     continue;
+diff --git a/himbaechel/uarch/xilinx/hold_fix.cc b/himbaechel/uarch/xilinx/hold_fix.cc
+index 7ebfbebb..48a587b6 100644
+--- a/himbaechel/uarch/xilinx/hold_fix.cc
++++ b/himbaechel/uarch/xilinx/hold_fix.cc
+@@ -30,7 +30,10 @@
+ #include <chrono>
+ #include <fstream>
+ #include <map>
++#include <memory>
+ #include <queue>
++#include <set>
++#include <sstream>
+ 
+ #include "log.h"
+ #include "nextpnr.h"
+@@ -48,6 +51,83 @@
+ NEXTPNR_NAMESPACE_BEGIN
+ 
+ namespace {
++
++
++
++
++struct HeldLog
++{
++    std::vector<std::pair<std::ostream *, LogLevel>> saved;
++    std::vector<std::unique_ptr<std::ostringstream>> bufs;
++    log_write_type saved_fn;
++    std::string fn_text;
++    int err0 = 0, warn0 = 0;
++    bool nonfatal0 = false, open = false;
++
++    void begin()
++    {
++        saved = log_streams;
++        log_streams.clear();
++        for (auto &s : saved) {
++            bufs.emplace_back(new std::ostringstream);
++            log_streams.emplace_back(bufs.back().get(), s.second);
++        }
++        saved_fn = log_write_function;
++        if (saved_fn)
++            log_write_function = [this](std::string s) { fn_text += s; };
++        err0 = message_count_by_level[LogLevel::ERROR_MSG];
++        warn0 = message_count_by_level[LogLevel::WARNING_MSG];
++        nonfatal0 = had_nonfatal_error;
++        open = true;
++    }
++
++    int end(bool handled_failure)
++    {
++        if (!open)
++            return 0;
++        open = false;
++        log_streams = saved;
++        log_write_function = saved_fn;
++        int turned = 0;
++        auto rewrite = [&](const std::string &t, bool count) {
++            if (!handled_failure)
++                return t;
++            std::string out;
++            size_t pos = 0;
++            while (pos < t.size()) {
++                size_t nl = t.find('\n', pos);
++                std::string line = t.substr(pos, nl == std::string::npos ? std::string::npos : nl - pos + 1);
++                if (line.rfind("ERROR: ", 0) == 0) {
++                    line = "Warning: (handled by the hold fix) " + line.substr(7);
++                    if (count)
++                        turned++;
++                }
++                out += line;
++                if (nl == std::string::npos)
++                    break;
++                pos = nl + 1;
++            }
++            return out;
++        };
++        for (size_t i = 0; i < saved.size(); i++) {
++            *saved[i].first << rewrite(bufs[i]->str(), false);
++            saved[i].first->flush();
++        }
++        if (saved_fn && !fn_text.empty())
++            saved_fn(rewrite(fn_text, false));
++        if (handled_failure) {
++            turned = message_count_by_level[LogLevel::ERROR_MSG] - err0;
++            message_count_by_level[LogLevel::ERROR_MSG] = err0;
++            message_count_by_level[LogLevel::WARNING_MSG] += turned;
++            had_nonfatal_error = nonfatal0;
++        }
++        bufs.clear();
++        fn_text.clear();
++        return turned;
++    }
++    ~HeldLog() { end(false); }
++};
++
+ constexpr int DEFAULT_MAX_PASSES = 8;
+ // How far out (in tiles) to look for a free LUT bel to host a buffer.
+ constexpr int PLACE_SEARCH_RADIUS = 12;
+@@ -124,6 +204,12 @@ struct DetourLevels
+     DetourSearchStats *stats = nullptr;
+ 
+     std::string *why = nullptr;
++
++    int box_margin = DETOUR_BBOX_MARGIN;
++
++
++
++    int entry_depth = 3;
+ };
+ enum class DetourResult
+ {
+@@ -208,8 +294,9 @@ static DetourResult detour_arc_levels(Context *ctx, NetInfo *net, WireId sink_wi
+     int bx, by, sx, sy;
+     wire_xy(ctx, branch, bx, by);
+     wire_xy(ctx, sink_wire, sx, sy);
+-    int x0 = std::min(bx, sx) - DETOUR_BBOX_MARGIN, x1 = std::max(bx, sx) + DETOUR_BBOX_MARGIN;
+-    int y0 = std::min(by, sy) - DETOUR_BBOX_MARGIN, y1 = std::max(by, sy) + DETOUR_BBOX_MARGIN;
++    const int bm = lv != nullptr ? lv->box_margin : DETOUR_BBOX_MARGIN;
++    int x0 = std::min(bx, sx) - bm, x1 = std::max(bx, sx) + bm;
++    int y0 = std::min(by, sy) - bm, y1 = std::max(by, sy) + bm;
+     auto in_box = [&](WireId w) {
+         int x, y;
+         wire_xy(ctx, w, x, y);
+@@ -407,7 +494,7 @@ static DetourResult detour_arc_levels(Context *ctx, NetInfo *net, WireId sink_wi
+         pool<WireId> own_entry;
+         {
+             std::vector<WireId> frontier{sink_wire};
+-            for (int depth = 0; depth < 3; depth++) {
++            for (int depth = 0; depth < lv->entry_depth; depth++) {
+                 std::vector<WireId> up_next;
+                 for (WireId w : frontier)
+                     for (PipId up : ctx->getPipsUphill(w)) {
+@@ -655,8 +742,10 @@ static DetourResult detour_arc_levels(Context *ctx, NetInfo *net, WireId sink_wi
+ // `origin`.  Binds and validates each candidate; a lone combinational LUT is
+ // legal in any otherwise-free 6-LUT bel, so this normally succeeds on the
+ // first ring.  Returns the chosen bel, or BelId() if none validated.
+-static BelId place_hold_buffer(XilinxImpl *impl, Context *ctx, CellInfo *buf, Loc origin, Region *region)
++static BelId place_hold_buffer(XilinxImpl *impl, Context *ctx, CellInfo *buf, Loc origin, Region *region,
++                               int radius = PLACE_SEARCH_RADIUS, int share = 0)
+ {
++    const bool site_only = share >= 1;
+ 
+     const bool in_pblock = region != nullptr && region->constr_bels;
+     auto try_tile = [&](int x, int y) -> BelId {
+@@ -682,10 +771,46 @@ static BelId place_hold_buffer(XilinxImpl *impl, Context *ctx, CellInfo *buf, Lo
+             // reserve sink input path wire ... for nets X and Y").  Demanding an
+             // empty tile also stops two buffers landing in one tile, since the
+             // first bind makes the tile non-empty for the next search.
++
++
++
++
++
+             bool tile_free = true;
++            const SiteIndex own_site = impl->get_bel_site(bel);
++            if (share >= 2) {
++                Loc l5 = l;
++                l5.z = (l.z & ~0xF) | BEL_5LUT;
++                const BelId b5 = ctx->getBelByLocation(l5);
++                if (b5 == BelId() || !ctx->checkBelAvail(b5))
++                    continue;
++                bool through = false;
++                for (BelId lb : {bel, b5})
++                    for (IdString pn : {id_O6, id_O5}) {
++                        const WireId w = ctx->getBelPinWire(lb, pn);
++                        if (w != WireId() && ctx->getBoundWireNet(w) != nullptr)
++                            through = true;
++                    }
++                if (through)
++                    continue;
++            }
+             for (BelId b2 : ctx->getBelsByTile(x, y)) {
+                 IdString bt = ctx->getBelType(b2);
+                 bool is_slice_bel = bt == id_SLICE_LUTX || bt == id_SLICE_FFX;
++                if (site_only && impl->get_bel_site(b2) != own_site)
++                    continue;
++                if (share >= 2) {
++                    if (ctx->checkBelAvail(b2))
++                        continue;
++                    const CellInfo *c2 = ctx->getBoundBelCell(b2);
++                    const int f = ctx->getBelLocation(b2).z & 0xF;
++                    const bool clocked_lut = c2 != nullptr && c2->type == id_SLICE_LUTX && c2->getPort(id_CLK) != nullptr;
++                    if (clocked_lut || f == BEL_CARRY4 || f == BEL_F7MUX || f == BEL_F8MUX) {
++                        tile_free = false;
++                        break;
++                    }
++                    continue;
++                }
+                 bool slice_bel_occupied = is_slice_bel && !ctx->checkBelAvail(b2);
+                 if (slice_bel_occupied) {
+                     tile_free = false;
+@@ -705,7 +830,7 @@ static BelId place_hold_buffer(XilinxImpl *impl, Context *ctx, CellInfo *buf, Lo
+         return BelId();
+     };
+ 
+-    for (int r = 0; r <= PLACE_SEARCH_RADIUS; r++) {
++    for (int r = 0; r <= radius; r++) {
+         if (r == 0) {
+             BelId b = try_tile(origin.x, origin.y);
+             if (b != BelId())
+@@ -767,14 +892,15 @@ void XilinxImpl::fixup_hold()
+     const bool partitioned = hold_partitioned(partition_why);
+     const bool warn_mode_early = args.options.count("hold-warn") != 0;
+     if (partitioned && !warn_mode_early) {
+-        log_warning("Hold-fix: not run in a partitioned build (%s); %zu hold violation(s) left in the report.\n",
++        log_warning("HOLD FIX NOT RUN: a partitioned build (%s) gets no hold fix (a buffer or a detour could cross a "
++                    "partition edge or a locked route); %zu hold violation(s) left in the report.\n",
+                     partition_why.c_str(), ctx->timing_result.min_delay_violations.size());
+         log_info("Hold-fix verdict: %zu hold violation(s) remain.\n", ctx->timing_result.min_delay_violations.size());
+         return;
+     }
+     if (partitioned)
+-        log_warning("Hold-fix: not run in a partitioned build (%s); what the model flags is reported below "
+-                    "(-o hold-warn).\n",
++        log_warning("HOLD FIX NOT RUN: a partitioned build (%s) gets no hold fix (a buffer or a detour could cross a "
++                    "partition edge or a locked route); what the model flags is reported below (-o hold-warn).\n",
+                     partition_why.c_str());
+     int max_passes = DEFAULT_MAX_PASSES;
+     {
+@@ -1018,6 +1144,142 @@ void XilinxImpl::fixup_hold()
+     const bool hold_we_group = args.options.count("hold-we-group") != 0;
+ 
+     const bool shared_pin = args.options.count("hold-shared-pin") != 0;
++
++
++
++
++
++
++
++
++
++    bool converge = false;
++    if (args.options.count("hold-converge")) {
++        const std::string v = args.options["hold-converge"].as<std::string>();
++        converge = v.empty() || (v != "0" && v != "off");
++        if (converge && !hold_model_hook.adjust) {
++            log_warning("Hold-fix: -o hold-converge acts only under -o hold-model.\n");
++            converge = false;
++        }
++    }
++
++
++
++    struct A6TieScope
++    {
++        XilinxImpl *x;
++        bool was;
++        ~A6TieScope() { x->lut_a6_tie_exempt = was; }
++    } a6_tie_scope{this, lut_a6_tie_exempt};
++    if (converge) {
++        lut_a6_tie_exempt = true;
++
++
++        ctx->assignArchInfo();
++        assign_cell_tags();
++        pool<int> tiles;
++        for (auto &c : ctx->cells)
++            if (c.second->bel != BelId() && is_logic_tile(c.second->bel))
++                tiles.insert(c.second->bel.tile);
++        std::vector<BelId> probe;
++        for (auto &c : ctx->cells)
++            if (c.second->bel != BelId() && tiles.erase(c.second->bel.tile))
++                probe.push_back(c.second->bel);
++        for (BelId b : probe)
++            invalidate_logic_tile(b.tile);
++        size_t not_legal = 0;
++        std::string names;
++        for (BelId b : probe)
++            if (!isBelLocationValid(b) && not_legal++ < 5)
++                names += stringf("%s%s", names.empty() ? "" : ", ", ctx->getBelName(b)[0].c_str(ctx));
++        if (not_legal > 0)
++            log_warning("Hold-fix: %zu logic tile(s) are not legal by a fresh check at the entry of the fix (the "
++                        "first: %s); the fix's legality tests will refuse a buffer that touches one of them.\n",
++                        not_legal, names.c_str());
++        else
++            log_info("Hold-fix: entry check: %zu logic tile(s) in use, all legal by a fresh check.\n", probe.size());
++    }
++
++
++
++    bool conv_lutram_on = true;
++    if (args.options.count("hold-lutram")) {
++        const std::string v = args.options["hold-lutram"].as<std::string>();
++        conv_lutram_on = !(v == "0" || v == "off");
++    }
++
++
++    bool conv_bypass_on = false;
++
++
++
++    int conv_share_level = 1;
++    if (args.options.count("hold-share")) {
++        const std::string v = args.options["hold-share"].as<std::string>();
++        conv_share_level = (v == "0" || v == "off") ? 0 : v == "2" ? 2 : 1;
++    }
++    if (args.options.count("hold-bypass")) {
++        const std::string v = args.options["hold-bypass"].as<std::string>();
++        conv_bypass_on = !(v == "0" || v == "off");
++    }
++
++
++
++
++    delay_t converge_cost_cap = 100;
++    if (converge && args.options.count("hold-converge-cost")) {
++        const std::string v = args.options["hold-converge-cost"].as<std::string>();
++        if (v == "none" || v == "-1") {
++            converge_cost_cap = -1;
++        } else {
++            try {
++                converge_cost_cap = std::max(0, std::stoi(v));
++            } catch (...) {
++                log_error("hold-converge-cost: expected ps or none\n");
++            }
++        }
++    }
++    constexpr int CONV_MAX_PASSES = 64;
++    constexpr int CONV_PHASE_PASSES = 24;
++    constexpr int CONV_STALL = 3;
++    int conv_phase = 0, conv_phase_passes = 0, conv_stall = 0;
++    size_t conv_best = std::numeric_limits<size_t>::max();
++    int conv_passes_in[3] = {0, 0, 0};
++    bool conv_legacy_rip = false;
++    int conv_reroute_fallbacks = 0, conv_suspect_total = 0, conv_forced_fixes = 0;
++    pool<std::string> conv_suspects;
++    pool<std::string> conv_failed;
++
++    pool<std::string> conv_lutram_nobuf;
++
++
++
++    struct ConvEp
++    {
++        delay_t acted_sum = 0;
++        bool pending = false;
++        int level = 0;
++    };
++    dict<std::string, ConvEp> conv_ep;
++    pool<std::string> conv_force_buf;
++    pool<std::string> conv_site_keys;
++    int conv_site_bufs = 0, conv_site_invalid = 0, conv_letter_total = 0;
++    dict<std::string, std::vector<std::pair<std::string, delay_t>>> conv_key_eps;
++    int conv_ineffective = 0, conv_p2_undone = 0;
++    delay_t conv_wns_phase2 = 0;
++    bool conv_wns_phase2_set = false, conv_cost_stop = false, conv_met_stop = false;
++
++
++    pool<std::string> conv_share_failed;
++    int conv_rerun_pass = -1, conv_reruns = 0, conv_reroute_given_up = 0;
++    constexpr int CONV_MAX_RERUNS = 4;
++    pool<IdString> stage_bufs;
++    dict<IdString, ClockFmax> conv_fmax_phase2;
++    Router2Cfg rcfg_conv = rcfg;
++    rcfg_conv.td_neg = 0;
++    rcfg_conv.pin_route = 0;
++    rcfg_conv.crit_reroute_rounds = 0;
++    rcfg_conv.smooth_iters = 0;
+     double undo_tol_fixed = -1;
+     if (undo_fallback) {
+         std::string v = args.options["hold-undo-fallback"].as<std::string>();
+@@ -1146,13 +1408,301 @@ void XilinxImpl::fixup_hold()
+ 
+ 
+     dict<std::string, std::string> why_ep, why_tgt;
++
++
++
++
++
++    auto vio_slack = [](const CriticalPath &cp, delay_t sum, delay_t ) {
++        delay_t own = 0;
++        for (const auto &seg : cp.segments)
++            own += seg.delay;
++        return cp.hold_slack + (sum - own);
++    };
+     auto endpoint_key = [this](const CriticalPath &cp) {
+         for (auto it = cp.segments.rbegin(); it != cp.segments.rend(); ++it)
+             if (it->type == CriticalPath::Segment::Type::ROUTING && it->to.first != IdString())
+                 return it->to.first.str(ctx) + "/" + hold_pin_key(it->to.second.str(ctx));
+         return std::string("?");
+     };
+-    for (int pass = 0; pass < max_passes; pass++) {
++
++
++
++
++
++
++    auto conv_cone_candidates = [&](const CriticalPath &cp, delay_t sum) {
++        std::vector<std::pair<std::vector<CriticalPath::Segment>, delay_t>> out;
++        IdString cap_cell, cap_port, launch;
++        for (auto it = cp.segments.rbegin(); it != cp.segments.rend(); ++it)
++            if (it->type == CriticalPath::Segment::Type::ROUTING && it->to.first != IdString()) {
++                cap_cell = it->to.first;
++                cap_port = it->to.second;
++                break;
++            }
++        for (const auto &seg : cp.segments)
++            if (seg.type == CriticalPath::Segment::Type::CLK_TO_Q || seg.type == CriticalPath::Segment::Type::SOURCE) {
++                launch = seg.to.first != IdString() ? seg.to.first : seg.from.first;
++                break;
++            }
++        if (cap_cell == IdString() || launch == IdString() || !ctx->cells.count(cap_cell) || !ctx->cells.count(launch))
++            return out;
++        CellInfo *cap = ctx->cells.at(cap_cell).get();
++        std::vector<std::string> ex;
++        std::vector<std::string> *ex_was = hold_model_hook.explain;
++        hold_model_hook.explain = &ex;
++        hold_model_hook.adjust(ctx->cells.at(launch).get(), cap, cap_port, 0, 0);
++        hold_model_hook.explain = ex_was;
++        std::vector<std::pair<delay_t, IdString>> starts;
++        bool launch_in_cone = false;
++        for (const auto &line : ex) {
++            if (line.rfind("S\t", 0) != 0)
++                continue;
++            std::vector<std::string> f;
++            size_t p0 = 0;
++            for (;;) {
++                const size_t p1 = line.find('\t', p0);
++                f.push_back(line.substr(p0, p1 == std::string::npos ? std::string::npos : p1 - p0));
++                if (p1 == std::string::npos)
++                    break;
++                p0 = p1 + 1;
++            }
++            if (f.size() < 7 || f[5] == "-")
++                continue;
++            delay_t v = 0;
++            try {
++                v = delay_t(std::stol(f[6]));
++            } catch (...) {
++                continue;
++            }
++            const IdString sc = ctx->id(f[1]);
++            if (sc == launch)
++                launch_in_cone = true;
++            starts.emplace_back(v, sc);
++        }
++        if (starts.empty() || !launch_in_cone)
++            return out;
++        std::stable_sort(starts.begin(), starts.end(),
++                         [](const std::pair<delay_t, IdString> &a, const std::pair<delay_t, IdString> &b) {
++                             return a.first < b.first;
++                         });
++        const delay_t worst = starts.front().first;
++        for (const auto &st : starts) {
++            const delay_t s_sum = sum + (st.first - worst);
++            if (vio_slack(cp, s_sum, hold_model_hook.guard) >= hold_model_hook.guard)
++                break;
++
++            std::vector<std::tuple<IdString, IdString, IdString>> best, cur;
++            delay_t best_arr = std::numeric_limits<delay_t>::max();
++            std::function<void(const NetInfo *, CellInfo *, IdString, int, delay_t)> dfs =
++                    [&](const NetInfo *net, CellInfo *scell, IdString sport, int depth, delay_t acc) {
++                        PortRef pr;
++                        pr.cell = scell;
++                        pr.port = sport;
++                        const delay_t rmax =
++                                ctx->getNetinfoRouteDelay(net, pr) -
++                                (hold_model_hook.max_only ? hold_model_hook.max_only(net, pr) : delay_t(0));
++                        const delay_t a = acc + hold_model_hook.route_min(net, pr, rmax);
++                        if (a >= best_arr)
++                            return;
++                        cur.emplace_back(net->name, scell->name, sport);
++                        const CellInfo *d = net->driver.cell;
++                        if (d != nullptr && d->name == st.second) {
++                            best_arr = a;
++                            best = cur;
++                        } else if (d != nullptr && depth < 4) {
++                            int n = 0;
++                            const TimingPortClass cls = ctx->getPortTimingClass(d, net->driver.port, n);
++                            const bool reg = cls == TMG_REGISTER_OUTPUT && n > 0 &&
++                                             !clocked_lut_output(d, net->driver.port);
++                            if (!reg && cls != TMG_GEN_CLOCK && cls != TMG_IGNORE && cls != TMG_STARTPOINT)
++                                for (auto &p : d->ports) {
++                                    if (p.second.type != PORT_IN || p.second.net == nullptr)
++                                        continue;
++                                    DelayQuad dq;
++                                    if (!ctx->getCellDelay(d, p.first, net->driver.port, dq))
++                                        continue;
++                                    dfs(p.second.net, const_cast<CellInfo *>(d), p.first, depth + 1,
++                                        a + std::max<delay_t>(0, dq.minDelay()));
++                                }
++                        }
++                        cur.pop_back();
++                    };
++            const NetInfo *n0 = cap->getPort(cap_port);
++            if (n0 != nullptr)
++                dfs(n0, cap, cap_port, 0, 0);
++            if (best.empty())
++                continue;
++            std::vector<CriticalPath::Segment> segs;
++            for (auto it = best.rbegin(); it != best.rend(); ++it) {
++                CriticalPath::Segment sg;
++                sg.type = CriticalPath::Segment::Type::ROUTING;
++                sg.net = std::get<0>(*it);
++                sg.to = std::make_pair(std::get<1>(*it), std::get<2>(*it));
++                sg.delay = 0;
++                segs.push_back(sg);
++            }
++            out.emplace_back(std::move(segs), s_sum);
++        }
++        return out;
++    };
++
++
++    auto conv_least_path = [&](CellInfo *cap, IdString cap_port, IdString start) {
++        std::vector<std::tuple<IdString, IdString, IdString>> best, cur;
++        delay_t best_arr = std::numeric_limits<delay_t>::max();
++        std::function<void(const NetInfo *, CellInfo *, IdString, int, delay_t)> dfs =
++                [&](const NetInfo *net, CellInfo *scell, IdString sport, int depth, delay_t acc) {
++                    PortRef pr;
++                    pr.cell = scell;
++                    pr.port = sport;
++                    const delay_t rmax = ctx->getNetinfoRouteDelay(net, pr) -
++                                         (hold_model_hook.max_only ? hold_model_hook.max_only(net, pr) : delay_t(0));
++                    const delay_t a = acc + hold_model_hook.route_min(net, pr, rmax);
++                    if (a >= best_arr)
++                        return;
++                    cur.emplace_back(net->name, scell->name, sport);
++                    const CellInfo *d = net->driver.cell;
++                    if (d != nullptr && d->name == start) {
++                        best_arr = a;
++                        best = cur;
++                    } else if (d != nullptr && depth < 4) {
++                        int n = 0;
++                        const TimingPortClass cls = ctx->getPortTimingClass(d, net->driver.port, n);
++                        const bool reg =
++                                cls == TMG_REGISTER_OUTPUT && n > 0 && !clocked_lut_output(d, net->driver.port);
++                        if (!reg && cls != TMG_GEN_CLOCK && cls != TMG_IGNORE && cls != TMG_STARTPOINT)
++                            for (auto &p : d->ports) {
++                                if (p.second.type != PORT_IN || p.second.net == nullptr)
++                                    continue;
++                                DelayQuad dq;
++                                if (!ctx->getCellDelay(d, p.first, net->driver.port, dq))
++                                    continue;
++                                dfs(p.second.net, const_cast<CellInfo *>(d), p.first, depth + 1,
++                                    a + std::max<delay_t>(0, dq.minDelay()));
++                            }
++                    }
++                    cur.pop_back();
++                };
++        const NetInfo *n0 = cap->getPort(cap_port);
++        if (n0 != nullptr)
++            dfs(n0, cap, cap_port, 0, 0);
++        return best;
++    };
++
++
++
++    auto conv_describe = [&](IdString cell, IdString port, delay_t slack) {
++        if (!ctx->cells.count(cell))
++            return;
++        CellInfo *cap = ctx->cells.at(cell).get();
++        std::vector<std::string> ex;
++        std::vector<std::string> *ex_was = hold_model_hook.explain;
++        hold_model_hook.explain = &ex;
++        hold_model_hook.adjust(cap, cap, port, 0, 0);
++        hold_model_hook.explain = ex_was;
++        log_info("Hold-fix converge left: %s.%s %d ps (bel %s)\n", cell.c_str(ctx), port.c_str(ctx), int(slack),
++                 cap->bel == BelId() ? "-" : ctx->nameOfBel(cap->bel));
++        for (const auto &line : ex) {
++            if (line.rfind("T\t", 0) == 0)
++                continue;
++            std::string l = line;
++            std::replace(l.begin(), l.end(), '\t', ' ');
++            log_info("Hold-fix converge left:   %s\n", l.c_str());
++            if (line.rfind("S\t", 0) != 0)
++                continue;
++            const size_t p1 = line.find('\t', 2);
++            const std::string sname = line.substr(2, p1 == std::string::npos ? std::string::npos : p1 - 2);
++            const auto path = conv_least_path(cap, port, ctx->id(sname));
++            for (auto it = path.rbegin(); it != path.rend(); ++it) {
++                if (!ctx->nets.count(std::get<0>(*it)) || !ctx->cells.count(std::get<1>(*it)))
++                    continue;
++                NetInfo *n = ctx->nets.at(std::get<0>(*it)).get();
++                PortRef pr;
++                pr.cell = ctx->cells.at(std::get<1>(*it)).get();
++                pr.port = std::get<2>(*it);
++                const delay_t rmax = ctx->getNetinfoRouteDelay(n, pr);
++                const delay_t rmo = hold_model_hook.max_only ? hold_model_hook.max_only(n, pr) : delay_t(0);
++                const delay_t rmin = hold_model_hook.route_min(n, pr, rmax - rmo);
++                const CellInfo *d = n->driver.cell;
++                log_info("Hold-fix converge left:     arc %s.%s -> %s.%s net %s: route max %d, min %d, class %s, "
++                         "users %d%s; driver bel %s\n",
++                         d ? d->name.c_str(ctx) : "-", d ? n->driver.port.c_str(ctx) : "-", pr.cell->name.c_str(ctx),
++                         pr.port.c_str(ctx), n->name.c_str(ctx), int(rmax), int(rmin),
++                         hold_sink_class(pr.cell, pr.port).c_str(), int(n->users.entries()),
++                         rmax <= 40 ? ", inside one site" : "",
++                         d == nullptr || d->bel == BelId() ? "-" : ctx->nameOfBel(d->bel));
++            }
++        }
++    };
++
++    dict<IdString, pool<std::string>> detour_sinks;
++
++    size_t conv_ep_before = 0, conv_ep_below0_before = 0;
++
++    pool<std::string> eps_below0_before, eps_unbounded_before;
++    if (bool(hold_model_hook.adjust)) {
++        dict<std::string, delay_t> eps;
++        for (const auto &cp : ctx->timing_result.min_delay_violations) {
++            delay_t sum = 0;
++            for (const auto &seg : cp.segments)
++                sum += seg.delay;
++
++            std::string ek = "?";
++            for (auto it = cp.segments.rbegin(); it != cp.segments.rend(); ++it)
++                if (it->type == CriticalPath::Segment::Type::ROUTING && it->to.first != IdString()) {
++                    ek = it->to.first.str(ctx) + "/" + it->to.second.str(ctx);
++                    break;
++                }
++            if (sum <= -hold_unmodelled / 2) {
++                eps_unbounded_before.insert(ek);
++                continue;
++            }
++            sum = vio_slack(cp, sum, hold_model_hook.guard);
++            auto it = eps.find(ek);
++            if (it == eps.end() || sum < it->second)
++                eps[ek] = sum;
++        }
++        conv_ep_before = eps.size();
++        for (auto &e : eps)
++            if (e.second < 0) {
++                conv_ep_below0_before++;
++                eps_below0_before.insert(e.first);
++            }
++
++        for (const auto &k : eps_below0_before)
++            eps_unbounded_before.erase(k);
++    }
++
++    auto conv_advance = [&](int pass, const char *why) {
++        if (conv_phase >= 2)
++            return false;
++        conv_phase++;
++        conv_phase_passes = 0;
++        conv_stall = 0;
++        conv_best = std::numeric_limits<size_t>::max();
++        size_t released = 0;
++        if (conv_phase == 1) {
++            for (auto &k : conv_suspects)
++                released += excluded_targets.erase(k);
++            conv_suspects.clear();
++        } else {
++            released = excluded_targets.size();
++            excluded_targets.clear();
++            conv_suspects.clear();
++            fb_excluded.clear();
++            conv_wns_phase2 = setup_wns();
++            conv_wns_phase2_set = true;
++            conv_fmax_phase2 = ctx->timing_result.clock_fmax;
++        }
++        log_info("Hold-fix converge: phase %d from pass %d (%s): %zu hold violation(s), %zu fix target(s) released%s.\n",
++                 conv_phase, pass, why, ctx->timing_result.min_delay_violations.size(), released,
++                 conv_phase == 1 ? "; wider detour and buffer search"
++                                 : "; no setup guard, no undo (the setup cost is measured)");
++        return true;
++    };
++    const int pass_limit = converge && max_passes > 0 ? std::max(max_passes, CONV_MAX_PASSES) : max_passes;
++    for (int pass = 0; pass < pass_limit; pass++) {
+         const auto &violations = ctx->timing_result.min_delay_violations;
+         if (violations.empty()) {
+             if (pass == 0 && fb_rounds == 0)
+@@ -1167,11 +1717,17 @@ void XilinxImpl::fixup_hold()
+             fallback_open_exit(pass, "did not start (the budget is used up)");
+             break;
+         }
+-        const bool check_setup = bool(hold_model_hook.adjust);
++
++        const bool conv_forced = converge && conv_phase >= 2;
++        const bool conv_wide = converge && conv_phase >= 1;
++        const bool check_setup = bool(hold_model_hook.adjust) && !conv_forced;
+         const int totals_at_pass_start[3] = {total_detours, total_buffers, total_short_zero};
+         Snapshot before_pass;
+-        if (check_setup)
++        if (check_setup || converge)
+             before_pass = take_snapshot();
++        conv_key_eps.clear();
++        const size_t conv_nv_start = ctx->timing_result.min_delay_violations.size();
++        const delay_t conv_wns_start = conv_forced ? setup_wns() : delay_t(0);
+ 
+         // Collect the unique violating sinks this pass, with the extra delay
+         // each needs.  For a min-delay violation the sum of the path segment
+@@ -1199,94 +1755,216 @@ void XilinxImpl::fixup_hold()
+             wns = hold_fix_wns(ctx, *sta);
+         }
+         for (const auto &cp : violations) {
+-            const CriticalPath::Segment *last_routing = nullptr;
+-            delay_t sum = 0;
+-            delay_t extra_max = 0;
++            delay_t sum0 = 0;
+             const std::string ek = endpoint_key(cp);
+             why_ep[ek] = "not taken";
+             for (const auto &seg : cp.segments)
+-                sum += seg.delay;
+-            if (!model) {
+-                for (const auto &seg : cp.segments)
+-                    if (seg.type == CriticalPath::Segment::Type::ROUTING)
+-                        last_routing = &seg;
+-            } else {
+-                delay_t best = std::numeric_limits<delay_t>::lowest();
+-                for (const auto &seg : cp.segments) {
+-                    if (seg.type != CriticalPath::Segment::Type::ROUTING || !ctx->nets.count(seg.net) ||
+-                        !ctx->cells.count(seg.to.first))
+-                        continue;
+-                    PortRef pr;
+-                    pr.cell = ctx->cells.at(seg.to.first).get();
+-                    pr.port = seg.to.second;
+-                    const bool inside_one_site = ctx->getNetinfoRouteDelay(ctx->nets.at(seg.net).get(), pr) <= 40;
+-                    if (inside_one_site)
+-                        continue;
+-                    delay_t s = delay_t(sta->get_setup_slack(CellPortKey(seg.to.first, seg.to.second)));
+-                    if (shared_pin) {
+-                        NetInfo *sn = ctx->nets.at(seg.net).get();
+-                        const WireId sw = ctx->getNetinfoSinkWire(sn, pr, 0);
+-                        if (sw != WireId())
+-                            for (auto &u : sn->users) {
+-                                if (u.cell == nullptr || ctx->getNetinfoSinkWire(sn, u, 0) != sw)
+-                                    continue;
+-
+-
+-                                const float us = sta->get_setup_slack(CellPortKey(u.cell->name, u.port));
+-                                if (us > -1.0e9f && us < 1.0e9f)
+-                                    s = std::min(s, delay_t(us));
+-                            }
+-                    }
+-                    if (s > best) {
+-                        best = s;
+-                        last_routing = &seg;
++                sum0 += seg.delay;
++            int conv_level = 0;
++
++
++            if (conv_forced && sum0 > -hold_unmodelled / 2 && vio_slack(cp, sum0, hold_model_hook.guard) >= 0) {
++                why_ep[ek] = "inside the guard band; phase 2 fixes only endpoints below 0 at a setup cost";
++                continue;
++            }
++            if (converge) {
++                auto it = conv_ep.find(ek);
++                if (it != conv_ep.end()) {
++                    ConvEp &e = it->second;
++                    if (e.pending) {
++                        if (sum0 - e.acted_sum < 2) {
++                            e.level = std::min(e.level + 1, 3);
++                            conv_ineffective++;
++                        }
++                        e.pending = false;
+                     }
++                    conv_level = e.level;
+                 }
+-                if (last_routing != nullptr && sum > -hold_unmodelled / 2) {
+-
+-
+-                    PortRef pr;
+-                    pr.cell = ctx->cells.at(last_routing->to.first).get();
+-                    pr.port = last_routing->to.second;
+-                    NetInfo *n = ctx->nets.at(last_routing->net).get();
+-                    const double r = double(hold_model_hook.route_min(n, pr, 1000) -
+-                                            hold_model_hook.route_min(n, pr, 500)) /
+-                                     500.0;
+-                    const delay_t deficit = (sum < 0 ? -sum : 0) + detour_margin;
+-                    const delay_t added = deficit <= detour_max && r > 0.05 ? delay_t(deficit / r) : 900;
+-                    if (best - added < wns + 50) {
+-                        guarded++;
+-                        why_ep[ek] = "setup guard (every arc would become setup critical)";
+-                        continue;
++                if (conv_level >= 2) {
++                    std::string why = "fixes on its paths left its model slack where it was (hold-converge)";
++
++
++
++                    if (conv_level == 2 && model && conv_bypass_on) {
++                        CellInfo *cap = nullptr;
++                        IdString cpn;
++                        for (auto it = cp.segments.rbegin(); it != cp.segments.rend(); ++it)
++                            if (it->type == CriticalPath::Segment::Type::ROUTING && it->to.first != IdString()) {
++                                if (ctx->cells.count(it->to.first))
++                                    cap = ctx->cells.at(it->to.first).get();
++                                cpn = it->to.second;
++                                break;
++                            }
++                        NetInfo *dn = cap != nullptr ? cap->getPort(cpn) : nullptr;
++                        const CellInfo *dd = dn != nullptr ? dn->driver.cell : nullptr;
++                        const bool in_site = cap != nullptr && cap->type == id_SLICE_FFX && cpn == id_D &&
++                                             cap->bel != BelId() && dd != nullptr && dd->bel != BelId() &&
++                                             dd->bel.tile == cap->bel.tile &&
++                                             get_bel_site(dd->bel) == get_bel_site(cap->bel);
++                        if (in_site) {
++                            const std::string key = cap->name.str(ctx) + "/" + hold_pin_key(cpn.str(ctx));
++                            const delay_t s = delay_t(sta->get_setup_slack(CellPortKey(cap->name, cpn)));
++                            if (conv_failed.count(key)) {
++                                why = "its in-site D arc took no bypass buffer (" +
++                                      (why_tgt.count(key) ? why_tgt.at(key) : std::string("no fix")) + ")";
++                            } else if (excluded_targets.count(key)) {
++                                why = "its bypass buffer cost setup (held out)";
++                            } else if (s - 900 < wns + 50 && !conv_forced) {
++                                guarded++;
++                                why = "setup guard (its bypass buffer would make D setup critical)";
++                            } else {
++                                why_ep[ek] = "tgt:" + key;
++                                target_net[key] = dn->name;
++                                conv_key_eps[key].emplace_back(ek, sum0);
++                                conv_force_buf.insert(key);
++                                conv_site_keys.insert(key);
++                                if (conv_forced)
++                                    log_info("Hold-fix converge phase 2: %s takes a bypass buffer (model slack %d ps; "
++                                             "D setup slack %.3f ns)\n",
++                                             key.c_str(), int(vio_slack(cp, sum0, hold_model_hook.guard)),
++                                             ctx->getDelayNS(s));
++                                if (!seen.count(key)) {
++                                    seen.insert(key);
++                                    targets.push_back({dn->name, cap->name, cpn,
++                                                       (sum0 < 0 ? -sum0 : delay_t(0)) + detour_margin, 0});
++                                }
++                                continue;
++                            }
++                        }
+                     }
+-                    extra_max = r > 0.05 ? delay_t(double(best - wns - 50) * r) : 0;
++                    why_ep[ek] = why;
++                    continue;
+                 }
+             }
+-            if (!last_routing) {
+-                why_ep[ek] = "no arc outside one site on the path";
+-                continue;
+-            }
+-
+-
+-            if (sum <= -hold_unmodelled / 2) {
+-                unmodelled++;
+-                why_ep[ek] = "hold not modelled (another clock buffer / clock / die)";
+-                continue;
+-            }
+-
+-            std::string key = last_routing->to.first.str(ctx) + "/" + hold_pin_key(last_routing->to.second.str(ctx));
+-            why_ep[ek] = "tgt:" + key;
+-            target_net[key] = last_routing->net;
+-            if (excluded_targets.count(key)) {
+-                why_tgt[key] = fb_excluded.count(key) ? "fix taken back: it cost setup (hold-undo bisect)"
+-                                                      : "fix undone: it cost setup (undo by target)";
+-                continue;
++
++
++            std::vector<std::pair<std::vector<CriticalPath::Segment>, delay_t>> conv_cands;
++            if (converge && model && sum0 > -hold_unmodelled / 2)
++                conv_cands = conv_cone_candidates(cp, sum0);
++            const size_t n_cand = conv_cands.empty() ? 1 : conv_cands.size();
++            for (size_t ci = 0; ci < n_cand; ci++) {
++                const std::vector<CriticalPath::Segment> &segs = conv_cands.empty() ? cp.segments : conv_cands[ci].first;
++                const delay_t sum = conv_cands.empty() ? sum0 : conv_cands[ci].second;
++                const CriticalPath::Segment *last_routing = nullptr;
++                delay_t extra_max = 0;
++                if (!model) {
++                    for (const auto &seg : segs)
++                        if (seg.type == CriticalPath::Segment::Type::ROUTING)
++                            last_routing = &seg;
++                } else {
++                    delay_t best = std::numeric_limits<delay_t>::lowest();
++
++
++                    bool skip_failed = false;
++                    if (converge && conv_level == 0 && !conv_failed.empty()) {
++                        int others = 0;
++                        for (const auto &seg : segs)
++                            if (seg.type == CriticalPath::Segment::Type::ROUTING && ctx->nets.count(seg.net) &&
++                                ctx->cells.count(seg.to.first) &&
++                                !conv_failed.count(seg.to.first.str(ctx) + "/" + hold_pin_key(seg.to.second.str(ctx)))) {
++                                PortRef q;
++                                q.cell = ctx->cells.at(seg.to.first).get();
++                                q.port = seg.to.second;
++                                if (ctx->getNetinfoRouteDelay(ctx->nets.at(seg.net).get(), q) > 40)
++                                    others++;
++                            }
++                        skip_failed = others > 0;
++                    }
++                    for (const auto &seg : segs) {
++                        if (seg.type != CriticalPath::Segment::Type::ROUTING || !ctx->nets.count(seg.net) ||
++                            !ctx->cells.count(seg.to.first))
++                            continue;
++                        if (skip_failed &&
++                            conv_failed.count(seg.to.first.str(ctx) + "/" + hold_pin_key(seg.to.second.str(ctx))))
++                            continue;
++                        PortRef pr;
++                        pr.cell = ctx->cells.at(seg.to.first).get();
++                        pr.port = seg.to.second;
++                        const bool inside_one_site = ctx->getNetinfoRouteDelay(ctx->nets.at(seg.net).get(), pr) <= 40;
++                        if (inside_one_site)
++                            continue;
++                        delay_t s = delay_t(sta->get_setup_slack(CellPortKey(seg.to.first, seg.to.second)));
++                        if (shared_pin) {
++                            NetInfo *sn = ctx->nets.at(seg.net).get();
++                            const WireId sw = ctx->getNetinfoSinkWire(sn, pr, 0);
++                            if (sw != WireId())
++                                for (auto &u : sn->users) {
++                                    if (u.cell == nullptr || ctx->getNetinfoSinkWire(sn, u, 0) != sw)
++                                        continue;
++
++
++                                    const float us = sta->get_setup_slack(CellPortKey(u.cell->name, u.port));
++                                    if (us > -1.0e9f && us < 1.0e9f)
++                                        s = std::min(s, delay_t(us));
++                                }
++                        }
++                        if (s > best) {
++                            best = s;
++                            last_routing = &seg;
++                        }
++                    }
++                    if (last_routing != nullptr && sum > -hold_unmodelled / 2) {
++
++
++                        PortRef pr;
++                        pr.cell = ctx->cells.at(last_routing->to.first).get();
++                        pr.port = last_routing->to.second;
++                        NetInfo *n = ctx->nets.at(last_routing->net).get();
++                        const double r = double(hold_model_hook.route_min(n, pr, 1000) -
++                                                hold_model_hook.route_min(n, pr, 500)) /
++                                         500.0;
++                        const delay_t deficit = (sum < 0 ? -sum : 0) + detour_margin;
++                        const delay_t added = deficit <= detour_max && r > 0.05 ? delay_t(deficit / r) : 900;
++                        if (best - added < wns + 50 && !conv_forced) {
++                            guarded++;
++                            why_ep[ek] = "setup guard (every arc would become setup critical)";
++                            continue;
++                        }
++                        extra_max = r > 0.05 ? delay_t(double(best - wns - 50) * r) : 0;
++
++
++                        if (conv_forced)
++                            extra_max = std::max(extra_max, deficit + 500);
++                    }
++                }
++                if (!last_routing) {
++                    why_ep[ek] = "no arc outside one site on the path";
++                    continue;
++                }
++
++
++                if (sum <= -hold_unmodelled / 2) {
++                    unmodelled++;
++                    why_ep[ek] = "hold not modelled (another clock buffer / clock / die)";
++                    continue;
++                }
++
++                std::string key = last_routing->to.first.str(ctx) + "/" + hold_pin_key(last_routing->to.second.str(ctx));
++                why_ep[ek] = "tgt:" + key;
++                target_net[key] = last_routing->net;
++                if (excluded_targets.count(key)) {
++                    why_tgt[key] = fb_excluded.count(key)    ? "fix taken back: it cost setup (hold-undo bisect)"
++                                   : conv_suspects.count(key) ? "fix held out of the phase: it cost setup (hold-converge)"
++                                                              : "fix undone: it cost setup (undo by target)";
++                    continue;
++                }
++                if (converge) {
++                    conv_key_eps[key].emplace_back(ek, sum0);
++                    if (conv_level >= 1)
++                        conv_force_buf.insert(key);
++                }
++                if (seen.count(key))
++                    continue;
++                seen.insert(key);
++                delay_t extra = (sum < 0 ? -sum : delay_t(0)) + detour_margin;
++                targets.push_back({last_routing->net, last_routing->to.first, last_routing->to.second, extra, extra_max});
++                if (conv_forced)
++                    log_info("Hold-fix converge phase 2: %s takes a fix for %s (model slack %d ps; the arc's setup "
++                             "slack %.3f ns)\n",
++                             key.c_str(), ek.c_str(), int(vio_slack(cp, sum0, hold_model_hook.guard)),
++                             ctx->getDelayNS(delay_t(sta->get_setup_slack(
++                                     CellPortKey(last_routing->to.first, last_routing->to.second)))));
+             }
+-            if (seen.count(key))
+-                continue;
+-            seen.insert(key);
+-            delay_t extra = (sum < 0 ? -sum : delay_t(0)) + detour_margin;
+-            targets.push_back({last_routing->net, last_routing->to.first, last_routing->to.second, extra, extra_max});
+         }
+         if (unmodelled > 0 && pass == 0)
+             log_warning("Hold-fix: %d hold check(s) the hold model cannot bound, left %s.\n", unmodelled,
+@@ -1297,6 +1975,8 @@ void XilinxImpl::fixup_hold()
+                         pass, guarded);
+         if (targets.empty()) {
+             fallback_open_exit(pass, "found no hold target left to fix");
++            if (converge && conv_advance(pass + 1, "no fix target left in the phase"))
++                continue;
+             break;
+         }
+ 
+@@ -1380,8 +2060,14 @@ void XilinxImpl::fixup_hold()
+             if (stale_report)
+                 continue;
+             const std::string tkey = t.sink_cell.str(ctx) + "/" + hold_pin_key(t.sink_port.str(ctx));
+-            bool small_enough_to_detour = t.extra <= detour_max;
++
++            const bool conv_lutram_any = conv_wide && sink->type == id_SLICE_LUTX && sink->getPort(id_CLK) != nullptr;
++            bool small_enough_to_detour = t.extra <= detour_max || conv_lutram_any;
+             why_tgt[tkey] = small_enough_to_detour ? "detour: none kept" : "deficit above the detour limit";
++            if (converge && conv_force_buf.count(tkey)) {
++                small_enough_to_detour = false;
++                why_tgt[tkey] = "an earlier fix left the endpoint's model slack where it was: a buffer only";
++            }
+             if (small_enough_to_detour) {
+                 PortRef pr;
+                 pr.cell = sink;
+@@ -1406,8 +2092,12 @@ void XilinxImpl::fixup_hold()
+                     DetourLevels lv;
+                     lv.zero_extra = std::max(t.extra - hold_model_hook.guard, delay_t(10));
+                     lv.overshoot = detour_margin;
+-                    lv.search_budget = search_budget;
++                    lv.search_budget = conv_wide ? std::max(search_budget, 200000) : search_budget;
+                     lv.extra_max = t.extra_max;
++                    if (conv_wide) {
++                        lv.box_margin = 2 * DETOUR_BBOX_MARGIN;
++                        lv.entry_depth = 5;
++                    }
+                     lv.stats = &search_stats;
+                     std::string dwhy;
+                     lv.why = &dwhy;
+@@ -1473,6 +2163,9 @@ void XilinxImpl::fixup_hold()
+             }
+             ft.push_back(t);
+         }
++        for (const auto &a : acted)
++            if (a.buf == IdString() && a.net != IdString())
++                detour_sinks[a.net].insert(a.key);
+         if (short_zero > 0)
+             log_info("Hold-fix pass %d: %d detour(s) short of the guard band kept, reaching the model's zero slack.\n",
+                      pass, short_zero);
+@@ -1487,10 +2180,14 @@ void XilinxImpl::fixup_hold()
+             IdString sink_cell;
+             Loc origin;
+             std::string key;
++            bool site = false;
+         };
+         std::vector<Pending> pending;
+         pool<IdString> touched_nets;
+         int no_exit = 0, lutram_left = 0;
++        std::vector<std::string> conv_lutram_bufs;
++        std::vector<std::string> conv_letter_bufs;
++        int pass_site_n = 0, pass_letter_n = 0;
+ 
+ 
+         pool<std::pair<IdString, WireId>> buffered_pins;
+@@ -1512,8 +2209,15 @@ void XilinxImpl::fixup_hold()
+ 
+             const bool lutram_sink = sink->type == id_SLICE_LUTX && sink->getPort(id_CLK) != nullptr;
+             const std::string bkey = t.sink_cell.str(ctx) + "/" + hold_pin_key(t.sink_port.str(ctx));
+-            if (hold_model_hook.route_min && lutram_sink) {
++
++
++
++            const bool conv_lutram_buf =
++                    converge && conv_wide && conv_lutram_on && lutram_sink && !conv_lutram_nobuf.count(bkey);
++            if (hold_model_hook.route_min && lutram_sink && !conv_lutram_buf) {
+                 why_tgt[bkey] = "LUT-RAM pin, no buffer; " + why_tgt[bkey];
++                if (converge)
++                    conv_failed.insert(bkey);
+                 lutram_left++;
+                 continue;
+             }
+@@ -1549,7 +2253,11 @@ void XilinxImpl::fixup_hold()
+                 const bool same_wire = pin_wire != WireId() && ctx->getNetinfoSinkWire(net, u, 0) == pin_wire;
+                 const bool other_half = u.cell == sink && hold_pin_key(u.port.str(ctx)) == pin_key;
+                 const bool same_we_group = sink_we_family != 0 && u.cell == sink && we_family(u.port.str(ctx)) == sink_we_family;
+-                if (same_wire || other_half || same_we_group)
++
++                const bool is_clock_pin = u.port == id_CLK || u.port == id_CK || u.port == id_C || u.port == id_WCLK;
++                const bool same_tile = conv_lutram_buf && u.cell != nullptr && u.cell->bel != BelId() &&
++                                       u.cell->bel.tile == sink->bel.tile && !is_clock_pin;
++                if (same_wire || other_half || same_we_group || same_tile)
+                     same_pin.emplace_back(u.cell, u.port);
+             }
+             if (sink_we_family != 0 && !same_pin.empty())
+@@ -1614,13 +2322,25 @@ void XilinxImpl::fixup_hold()
+                 ctx->cells.erase(buf->name);
+                 erase_net(buf_out);
+                 why_tgt[bkey] = "no output mux free in the source slice for a buffer";
++                if (converge)
++                    conv_failed.insert(bkey);
+                 no_exit++;
+                 continue;
+             }
+ 
+-            why_tgt[bkey] = "buffered (short again after re-timing)";
++            why_tgt[bkey] = conv_lutram_buf ? "LUT-RAM pin buffered with its tile's pins of the net (short again after re-timing)"
++                                            : "buffered (short again after re-timing)";
++            if (conv_lutram_buf) {
++                conv_lutram_bufs.push_back(bkey);
++                if (!same_pin.empty())
++                    log_info("Hold-fix: %s.%s (LUT-RAM) buffered with %d other pin(s) of the net in its tile\n",
++                             ctx->nameOf(sink), sink_port_name.c_str(), int(same_pin.size()));
++            }
+             pending.push_back({buf, t.sink_cell, ctx->getBelLocation(sink->bel)});
+             pending.back().key = bkey;
++            pending.back().site = converge && conv_site_keys.count(bkey) != 0;
++            if (pending.back().site)
++                why_tgt[bkey] = "bypass buffer on its in-site D arc (short again after re-timing)";
+             touched_nets.insert(net->name);
+             total_buffers++;
+             buffer_serial++;
+@@ -1667,17 +2387,95 @@ void XilinxImpl::fixup_hold()
+ 
+             // Place each buffer near its sink; on the rare failure, undo the
+             // splice so the netlist stays consistent.
++            bool tags_stale = false;
++
++            std::set<const CellInfo *> dropped_bufs;
+             for (auto &p : pending) {
++                if (tags_stale) {
++
++                    ctx->assignArchInfo();
++                    assign_cell_tags();
++                    tags_stale = false;
++                }
+                 CellInfo *sink_ci = ctx->cells.count(p.sink_cell) ? ctx->cells.at(p.sink_cell).get() : nullptr;
+-                BelId bel = place_hold_buffer(this, ctx, p.buf, p.origin, sink_ci ? sink_ci->region : nullptr);
++
++
++
++
++                bool site_ok = true;
++                std::string bad_bel;
++                std::vector<BelId> edited;
++                if (converge) {
++                    const NetInfo *bin = p.buf->getPort(id_A1);
++                    const NetInfo *bo = p.buf->getPort(id_O6);
++                    if (bin != nullptr && bin->driver.cell != nullptr && bin->driver.cell->bel != BelId())
++                        edited.push_back(bin->driver.cell->bel);
++                    if (bo != nullptr)
++                        for (auto &u : bo->users)
++                            if (u.cell != nullptr && u.cell->bel != BelId())
++                                edited.push_back(u.cell->bel);
++                    for (BelId b : edited)
++                        invalidate_logic_tile(b.tile);
++                    for (BelId b : edited)
++                        if (!isBelLocationValid(b)) {
++                            site_ok = false;
++                            const CellInfo *bc = ctx->getBoundBelCell(b);
++                            bad_bel = stringf("%s at %s", bc ? ctx->nameOf(bc) : "(none)", ctx->nameOfBel(b));
++                            break;
++                        }
++                }
++                const bool share_ok = conv_wide && conv_share_level >= 1 && !conv_share_failed.count(p.key);
++                const bool letter_ok = share_ok && conv_share_level >= 2;
++                BelId bel = BelId();
++                if (site_ok) {
++                    bel = place_hold_buffer(this, ctx, p.buf, p.origin, sink_ci ? sink_ci->region : nullptr,
++                                            conv_wide ? 2 * PLACE_SEARCH_RADIUS : PLACE_SEARCH_RADIUS);
++                    if (bel == BelId() && share_ok) {
++                        bel = place_hold_buffer(this, ctx, p.buf, p.origin, sink_ci ? sink_ci->region : nullptr,
++                                                2 * PLACE_SEARCH_RADIUS, 1);
++                        if (bel != BelId()) {
++                            if (!p.site)
++                                conv_letter_bufs.push_back(p.key);
++                            conv_letter_total++;
++                            pass_letter_n++;
++                        }
++                    }
++                    if (bel == BelId() && letter_ok) {
++                        bel = place_hold_buffer(this, ctx, p.buf, p.origin, sink_ci ? sink_ci->region : nullptr,
++                                                2 * PLACE_SEARCH_RADIUS, 2);
++                        if (bel != BelId()) {
++                            if (!p.site)
++                                conv_letter_bufs.push_back(p.key);
++                            conv_letter_total++;
++                            pass_letter_n++;
++                        }
++                    }
++                }
+                 if (bel != BelId()) {
++                    if (p.site) {
++                        conv_site_bufs++;
++                        pass_site_n++;
++                        conv_letter_bufs.push_back(p.key);
++                    }
+                     placed++;
++                    stage_bufs.insert(p.buf->name);
+                     const NetInfo *bin = p.buf->getPort(id_A1);
+                     acted.push_back({p.key, bin ? bin->name : IdString(), p.buf->name});
+                     continue;
+                 }
+                 failed++;
+-                why_tgt[p.key] = "no free LUT bel nearby for a buffer (inside the sink pblock, if it has one)";
++                tags_stale = converge;
++                why_tgt[p.key] = !site_ok ? "a slice whose pins move to the buffer (or the driver's) would not be legal"
++                                          : "no free LUT bel nearby for a buffer (inside the sink pblock, if it has one)";
++                if (!site_ok) {
++                    conv_site_invalid++;
++                    log_info("Hold-fix pass %d: the buffer for %s is refused: a slice whose pins it takes over (or its "
++                             "input's driver) would not be legal (%s).\n",
++                             pass, p.key.c_str(), bad_bel.c_str());
++                }
++
++                if (converge && !(p.site && site_ok && !conv_wide))
++                    conv_failed.insert(p.key);
+                 // reconnect the sink to the original input net, drop the buffer
+                 NetInfo *orig = p.buf->getPort(id_A1);
+                 NetInfo *buf_out = p.buf->getPort(id_O6);
+@@ -1692,9 +2490,13 @@ void XilinxImpl::fixup_hold()
+                     if (orig)
+                         m.first->connectPort(m.second, orig);
+                 }
++                dropped_bufs.insert(p.buf);
+                 ctx->cells.erase(p.buf->name);
+                 if (buf_out)
+                     erase_net(buf_out);
++
++                for (BelId b : edited)
++                    invalidate_logic_tile(b.tile);
+                 // The net is as it was, so it is not one of the touched: a
+                 // net whose buffer never landed must not be ripped up.
+                 const bool the_sink_was_reconnected_to_a_net = (orig != nullptr);
+@@ -1704,8 +2506,8 @@ void XilinxImpl::fixup_hold()
+             for (IdString nn : unbuffered_nets) {
+                 bool still_buffered = false;
+                 for (auto &q : pending) {
+-                    const bool buffer_survived =
+-                            ctx->cells.count(q.buf->name) != 0 && q.buf->getPort(id_A1) != nullptr;
++                    const bool buffer_survived = !dropped_bufs.count(q.buf) && ctx->cells.count(q.buf->name) != 0 &&
++                                                 q.buf->getPort(id_A1) != nullptr;
+                     const bool buffer_still_feeds_this_net = buffer_survived && q.buf->getPort(id_A1)->name == nn;
+                     if (buffer_still_feeds_this_net)
+                         still_buffered = true;
+@@ -1715,9 +2517,16 @@ void XilinxImpl::fixup_hold()
+                     touched_nets.erase(nn);
+             }
+             total_buffers -= failed;
++            if (converge && failed > 0) {
++
++                ctx->assignArchInfo();
++                assign_cell_tags();
++            }
+             const bool some_buffers_had_no_bel = failed != 0;
+             if (some_buffers_had_no_bel)
+-                log_warning("Hold-fix pass %d: %d buffer(s) had no free LUT bel nearby, skipped.\n", pass, failed);
++                log_warning("Hold-fix pass %d: %d buffer(s) had no free LUT bel nearby or would leave a slice not "
++                            "legal (%d so far), skipped.\n",
++                            pass, failed, conv_site_invalid);
+         }
+         if (lutram_left > 0)
+             log_warning("Hold-fix pass %d: %d LUT-RAM arc(s) left: no detour was found and a buffer into a LUT-RAM "
+@@ -1759,8 +2568,45 @@ void XilinxImpl::fixup_hold()
+                 if (source_is_placed)
+                     src_tiles.insert(ctx->nets.at(nn)->driver.cell->bel.tile);
+             }
+-            pool<IdString> ripup(touched_nets.begin(), touched_nets.end());
++
++
++
++            const bool conv_protect = converge && !conv_legacy_rip;
++            if (conv_protect) {
++                for (IdString nn : touched_nets) {
++                    if (!ctx->nets.count(nn))
++                        continue;
++                    NetInfo *net = ctx->nets.at(nn).get();
++                    pool<WireId> keep;
++                    for (auto &u : net->users) {
++                        if (u.cell == nullptr)
++                            continue;
++                        for (WireId sw : ctx->getNetinfoSinkWires(net, u)) {
++                            WireId cur = sw;
++                            for (int guard = 0; guard < 100000; guard++) {
++                                auto it = net->wires.find(cur);
++                                if (it == net->wires.end() || !keep.insert(cur).second)
++                                    break;
++                                if (it->second.pip == PipId())
++                                    break;
++                                cur = ctx->getPipSrcWire(it->second.pip);
++                            }
++                        }
++                    }
++                    std::vector<WireId> dangling;
++                    for (auto &w : net->wires)
++                        if (!keep.count(w.first) && w.second.strength < STRENGTH_LOCKED)
++                            dangling.push_back(w.first);
++                    for (WireId w : dangling)
++                        ctx->unbindWire(w);
++                }
++            }
++            pool<IdString> ripup;
++            if (!conv_protect)
++                ripup.insert(touched_nets.begin(), touched_nets.end());
+             for (auto &n : ctx->nets) {
++                if (conv_protect)
++                    break;
+                 NetInfo *ni = n.second.get();
+                 const bool net_is_not_driven_from_a_touched_source_tile =
+                         ni->driver.cell == nullptr || ni->driver.cell->bel == BelId() ||
+@@ -1777,6 +2623,18 @@ void XilinxImpl::fixup_hold()
+                 if (net_is_free_to_rip_up)
+                     ripup.insert(n.first);
+             }
++            if (getenv("HOLDFIX_VERBOSE") != nullptr) {
++                size_t with_detour = 0, sinks_lost = 0;
++                for (IdString nn : ripup)
++                    if (detour_sinks.count(nn)) {
++                        with_detour++;
++                        sinks_lost += detour_sinks.at(nn).size();
++                    }
++                log_info("Hold-fix pass %d: the re-route rips up %zu net(s) (%zu touched); %zu of them carry hold "
++                         "detours of this or earlier passes (%zu detoured sink(s))%s.\n",
++                         pass, ripup.size(), touched_nets.size(), with_detour, sinks_lost,
++                         conv_protect ? "; protected re-route: only dangling wires" : "");
++            }
+             for (IdString nn : ripup) {
+                 if (!ctx->nets.count(nn))
+                     continue;
+@@ -1793,7 +2651,129 @@ void XilinxImpl::fixup_hold()
+             // retag after any undo erasures so get_tags() stays valid.
+             ctx->assignArchInfo();
+             assign_cell_tags();
+-            router2(ctx, rcfg);
++            if (!converge) {
++                router2(ctx, rcfg);
++            } else {
++
++
++                bool rerouted = true;
++                int handled_errors = 0;
++                {
++                    HeldLog held;
++                    held.begin();
++                    try {
++                        router2(ctx, conv_protect ? rcfg_conv : rcfg);
++                    } catch (const log_execution_error_exception &) {
++                        rerouted = false;
++                    }
++                    handled_errors = held.end(!rerouted);
++                }
++                if (!rerouted) {
++                    log_warning("Hold-fix pass %d: the re-route failed (%d router error line(s) above, shown as "
++                                "warnings: handled here, the build goes on).\n",
++                                pass, handled_errors);
++
++
++                    if (conv_rerun_pass == pass) {
++                        conv_reruns++;
++                    } else {
++                        conv_rerun_pass = pass;
++                        conv_reruns = 1;
++                    }
++                }
++                auto hold_out_pass_buffers = [&]() {
++                    for (const auto &a : acted)
++                        if (a.buf != IdString()) {
++                            conv_failed.insert(a.key);
++                            conv_share_failed.insert(a.key);
++                            excluded_targets.insert(a.key);
++                        }
++                };
++                if (!rerouted && conv_reruns > CONV_MAX_RERUNS) {
++                    log_warning("Hold-fix pass %d: its re-route failed %d times; the routing and netlist of before the "
++                                "pass are back, its buffered targets are held out and the phase ends (-o "
++                                "hold-converge).\n",
++                                pass, conv_reruns);
++                    hold_out_pass_buffers();
++                    restore_snapshot(before_pass);
++                    total_detours = totals_at_pass_start[0];
++                    total_buffers = totals_at_pass_start[1];
++                    total_short_zero = totals_at_pass_start[2];
++                    conv_site_bufs -= pass_site_n;
++                    conv_letter_total -= pass_letter_n;
++                    conv_reroute_fallbacks++;
++                    conv_reroute_given_up++;
++                    conv_legacy_rip = false;
++                    timing_analysis(ctx, false , true , false ,
++                                    true , true );
++                    conv_passes_in[conv_phase]++;
++                    if (!conv_advance(pass + 1, "the re-route of the last pass failed for good"))
++                        break;
++                    continue;
++                }
++                if (!rerouted && !conv_protect && conv_lutram_bufs.empty() && conv_letter_bufs.empty()) {
++
++                    log_warning("Hold-fix pass %d: the full re-route failed as well; the routing and netlist of before "
++                                "the pass are back and the pass runs again without its buffered targets "
++                                "(-o hold-converge).\n",
++                                pass);
++                    hold_out_pass_buffers();
++                    restore_snapshot(before_pass);
++                    total_detours = totals_at_pass_start[0];
++                    total_buffers = totals_at_pass_start[1];
++                    total_short_zero = totals_at_pass_start[2];
++                    conv_site_bufs -= pass_site_n;
++                    conv_letter_total -= pass_letter_n;
++                    conv_reroute_fallbacks++;
++                    conv_legacy_rip = false;
++                    timing_analysis(ctx, false , true , false ,
++                                    true , true );
++                    pass--;
++                    continue;
++                }
++                if (!rerouted && (!conv_lutram_bufs.empty() || !conv_letter_bufs.empty())) {
++
++
++                    log_warning("Hold-fix pass %d: the re-route failed with %zu LUT-RAM pin buffer(s) and %zu bypass "
++                                "or shared-slice buffer(s); the routing and netlist of before the pass are back and the "
++                                "pass runs again without them (-o hold-converge).\n",
++                                pass, conv_lutram_bufs.size(), conv_letter_bufs.size());
++                    restore_snapshot(before_pass);
++                    total_detours = totals_at_pass_start[0];
++                    total_buffers = totals_at_pass_start[1];
++                    total_short_zero = totals_at_pass_start[2];
++                    conv_site_bufs -= pass_site_n;
++                    conv_letter_total -= pass_letter_n;
++                    for (const auto &k : conv_lutram_bufs) {
++                        conv_lutram_nobuf.insert(k);
++                        conv_failed.insert(k);
++                    }
++                    for (const auto &k : conv_letter_bufs) {
++                        conv_failed.insert(k);
++                        conv_share_failed.insert(k);
++                    }
++                    conv_reroute_fallbacks++;
++                    timing_analysis(ctx, false , true , false ,
++                                    true , true );
++                    pass--;
++                    continue;
++                }
++                if (!rerouted) {
++                    log_warning("Hold-fix pass %d: the protected re-route failed; the routing and netlist of before the "
++                                "pass are back and the pass runs again with the full re-route (-o hold-converge).\n",
++                                pass);
++                    restore_snapshot(before_pass);
++                    total_detours = totals_at_pass_start[0];
++                    total_buffers = totals_at_pass_start[1];
++                    total_short_zero = totals_at_pass_start[2];
++                    conv_reroute_fallbacks++;
++                    conv_legacy_rip = true;
++                    timing_analysis(ctx, false , true , false ,
++                                    true , true );
++                    pass--;
++                    continue;
++                }
++            }
+         }
+ 
+         // 4. Re-analyse.  Detours changed routing directly; feedthroughs via the
+@@ -2054,6 +3034,40 @@ void XilinxImpl::fixup_hold()
+                     fb_pass = -1;
+                     fb_rounds = 0;
+                 }
++                if (converge) {
++
++                    size_t held = 0;
++                    for (auto &a : acted) {
++                        excluded_targets.insert(a.key);
++                        if (conv_suspects.insert(a.key).second) {
++                            conv_suspect_total++;
++                            held++;
++                        }
++                    }
++                    for (auto &k : fb_excluded)
++                        if (conv_suspects.insert(k).second) {
++                            conv_suspect_total++;
++                            held++;
++                        }
++                    fb_excluded.clear();
++                    log_warning("Hold-fix pass %d undone: %s after it; the routing and netlist of before the pass are "
++                                "back, its %zu fix(es) are held out of this phase and the fix goes on "
++                                "(-o hold-converge).\n",
++                                pass, broken.c_str(), held);
++                    restore_snapshot(before_pass);
++                    total_detours = totals_at_pass_start[0];
++                    total_buffers = totals_at_pass_start[1];
++                    total_short_zero = totals_at_pass_start[2];
++                    timing_analysis(ctx, false , true , false ,
++                                    true , true );
++                    conv_legacy_rip = false;
++                    conv_phase_passes++;
++                    conv_passes_in[conv_phase]++;
++                    if (++conv_stall >= CONV_STALL || conv_phase_passes >= CONV_PHASE_PASSES)
++                        if (!conv_advance(pass + 1, "no gain in the last passes"))
++                            break;
++                    continue;
++                }
+                 log_warning("Hold-fix pass %d undone: %s after it; the routing and netlist of before the pass are "
+                             "back and the fix stops.\n",
+                             pass, broken.c_str());
+@@ -2078,7 +3092,14 @@ void XilinxImpl::fixup_hold()
+                                         fb_taken_pass, fb_first_n, fb_rounds));
+ 
+ 
++
++
+             for (auto &k : fb_excluded) {
++                if (converge) {
++                    if (conv_suspects.insert(k).second)
++                        conv_suspect_total++;
++                    continue;
++                }
+                 excluded_targets.erase(k);
+                 fb_released.insert(k);
+             }
+@@ -2089,6 +3110,108 @@ void XilinxImpl::fixup_hold()
+         if (budget_used_up)
+             break;
+         bool pass_changed_nothing = detoured == 0 && placed == 0 && short_zero == 0;
++        if (converge) {
++            conv_legacy_rip = false;
++
++            std::string met_broken;
++            if (conv_forced) {
++                for (auto &e : fmax_at_entry) {
++                    auto it = ctx->timing_result.clock_fmax.find(e.first);
++                    if (it != ctx->timing_result.clock_fmax.end() && e.second.achieved >= e.second.constraint &&
++                        it->second.achieved < e.second.constraint) {
++                        met_broken = stringf("clock '%s' met its constraint at the entry of the fix (%.2f MHz) and "
++                                             "misses it after the pass (%.2f MHz, constraint %.2f)",
++                                             e.first.c_str(ctx), e.second.achieved, it->second.achieved,
++                                             e.second.constraint);
++                        break;
++                    }
++                }
++            }
++            if (!met_broken.empty()) {
++                log_warning("Hold-fix pass %d undone: %s; phase 2 stops (-o hold-converge).\n", pass,
++                            met_broken.c_str());
++                restore_snapshot(before_pass);
++                total_detours = totals_at_pass_start[0];
++                total_buffers = totals_at_pass_start[1];
++                total_short_zero = totals_at_pass_start[2];
++                timing_analysis(ctx, false , true , false ,
++                                true , true );
++                conv_met_stop = true;
++                break;
++            }
++
++
++            if (conv_forced && converge_cost_cap >= 0 && conv_wns_phase2_set) {
++                const delay_t w = setup_wns();
++                const delay_t w_neg = std::min<delay_t>(w, 0), start_neg = std::min<delay_t>(conv_wns_phase2, 0);
++                if (w_neg < start_neg - converge_cost_cap) {
++                    log_warning("Hold-fix pass %d undone: the setup WNS %.3f ns is more than %d ps below the lesser of 0 "
++                                "and its value at the start of phase 2 (%.3f ns, -o hold-converge-cost); the fix "
++                                "stops.\n",
++                                pass, ctx->getDelayNS(w), int(converge_cost_cap), ctx->getDelayNS(conv_wns_phase2));
++                    restore_snapshot(before_pass);
++                    total_detours = totals_at_pass_start[0];
++                    total_buffers = totals_at_pass_start[1];
++                    total_short_zero = totals_at_pass_start[2];
++                    timing_analysis(ctx, false , true , false ,
++                                    true , true );
++                    conv_cost_stop = true;
++                    break;
++                }
++            }
++            const size_t nv_now = ctx->timing_result.min_delay_violations.size();
++            if (conv_forced && nv_now >= conv_nv_start && setup_wns() < conv_wns_start) {
++
++
++                log_warning("Hold-fix pass %d undone: it fixed no hold violation (%zu -> %zu) and cost setup "
++                            "(-o hold-converge phase 2); its endpoints are left.\n",
++                            pass, conv_nv_start, nv_now);
++                restore_snapshot(before_pass);
++                total_detours = totals_at_pass_start[0];
++                total_buffers = totals_at_pass_start[1];
++                total_short_zero = totals_at_pass_start[2];
++                timing_analysis(ctx, false , true , false ,
++                                true , true );
++                for (const auto &a : acted)
++                    if (conv_key_eps.count(a.key))
++                        for (const auto &e : conv_key_eps.at(a.key))
++                            conv_ep[e.first].level = std::min(std::max(conv_ep[e.first].level + 1, 2), 3);
++                conv_p2_undone++;
++                conv_phase_passes++;
++                conv_passes_in[conv_phase]++;
++                if (++conv_stall >= CONV_STALL || conv_phase_passes >= CONV_PHASE_PASSES)
++                    break;
++                continue;
++            }
++            for (const auto &a : acted) {
++                if (excluded_targets.count(a.key) || !conv_key_eps.count(a.key))
++                    continue;
++                for (const auto &e : conv_key_eps.at(a.key)) {
++                    ConvEp &ce = conv_ep[e.first];
++                    ce.acted_sum = e.second;
++                    ce.pending = true;
++                }
++            }
++            if (conv_forced)
++                conv_forced_fixes += detoured + placed + short_zero;
++            conv_phase_passes++;
++            conv_passes_in[conv_phase]++;
++            const size_t nv = ctx->timing_result.min_delay_violations.size();
++            if (nv < conv_best) {
++                conv_best = nv;
++                conv_stall = 0;
++            } else {
++                conv_stall++;
++            }
++            if (nv == 0)
++                break;
++            if (pass_changed_nothing || conv_stall >= CONV_STALL || conv_phase_passes >= CONV_PHASE_PASSES)
++                if (!conv_advance(pass + 1, pass_changed_nothing ? "the last pass changed nothing"
++                                            : conv_stall >= CONV_STALL ? "no gain in the last passes"
++                                                                       : "the pass limit of the phase"))
++                    break;
++            continue;
++        }
+         if (pass_changed_nothing)
+             break;
+     }
+@@ -2213,8 +3336,11 @@ void XilinxImpl::fixup_hold()
+     if (search_budget > 0)
+         log_info("Hold-fix: detour search kept %d at the guard, %d at zero slack, found none for %d (%ld expansions).\n",
+                  search_stats.guard, search_stats.zero, search_stats.failed, search_stats.expansions);
++    delay_t closing_cost = 0;
+     if (report_wns) {
+         const delay_t wns_after = setup_wns();
++        if (wns_before != std::numeric_limits<delay_t>::max() && wns_after != std::numeric_limits<delay_t>::max())
++            closing_cost = std::max<delay_t>(0, wns_before - wns_after);
+         auto ns = [this](delay_t d) {
+             return d == std::numeric_limits<delay_t>::max() ? std::string("none") : stringf("%.3f ns", ctx->getDelayNS(d));
+         };
+@@ -2247,40 +3373,78 @@ void XilinxImpl::fixup_hold()
+     }
+ 
+ 
+-    size_t below0_left = 0;
++    size_t below0_left = 0, conv_left_guard = 0, verdict_fail_at0_left = 0;
+     delay_t worst_below0 = 0;
++    pool<std::string> below0_left_keys, unbounded_left_keys;
+ 
+ 
+ 
+     {
+         std::vector<std::tuple<IdString, IdString, delay_t>> lefts;
+-        pool<std::pair<IdString, IdString>> seen_left;
++
++
++
++        dict<std::pair<IdString, IdString>, size_t> left_at;
++        pool<std::pair<IdString, IdString>> vio_eps;
++        auto keep_worst = [&](IdString c, IdString p, delay_t s) {
++            auto ins = left_at.emplace(std::make_pair(c, p), lefts.size());
++            if (ins.second)
++                lefts.emplace_back(c, p, s);
++            else if (s < std::get<2>(lefts.at(ins.first->second)))
++                std::get<2>(lefts.at(ins.first->second)) = s;
++        };
+         std::vector<std::tuple<IdString, IdString, delay_t>> sorted_band = band;
+         std::sort(sorted_band.begin(), sorted_band.end(),
+                   [](const std::tuple<IdString, IdString, delay_t> &a, const std::tuple<IdString, IdString, delay_t> &b) {
+                       return std::get<2>(a) < std::get<2>(b);
+                   });
+         for (auto &x : sorted_band)
+-            if (seen_left.insert({std::get<0>(x), std::get<1>(x)}).second)
+-                lefts.push_back(x);
++            keep_worst(std::get<0>(x), std::get<1>(x), std::get<2>(x));
+         for (const auto &cp : ctx->timing_result.min_delay_violations) {
+             for (auto it = cp.segments.rbegin(); it != cp.segments.rend(); ++it)
+                 if (it->type == CriticalPath::Segment::Type::ROUTING && it->to.first != IdString()) {
+                     delay_t sum = 0;
+                     for (const auto &sg : cp.segments)
+                         sum += sg.delay;
+-                    if (seen_left.insert({it->to.first, it->to.second}).second)
+-                        lefts.emplace_back(it->to.first, it->to.second, sum);
++
++
++                    if (sum > -hold_unmodelled / 2 && bool(hold_model_hook.adjust)) {
++                        delay_t g = hold_model_hook.guard;
++                        if (verdict_rule && !warn_mode) {
++                            const CellInfo *vc = ctx->cells.count(it->to.first) ? ctx->cells.at(it->to.first).get()
++                                                                                : nullptr;
++                            const bool icap = vc != nullptr && (vc->type == ctx->id("ICAP_ICAP") || vc->type == id_ICAPE2);
++                            g = icap ? hold_model_hook.guard : 0;
++                        }
++                        sum = vio_slack(cp, sum, g);
++                    }
++                    keep_worst(it->to.first, it->to.second, sum);
++                    vio_eps.insert({it->to.first, it->to.second});
+                     break;
+                 }
+         }
+         for (auto &x : lefts) {
+             const delay_t sl = std::get<2>(x);
+-            if (sl >= 0 || sl <= -hold_unmodelled / 2)
++            const std::string lk = std::get<0>(x).str(ctx) + "/" + std::get<1>(x).str(ctx);
++            if (sl > -hold_unmodelled / 2 && sl < hold_model_hook.guard)
++                conv_left_guard++;
++
++
++            if (sl >= 0 && vio_eps.count({std::get<0>(x), std::get<1>(x)}))
++                verdict_fail_at0_left++;
++            if (sl <= -hold_unmodelled / 2) {
++
++                unbounded_left_keys.insert(lk);
+                 continue;
++            }
++            if (sl >= 0)
++                continue;
++            below0_left_keys.insert(lk);
+             if (below0_left == 0 || sl < worst_below0)
+                 worst_below0 = sl;
+             below0_left++;
++            if (converge && below0_left <= 20)
++                conv_describe(std::get<0>(x), std::get<1>(x), sl);
+         }
+         auto reason_of = [&](IdString cell, IdString port) {
+             const std::string ek = cell.str(ctx) + "/" + hold_pin_key(port.str(ctx));
+@@ -2376,6 +3540,23 @@ void XilinxImpl::fixup_hold()
+                 << "\t" << blk << "\t" << blk_s << "\t" << blk_dom << "\t" << nsinks << "\n";
+         }
+     }
++
++
++
++    size_t fixed_eps = 0, unb_from_vio = 0;
++    for (const auto &k : eps_below0_before) {
++        if (unbounded_left_keys.count(k))
++            unb_from_vio++;
++        else if (!below0_left_keys.count(k))
++            fixed_eps++;
++    }
++    const size_t unb_left = unbounded_left_keys.size();
++    const size_t remaining_eps = below0_left + unb_left;
++    std::string unb_note;
++    if (unb_left > 0 || !eps_unbounded_before.empty())
++        unb_note = stringf("; %zu hold check(s) the model cannot bound left (%zu of them below 0 at the entry, %zu "
++                           "unbounded at the entry), counted as remaining",
++                           unb_left, unb_from_vio, eps_unbounded_before.size());
+     std::string fb_summary;
+     if (undo_fallback) {
+         for (auto &e : fb_events)
+@@ -2394,19 +3575,73 @@ void XilinxImpl::fixup_hold()
+                      ? stringf("; %d fix(es) taken out by target in %d rerun(s)", targets_taken_out, target_undo_rounds).c_str()
+                      : "",
+              fb_summary.c_str());
+-
+-
+-    if (below0_left > 0)
+-        log_info("Hold-fix verdict: %zu hold violation(s) counted; %zu endpoint(s) left below 0 hold slack (the worst "
+-                 "%d ps)%s.\n",
+-                 left, below0_left, int(worst_below0),
++    if (converge) {
++        const delay_t none = std::numeric_limits<delay_t>::max();
++        const delay_t wns_end = setup_wns();
++        auto ns = [this, none](delay_t d) {
++            return d == none ? std::string("none") : stringf("%.3f ns", ctx->getDelayNS(d));
++        };
++        const delay_t wns_entry = report_wns ? wns_before : wns_end;
++        const delay_t cost = wns_entry != none && wns_end != none ? std::max<delay_t>(0, wns_entry - wns_end) : 0;
++        std::string clocks;
++        for (auto &e : fmax_at_entry) {
++            auto it = ctx->timing_result.clock_fmax.find(e.first);
++            if (it == ctx->timing_result.clock_fmax.end())
++                continue;
++            clocks += stringf("; clock '%s' %.2f -> %.2f MHz", e.first.c_str(ctx), e.second.achieved, it->second.achieved);
++        }
++        std::string ph2 = "; phase 2 not reached";
++        if (conv_wns_phase2_set) {
++            const delay_t c2 = conv_wns_phase2 != none && wns_end != none
++                                       ? std::max<delay_t>(0, conv_wns_phase2 - wns_end)
++                                       : 0;
++            ph2 = stringf("; phase 2: %d fix(es), setup WNS %s -> %s, cost %d ps%s", conv_forced_fixes,
++                          ns(conv_wns_phase2).c_str(), ns(wns_end).c_str(), int(c2),
++                          conv_cost_stop ? ", stopped by -o hold-converge-cost" : "");
++        }
++
++
++        log_info("Hold-fix converge: violations before %zu, fixed %zu, remaining %zu%s; below the %d ps guard band "
++                 "%zu before, %zu after; setup cost %d ps (WNS %s -> %s)%s%s; passes %d / %d / %d by phase, %d fix(es) "
++                 "held out for setup, %d re-route(s) run again, %d fix(es) that left the endpoint's slack where it "
++                 "was, %d phase 2 pass(es) undone, %d bypass buffer(s) on in-site D arcs, %d buffer(s) refused (a "
++                 "slice would not be legal), %d buffer(s) in a shared slice or letter, %d pass(es) given up after "
++                 "failed re-routes%s.\n",
++                 conv_ep_below0_before, fixed_eps, remaining_eps,
++                 (below0_left > 0 ? stringf(" (the worst %d ps)", int(worst_below0)) : std::string())
++                         .append(unb_note)
++                         .c_str(),
++                 int(hold_model_hook.guard), conv_ep_before, conv_left_guard, int(cost),
++                 ns(wns_entry).c_str(), ns(wns_end).c_str(), clocks.c_str(), ph2.c_str(), conv_passes_in[0],
++                 conv_passes_in[1], conv_passes_in[2], conv_suspect_total, conv_reroute_fallbacks, conv_ineffective,
++                 conv_p2_undone, conv_site_bufs, conv_site_invalid, conv_letter_total, conv_reroute_given_up,
++                 conv_met_stop ? "; phase 2 stopped: it would break a met clock" : "");
++    }
++
++
++
++
++
++    if (left == 0 && remaining_eps == 0)
++        log_info("Hold-fix verdict: %zu hold violation(s) remain.\n", left);
++    else {
++        std::string what = stringf("%zu endpoint(s) left below 0 hold slack", below0_left);
++        if (below0_left > 0)
++            what += stringf(" (the worst %d ps)", int(worst_below0));
++        if (unb_left > 0)
++            what += stringf(", %zu hold check(s) the model cannot bound", unb_left);
++        if (verdict_fail_at0_left > 0)
++            what += stringf(", %zu endpoint(s) failing the verdict at 0 slack or above (ICAPE2 guard band or "
++                            "-o hold-strict; not counted as remaining)",
++                            verdict_fail_at0_left);
++        log_info("Hold-fix verdict: %zu hold violation(s) counted; %s; remaining %zu%s.\n", left, what.c_str(),
++                 remaining_eps,
+                  warn_mode && left == 0
+                          ? stringf(", reported as warnings, not failing (%s)",
+                                    args.options.count("hold-warn") ? "-o hold-warn" : "the budget is used up")
+                                    .c_str()
+                          : "");
+-    else
+-        log_info("Hold-fix verdict: %zu hold violation(s) remain.\n", left);
++    }
+ 
+ 
+     if (left > 0) {
+@@ -2415,6 +3650,81 @@ void XilinxImpl::fixup_hold()
+         else
+             log_nonfatal_error("Hold/min time violation: %zu remain after hold-fix\n", left);
+     }
++
++
++
++    if (bool(hold_model_hook.adjust)) {
++        const size_t fixed = fixed_eps;
++
++        std::string met_missed;
++        for (auto &e : fmax_at_entry) {
++            auto it = ctx->timing_result.clock_fmax.find(e.first);
++            if (it != ctx->timing_result.clock_fmax.end() && e.second.achieved >= e.second.constraint &&
++                it->second.achieved < e.second.constraint)
++                met_missed += stringf("%sclock '%s' met its constraint at the entry (%.2f MHz) and misses it now "
++                                      "(%.2f MHz, constraint %.2f)",
++                                      met_missed.empty() ? "; " : ", ", e.first.c_str(ctx), e.second.achieved,
++                                      it->second.achieved, e.second.constraint);
++        }
++        std::string tail = converge ? "" : " (without -o hold-converge)";
++        if (partitioned)
++            tail += stringf(" (no fix was run: partitioned build, %s)", partition_why.c_str());
++        tail += met_missed;
++        if (remaining_eps > 0)
++            log_warning("HOLD NOT CLOSED: %zu endpoint(s) left below 0 hold slack%s, %zu hold check(s) the model "
++                        "cannot bound (the timer fails them); violations before %zu (+%zu unbounded), fixed %zu, "
++                        "remaining %zu, setup cost %d ps%s.\n",
++                        below0_left, below0_left > 0 ? stringf(" (the worst %d ps)", int(worst_below0)).c_str() : "",
++                        unb_left, conv_ep_below0_before, eps_unbounded_before.size(), fixed, remaining_eps,
++                        int(closing_cost), tail.c_str());
++        else if (closing_cost > 0 || !met_missed.empty())
++            log_warning("Hold-fix result: violations before %zu, fixed %zu, remaining 0, setup cost %d ps%s.\n",
++                        conv_ep_below0_before, fixed, int(closing_cost), tail.c_str());
++        else
++            log_info("Hold-fix result: violations before %zu, fixed %zu, remaining 0, setup cost %d ps%s.\n",
++                     conv_ep_below0_before, fixed, int(closing_cost), tail.c_str());
++    }
++
++
++
++    if (converge) {
++        std::vector<BelId> bels;
++        for (IdString bn : stage_bufs) {
++            if (!ctx->cells.count(bn))
++                continue;
++            CellInfo *b = ctx->cells.at(bn).get();
++            if (b->bel != BelId())
++                bels.push_back(b->bel);
++            const NetInfo *bi = b->getPort(id_A1), *bo = b->getPort(id_O6);
++            if (bi != nullptr && bi->driver.cell != nullptr && bi->driver.cell->bel != BelId())
++                bels.push_back(bi->driver.cell->bel);
++            if (bo != nullptr)
++                for (auto &u : bo->users)
++                    if (u.cell != nullptr && u.cell->bel != BelId())
++                        bels.push_back(u.cell->bel);
++        }
++        if (!bels.empty()) {
++            ctx->assignArchInfo();
++            assign_cell_tags();
++            for (BelId b : bels)
++                invalidate_logic_tile(b.tile);
++            std::vector<std::string> bad;
++            for (BelId b : bels)
++                if (!isBelLocationValid(b)) {
++                    const CellInfo *c = ctx->getBoundBelCell(b);
++                    bad.push_back(stringf("%s at %s", c ? ctx->nameOf(c) : "(none)", ctx->nameOfBel(b)));
++                }
++            if (!bad.empty()) {
++                for (size_t i = 0; i < bad.size() && i < 10; i++)
++                    log_warning("Hold-fix: not legal after the fix: %s\n", bad[i].c_str());
++                log_error("Hold-fix: %zu cell(s) the fix placed or moved a pin of are in a slice that is not legal "
++                          "(the first are listed above).\n",
++                          bad.size());
++            }
++            log_info("Hold-fix: legality check: %zu buffer(s), %zu cell position(s) checked, all legal.\n",
++                     stage_bufs.size(), bels.size());
++        }
++    }
+ }
+ 
+ NEXTPNR_NAMESPACE_END
+diff --git a/himbaechel/uarch/xilinx/xilinx.cc b/himbaechel/uarch/xilinx/xilinx.cc
+index 62bcdae7..d2442af5 100644
+--- a/himbaechel/uarch/xilinx/xilinx.cc
++++ b/himbaechel/uarch/xilinx/xilinx.cc
+@@ -114,6 +114,34 @@ po::options_description XilinxImpl::getUArchOptions()
+                            "and 0.5 % of the clock's achieved period at the start of the fix; a clock that met its "
+                            "constraint gets none), else half of its fixes, the nearest to that path first, are taken "
+                            "back until it is");
++    specific.add_options()("hold-converge", po::value<std::string>()->implicit_value("1"),
++                           "[0|1]: with -o hold-model -o hold-fix, run the fix until no hold violation is left or no "
++                           "pass gains any more (default 0): a re-route that moves no routing it does not need, fixes "
++                           "that cost setup held out and retried with a wider search, and then the violations left "
++                           "fixed with no setup guard; a closing line gives violations before, fixed, remaining and the "
++                           "setup cost (remaining = endpoints below 0 model slack plus hold checks the model cannot "
++                           "bound, the worst launch domain of each endpoint; the verdict line repeats it. An endpoint "
++                           "the verdict fails at 0 slack or above, an ICAPE2 pin below the guard band or any pin under "
++                           "-o hold-strict, is named in the verdict line but not counted as remaining. Under "
++                           "set_min_delay -through the timer can stop its path at the -through pin; such a check has "
++                           "no model bound and counts as remaining)");
++    specific.add_options()("hold-lutram", po::value<std::string>(),
++                           "0|1: with -o hold-converge, whether a LUT-RAM input pin may take a hold buffer in the "
++                           "later phases (a LUT1 identity buffer, a plain logic LUT in a free slice, in front of every "
++                           "pin of the net in the LUT-RAM's tile); 0: detours only (default 1)");
++    specific.add_options()("hold-bypass", po::value<std::string>(),
++                           "0|1: with -o hold-converge, whether a flip-flop D fed from inside its own slice may take a "
++                           "buffer on that arc (D then enters through the slice's bypass pin) once fixes on the paths "
++                           "before it left its hold slack where it was (default 0)");
++    specific.add_options()("hold-share", po::value<std::string>(),
++                           "0|1|2: with -o hold-converge, whether a hold buffer that finds no free tile may take a free "
++                           "slice of a tile in use (1, 2), then a free letter (6LUT and 5LUT, no route-through) of a "
++                           "slice in use that holds no LUT-RAM, shift register, carry or wide mux (2) (default 1)");
++    specific.add_options()("hold-converge-cost", po::value<std::string>(),
++                           "PS|none: with -o hold-converge, a pass of its last phase (fixes at a setup cost) that takes "
++                           "the setup WNS more than PS below the lesser of 0 and its value at the start of that phase "
++                           "is undone and the fix stops (default 100; slack spent above 0 is not counted); whatever this says, a pass that makes a clock miss a constraint it met "
++                           "at the entry of the fix is undone and the phase stops");
+     specific.add_options()("hold-warn", "with -o hold-model -o hold-fix: what the model leaves below the guard band after "
+                            "the fix is a warning (count and the five worst); hold never fails the run");
+     specific.add_options()("hold-strict", "with -o hold-model -o hold-fix: the build fails on every endpoint left below the "
+@@ -430,6 +458,17 @@ void XilinxImpl::notifyBelChange(BelId bel, CellInfo *cell)
+         update_bram_bel(bel, cell);
+ }
+ 
++void XilinxImpl::invalidate_logic_tile(int tile)
++{
++    if (tile < 0 || tile >= int(tile_status.size()) || !tile_status.at(tile).lts)
++        return;
++    auto &ts = *(tile_status.at(tile).lts);
++    for (int i = 0; i < 8; i++) {
++        ts.eights[i].dirty = true;
++        ts.halfs[i].dirty = true;
++    }
++}
++
+ void XilinxImpl::update_logic_bel(BelId bel, CellInfo *cell)
+ {
+     int z = ctx->getBelLocation(bel).z;
+diff --git a/himbaechel/uarch/xilinx/xilinx.h b/himbaechel/uarch/xilinx/xilinx.h
+index a4e4a781..e8421760 100644
+--- a/himbaechel/uarch/xilinx/xilinx.h
++++ b/himbaechel/uarch/xilinx/xilinx.h
+@@ -146,6 +146,10 @@ struct XilinxImpl : HimbaechelAPI
+     void notifyBelChange(BelId bel, CellInfo *cell) override;
+     void update_logic_bel(BelId bel, CellInfo *cell);
+     void update_bram_bel(BelId bel, CellInfo *cell);
++
++
++
++    void invalidate_logic_tile(int tile);
+ 
+     bool isBelLocationValid(BelId bel, bool explain_invalid = false) const override;
+     bool xc7_logic_tile_valid(IdString tileType, const LogicTileStatus &lts) const;
+@@ -168,6 +172,11 @@ struct XilinxImpl : HimbaechelAPI
+     IdString carry_di_ids[4];
+     bool lane_ff_uses_x(const LogicTileStatus &lts, int i) const;
+     bool lane_x_o5carry_violation(const LogicTileStatus &lts, int i) const;
++
++
++
++    bool lut_a6_tie_exempt = false;
++    int lut6_logic_inputs(const LogicTileStatus &lts, int i) const;
+ 
+     // Pips
+     // Lazily-built copy of fasm.cc's pseudo-pip table, so is_pip_unavail can
+diff --git a/himbaechel/uarch/xilinx/xilinx_place.cc b/himbaechel/uarch/xilinx/xilinx_place.cc
+index 54f748e8..853bdd43 100644
+--- a/himbaechel/uarch/xilinx/xilinx_place.cc
++++ b/himbaechel/uarch/xilinx/xilinx_place.cc
+@@ -72,6 +72,21 @@ bool XilinxImpl::lane_ff_uses_x(const LogicTileStatus &lts, int i) const
+     return false;
+ }
+ 
++int XilinxImpl::lut6_logic_inputs(const LogicTileStatus &lts, int i) const
++{
++    const CellInfo *l6c = lts.cells[(i << 4) | BEL_6LUT];
++    auto l6 = get_tags(l6c);
++    if (l6 == nullptr)
++        return 0;
++    int n = l6->lut.input_count;
++    if (lut_a6_tie_exempt && n > 0 && lts.cells[(i << 4) | BEL_5LUT] != nullptr) {
++        const NetInfo *a6 = l6c->getPort(id_A6);
++        if (a6 != nullptr && l6->lut.input_sigs[n - 1] == a6 && a6->name == ctx->id("$PACKER_VCC_NET"))
++            n--;
++    }
++    return n;
++}
++
+ bool XilinxImpl::lane_x_o5carry_violation(const LogicTileStatus &lts, int i) const
+ {
+     CellInfo *l6c = lts.cells[(i << 4) | BEL_6LUT];
+@@ -82,7 +97,7 @@ bool XilinxImpl::lane_x_o5carry_violation(const LogicTileStatus &lts, int i) con
+     auto l5 = get_tags(l5c);
+     if (l6 == nullptr || l5 == nullptr || l6->lut.is_memory || l6->lut.is_srl || l5->lut.is_memory || l5->lut.is_srl)
+         return false;
+-    if (l6->lut.input_count != 5 || l5->lut.input_count != 5)
++    if (lut6_logic_inputs(lts, i) != 5 || l5->lut.input_count != 5)
+         return false;
+     CellInfo *carry4_cell = lts.cells[((i / 4) << 6) | BEL_CARRY4];
+     if (carry4_cell == nullptr || l5->lut.output_count < 1 || l5->lut.output_sigs[0] == nullptr)
+@@ -304,18 +319,21 @@ bool XilinxImpl::xc7_logic_tile_valid(IdString tile_type, const LogicTileStatus
+                     // shared by construction (Vivado packs two SRL16Es per
+                     // slot routinely).  (Port of nextpnr-xilinx.)
+                     bool srl_pair = lut6->lut.is_srl && lut5->lut.is_srl;
++
++
++                    const int lut6_inputs = lut6_logic_inputs(lts, i);
+                     // If all 6 inputs or 2 outputs are used, 5LUT can't also be present
+-                    bool lut6_uses_whole_lut = lut6->lut.input_count == 6 || lut6->lut.output_count == 2;
++                    bool lut6_uses_whole_lut = lut6_inputs == 6 || lut6->lut.output_count == 2;
+                     bool lut6_excludes_lut5 = !srl_pair && lut6_uses_whole_lut;
+                     if (lut6_excludes_lut5) {
+                         DBG();
+                         return false;
+                     }
+                     // If more than 5 total inputs are used, need to check number of shared input
+-                    bool must_share_inputs = !srl_pair && (lut6->lut.input_count + lut5->lut.input_count) > 5;
++                    bool must_share_inputs = !srl_pair && (lut6_inputs + lut5->lut.input_count) > 5;
+                     if (must_share_inputs) {
+-                        int shared = 0, need_shared = (lut6->lut.input_count + lut5->lut.input_count - 5);
+-                        for (int j = 0; j < lut6->lut.input_count; j++) {
++                        int shared = 0, need_shared = (lut6_inputs + lut5->lut.input_count - 5);
++                        for (int j = 0; j < lut6_inputs; j++) {
+                             for (int k = 0; k < lut5->lut.input_count; k++) {
+                                 if (lut6->lut.input_sigs[j] == lut5->lut.input_sigs[k])
+                                     shared++;

@@ -27,8 +27,23 @@ TCL_EQUIV (versions shown to behave identically); a result without tcl_md5.txt (
 two unrecorded results pass, a recorded and an unrecorded one stop unless EXACT_TCL_UNRECORDED=1.
 flow/tcl_fingerprint.py writes an inferred tcl_md5.txt for an old result from the script echo in its Vivado log.
 
+O6-exit description of a full import (fimp_desc): one full_import.tcl md5 gives several descriptions, chosen by the
+environment, so for a full import the description is part of the Tcl key ("desc:v2", "desc:v1", "desc:X-free",
+"desc:X-pins", "desc:X", "desc:?") and tcl_pair_check also refuses two full imports of different descriptions when
+either side is unrecorded:
+  fimp-v2                     the default since the fimp-v2 merge: a 6LUT output's xMUX exit by the tile pip
+  fimp-v1 (site-pip O6 exit)  FIMP_O6EXIT=site, and EVERY full import made before the fimp-v2 merge
+  X free pins / X our pins    FIMP_ROUTES=free / 0 (placement-faithful, the reference router routes); our-pins X keeps
+                              the site-pip O6 exit (surcharge), free-pin X has the router's own form
+Read from fimp_desc.txt (written by full_import.tcl from the fimp-v2 merge on); for older results derived from
+verdict.txt: the token o6exit_tile_nets = fimp-v2 (branch impm opt-in imports), FAITHFUL_PLACEMENT / o6exit_tile_ignored
+or a tag fimpf* / fimpx* = X, else fimp-v1. Rules: never compare v1 with v2 (re-import both sides); the routing loss
+of a fimp-v2 import is measured against the free-pin X only (flow/fimp_cmp.py); the split / composed-pair paths are
+fimp-v1 only (flow/fimp_compose.py, flow/fimp_merge.py refuse fimp-v2).
+
   python3 flow/exact_mode.py DIR...   prints the mode of each result
   python3 flow/exact_mode.py --tcl DIR...   prints the Tcl versions (canonical) of each result
+  python3 flow/exact_mode.py --desc DIR...  prints the O6-exit description label of each full import
 """
 import os
 import re
@@ -56,9 +71,18 @@ TCL_EQUIV = {
         frozenset({"full_import.tcl:af91f048", "mux_group.tcl:94ace6ae"}),
 }
 TCL_CLASSES = {
-    frozenset({"full_import.tcl:af91f048", "mux_group.tcl:94ace6ae"}): "full import, multi-root nets chained (default)",
+    frozenset({"full_import.tcl:1913546b", "mux_group.tcl:94ace6ae"}):
+        "full import, O6-exit description by FIMP_O6EXIT: default fimp-v2, site = fimp-v1",
+    frozenset({"full_import.tcl:953df86d", "mux_group.tcl:94ace6ae"}):
+        "full import, branch impm, opt-in FIMP_O6EXIT=tile",
+    frozenset({"full_import.tcl:0a1a6a24", "mux_group.tcl:94ace6ae"}):
+        "full import, branch impm, opt-in FIMP_O6EXIT=tile",
+    frozenset({"full_import.tcl:af91f048", "mux_group.tcl:94ace6ae"}):
+        "full import, multi-root nets chained (fimp-v1 default before the fimp-v2 merge)",
     frozenset({"full_import.tcl:a90ab8b6", "mux_group.tcl:0496b981"}): "full import, old class (one root per split net)",
 }
+DESC_LABEL = {"v2": "fimp-v2", "v1": "fimp-v1 (site-pip O6 exit)", "X-free": "X free pins",
+              "X-pins": "X our pins (site-pip O6 exit)", "X": "X (form not recorded)", "?": "description unknown"}
 
 
 def _text(f):
@@ -186,12 +210,46 @@ def tcl_key(d):
         if len(p) >= 2 and not ln.startswith("#"):
             key.add(f"{p[1].lstrip('*')}:{p[0][:8]}")
     key = frozenset(key)
-    return TCL_EQUIV.get(key, key)
+    key = TCL_EQUIV.get(key, key)
+    if any(k.startswith("full_import.tcl:") for k in key):
+        key = key | {f"desc:{fimp_desc(d)[0]}"}
+    return key
+
+
+def fimp_desc(d):
+    """(code, label) of a full import's O6-exit description: fimp_desc.txt, else derived from verdict.txt (docstring)"""
+    d = Path(d)
+    f = d / "fimp_desc.txt"
+    if f.exists():
+        lab = (_text(f).strip().splitlines() or [""])[0].strip()
+        code = {v: k for k, v in DESC_LABEL.items()}.get(lab)
+        return (code, lab) if code else ("?", f"description unknown ({lab})")
+    v = d / "verdict.txt"
+    if not v.exists():
+        return "?", DESC_LABEL["?"]
+    lines = _text(v).splitlines() + ["", ""]
+    if (lines[0].startswith("FAITHFUL_PLACEMENT") or re.search(r"\bo6exit_tile_ignored\b", lines[1])
+            or re.search(r"_fimp[fx]\d*$", d.name)):
+        code = "X-free" if re.search(r"_fimpf\d*$", d.name) else "X-pins" if re.search(r"_fimpx\d*$", d.name) else "X"
+        return code, DESC_LABEL[code]
+    if re.search(r"\bo6exit_tile_nets\b", lines[1]):
+        return "v2", DESC_LABEL["v2"]
+    return "v1", DESC_LABEL["v1"]
+
+
+def is_full(d):
+    """a full import result (has fimp_desc.txt or verdict.txt)"""
+    return (Path(d) / "fimp_desc.txt").exists() or (Path(d) / "verdict.txt").exists()
 
 
 def tcl_pair_check(a, b):
     """(ok, note) for two results that a table compares: ok when both sourced the same Tcl (after TCL_EQUIV) or both
-    are unrecorded; a recorded / unrecorded pair is ok only with EXACT_TCL_UNRECORDED=1 (note says so)"""
+    are unrecorded; a recorded / unrecorded pair is ok only with EXACT_TCL_UNRECORDED=1 (note says so). Two full
+    imports of different O6-exit descriptions (fimp_desc) are never ok, whatever their Tcl."""
+    if is_full(a) and is_full(b) and fimp_desc(a)[0] != fimp_desc(b)[0]:
+        return False, (f"different O6-exit descriptions (fimp-v1, fimp-v2 and the X forms are never compared with "
+                       f"each other; re-import both sides in one description):\n"
+                       f"  {a}: {fimp_desc(a)[1]}\n  {b}: {fimp_desc(b)[1]}")
     ka, kb = tcl_key(a), tcl_key(b)
     if ka == kb:
         return True, ""
@@ -204,7 +262,10 @@ def tcl_pair_check(a, b):
 def tcl_label(k):
     if k is None:
         return "unrecorded"
-    return " + ".join(sorted(k)) + (f" ({TCL_CLASSES[k]})" if k in TCL_CLASSES else "")
+    files = frozenset(x for x in k if not x.startswith("desc:"))
+    desc = [DESC_LABEL.get(x[5:], x[5:]) for x in k if x.startswith("desc:")]
+    return (" + ".join(sorted(files)) + (f" ({TCL_CLASSES[files]})" if files in TCL_CLASSES else "")
+            + "".join(f" [{x}]" for x in desc))
 
 
 def compatible(a, b):
@@ -254,6 +315,10 @@ def main():
     if sys.argv[1:2] == ["--tcl"]:
         for a in sys.argv[2:]:
             print(f"{a}\t{tcl_label(tcl_key(a))}")
+        return
+    if sys.argv[1:2] == ["--desc"]:
+        for a in sys.argv[2:]:
+            print(f"{a}\t{fimp_desc(a)[1]}")
         return
     for a in sys.argv[1:]:
         print(f"{a}\t{label(mode(a))}")

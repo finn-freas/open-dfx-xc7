@@ -1,0 +1,618 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Finn Freas <215077526+finn-freas@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 17:41:22 -0500
+Subject: [PATCH] xilinx: o5-exit strict capacity guard (-o
+ o5-exit-guard=FRAC[,PROBES]|off)
+
+Strict lets a flip-flop that drives a LUT input use only the 4 xFF positions of a slice and a marked LUT a whole
+LUT site; a design that needs more than that hung in the static legaliser (36000 such flip-flops: 30+ min, no
+result) or failed with "Unable to find legal placement".
+
+1. Before placement (o5x_guard_select): demand of the rule against supply for the device and every pblock region:
+   slices = sum over control sets of max(ceil(marked/4), ceil(all/8)), LUT sites = marked LUTs (alone, or with a
+   LUT of their own cluster at the same letter) + other LUTs two to a site. Above FRAC (default 0.8) the rule is
+   kept only for the most critical cells (the ranking of mode hard) while the demand stays within FRAC; one log
+   line says what and why.
+2. Legaliser stall hook (placer_static legalise_stall, logic step only): a cell without a legal position after
+   PROBES (default 20) tries per grid position at the full radius, one cell legalised more than 250 x PROBES times,
+   more than 1250 x PROBES tries per queued cell, or the iteration limit of the legaliser: every bel binding is put
+   back as it was when the legalisation started and it starts again in mode hard, then soft.
+3. -o o5-exit-guard accepts FRAC[,PROBES] or off only (trailing text, NaN, FRAC outside 0..1, PROBES outside
+   0..1000000 are errors); without -o o5-exit=strict it logs that it has no effect.
+Without a trigger the output is unchanged.
+---
+ common/place/placer_static.cc     |  93 ++++++++-
+ common/place/placer_static.h      |  13 ++
+ himbaechel/uarch/xilinx/o5x.cc    | 313 ++++++++++++++++++++++++++----
+ himbaechel/uarch/xilinx/xilinx.cc |  16 ++
+ himbaechel/uarch/xilinx/xilinx.h  |   9 +
+ 5 files changed, 407 insertions(+), 37 deletions(-)
+
+diff --git a/common/place/placer_static.cc b/common/place/placer_static.cc
+index ff505708..dc89a023 100644
+--- a/common/place/placer_static.cc
++++ b/common/place/placer_static.cc
+@@ -1737,6 +1737,22 @@ class StaticPlacer
+         }
+         if (dsp_bram)
+             assign_legalise();
++
++
++
++
++        bool stall_check = bool(cfg.legalise_stall) && !dsp_bram;
++        std::vector<std::tuple<CellInfo *, BelId, PlaceStrength>> restart_bind;
++        std::vector<std::tuple<RealPair, RealPair, RealPair, bool>> restart_mc;
++        if (stall_check) {
++            for (auto &cell : ctx->cells)
++                restart_bind.emplace_back(cell.second.get(), cell.second->bel, cell.second->belStrength);
++            for (int i = 0; i < int(ccells.size()); i++) {
++                auto &mc = mcells.at(i);
++                restart_mc.emplace_back(mc.pos, mc.ref_pos, mc.solver_pos, bool(mc.is_fixed));
++            }
++        }
++    restart:
+         for (int i = 0; i < int(ccells.size()); i++) {
+             auto &mc = mcells.at(i);
+             auto &cc = ccells.at(i);
+@@ -1760,7 +1776,30 @@ class StaticPlacer
+         }
+         log_info("Strict legalising %d cells...\n", int(to_legalise.size()));
+         float pre_hpwl = system_hpwl();
+-        legalise_placement_strict(true);
++        if (!legalise_placement_strict(true, stall_check)) {
++
++
++            for (auto &b : restart_bind) {
++                CellInfo *ci = std::get<0>(b);
++                if (ci->bel != BelId() && ci->bel != std::get<1>(b))
++                    ctx->unbindBel(ci->bel);
++            }
++            for (auto &b : restart_bind) {
++                CellInfo *ci = std::get<0>(b);
++                if (std::get<1>(b) != BelId() && ci->bel == BelId())
++                    ctx->bindBel(std::get<1>(b), ci, std::get<2>(b));
++            }
++            for (int i = 0; i < int(ccells.size()); i++) {
++                auto &mc = mcells.at(i);
++                bool fixed;
++                std::tie(mc.pos, mc.ref_pos, mc.solver_pos, fixed) = restart_mc.at(i);
++                mc.is_fixed = fixed;
++            }
++            to_legalise = decltype(to_legalise)();
++            if (!cfg.legalise_stall())
++                stall_check = false;
++            goto restart;
++        }
+         update_nets(true);
+         float post_hpwl = system_hpwl();
+         log_info("HPWL after legalise: %f (delta: %f)\n", post_hpwl, post_hpwl - pre_hpwl);
+@@ -1820,13 +1859,25 @@ class StaticPlacer
+         }
+     }
+     // Strict placement legalisation, performed after the initial HeAP spreading
+-    void legalise_placement_strict(bool require_validity = true)
++
++    bool legalise_placement_strict(bool require_validity = true, bool stall_check = false)
+     {
+         // At the moment we don't follow the full HeAP algorithm using cuts for legalisation, instead using
+         // the simple greedy largest-macro-first approach.
+         int ripup_radius = 2;
+         int total_iters = 0;
+         int total_iters_noreset = 0;
++        const int max_radius = std::max(bel_width + 1, bel_height + 1);
++        const int64_t stall_probes =
++                stall_check ? int64_t(cfg.legalise_stall_probes) * int64_t(bel_width + 2) * int64_t(bel_height + 2)
++                            : 0;
++
++        int64_t tries = 0, next_report = int64_t(1) << 26;
++        const int64_t queued = int64_t(to_legalise.size());
++        const int64_t total_budget = stall_check ? int64_t(cfg.legalise_stall_total) * queued : 0;
++        int64_t pops = 0;
++        int max_pops = 0;
++        dict<IdString, int> pops_of;
+         while (!to_legalise.empty()) {
+             auto top = to_legalise.top();
+             to_legalise.pop();
+@@ -1835,6 +1886,15 @@ class StaticPlacer
+             // Was now placed, ignore
+             if (ci->bel != BelId())
+                 continue;
++            if (stall_check) {
++                pops++;
++                max_pops = std::max(max_pops, ++pops_of[ci->name]);
++                if (cfg.legalise_stall_pops > 0 && max_pops > cfg.legalise_stall_pops) {
++                    log_info("Legaliser stalled: cell %s legalised %d times (rip-up cycle).\n", ci->name.c_str(ctx),
++                             max_pops);
++                    return false;
++                }
++            }
+             // log_info("   Legalising %s (%s) %d\n", top.second.c_str(ctx), ci->type.c_str(ctx), top.first);
+             FastBels::FastBelsData *fb;
+             fast_bels.getBelsForCellType(ci->type, &fb);
+@@ -1853,10 +1913,33 @@ class StaticPlacer
+             }
+ 
+             if (total_iters_noreset > std::max(5000, 8 * int(ctx->cells.size()))) {
++                if (stall_check) {
++                    log_info("Legaliser stalled: iteration limit reached at cell %s.\n", ci->name.c_str(ctx));
++                    return false;
++                }
+                 log_error("Unable to find legal placement for all cells, design is probably at utilisation limit.\n");
+             }
+ 
++            int64_t probes_at_max_radius = 0;
+             while (!placed) {
++                if (stall_check) {
++                    if (++tries >= next_report) {
++                        log_info("Legaliser: %lld tries, %d cells in the queue, %lld legalised, at most %d times one cell\n",
++                                 (long long)tries, int(to_legalise.size()), (long long)pops, max_pops);
++                        next_report *= 2;
++                    }
++                    if (total_budget > 0 && tries > total_budget) {
++                        log_info("Legaliser stalled: %lld tries for %lld queued cells, at cell %s.\n",
++                                 (long long)tries, (long long)queued, ci->name.c_str(ctx));
++                        return false;
++                    }
++                }
++                if (stall_probes > 0 && radius >= max_radius && ++probes_at_max_radius > stall_probes) {
++                    log_info("Legaliser stalled: no legal position for %s after %lld tries at the full search "
++                             "radius.\n",
++                             ci->name.c_str(ctx), (long long)stall_probes);
++                    return false;
++                }
+                 // Determine a search radius around the solver location (which increases over time) that is clamped to
+                 // the region constraint for the cell (if applicable)
+                 int rx = radius, ry = radius;
+@@ -2087,6 +2170,12 @@ class StaticPlacer
+                 }
+             }
+         }
++        if (stall_check)
++            log_info("Legalised %lld queued cells with %lld tries (%.1f per cell), %lld legalisations, at most %d of "
++                     "one cell.\n",
++                     (long long)queued, (long long)tries, double(tries) / std::max<int64_t>(1, queued), (long long)pops,
++                     max_pops);
++        return true;
+     }
+ 
+   public:
+diff --git a/common/place/placer_static.h b/common/place/placer_static.h
+index 07d6dbee..ea19b5cc 100644
+--- a/common/place/placer_static.h
++++ b/common/place/placer_static.h
+@@ -111,6 +111,19 @@ struct PlacerStaticCfg
+ 
+     // override the default delay estimation formula (we can't use predictDelay because we don't have concrete bels)
+     std::function<delay_t(Context *, const PlacerStaticCfg &, Loc, IdString, Loc, IdString)> predict_delay;
++
++
++
++
++
++
++
++
++
++    std::function<bool()> legalise_stall;
++    int legalise_stall_probes = 20;
++    int legalise_stall_pops = 5000;
++    int legalise_stall_total = 25000;
+ };
+ 
+ extern bool placer_static(Context *ctx, PlacerStaticCfg cfg);
+diff --git a/himbaechel/uarch/xilinx/o5x.cc b/himbaechel/uarch/xilinx/o5x.cc
+index ce8df59f..675ab9df 100644
+--- a/himbaechel/uarch/xilinx/o5x.cc
++++ b/himbaechel/uarch/xilinx/o5x.cc
+@@ -33,6 +33,7 @@
+ #include <algorithm>
+ #include <cmath>
+ #include <cstdio>
++#include <cstdlib>
+ #include <limits>
+ #include "log.h"
+ #include "nextpnr.h"
+@@ -71,8 +72,37 @@ bool XilinxImpl::o5x_arc_charged(const NetInfo *ni, const PortRef &usr) const
+ 
+ void XilinxImpl::o5x_parse()
+ {
+-    if (!ctx->args.options.count("o5-exit"))
++    const bool guard_given = ctx->args.options.count("o5-exit-guard") > 0;
++    if (guard_given) {
++
++        const std::string g = ctx->args.options.at("o5-exit-guard").as<std::string>();
++        if (g == "off") {
++            o5x_guard = 0;
++            o5x_guard_probes = 0;
++        } else {
++            const char *s0 = g.c_str();
++            char *e = nullptr;
++            const double f = strtod(s0, &e);
++            bool ok = e != s0 && !std::isnan(f) && f >= 0 && f <= 1;
++            long p = o5x_guard_probes;
++            if (ok && *e == ',') {
++                const char *p0 = e + 1;
++                ok = *p0 >= '0' && *p0 <= '9';
++                p = strtol(p0, &e, 10);
++                ok = ok && p >= 0 && p <= 1000000;
++            }
++            if (!ok || *e != '\0')
++                log_error("-o o5-exit-guard expects FRAC[,PROBES] (FRAC 0..1, PROBES 0..1000000) or off, got '%s'\n",
++                          g.c_str());
++            o5x_guard = float(f);
++            o5x_guard_probes = int(p);
++        }
++    }
++    if (!ctx->args.options.count("o5-exit")) {
++        if (guard_given)
++            log_info("o5-exit: -o o5-exit-guard has no effect without -o o5-exit=strict\n");
+         return;
++    }
+     std::string s = ctx->args.options.at("o5-exit").as<std::string>();
+     std::string mode = s.substr(0, s.find(','));
+     if (mode == "report")
+@@ -94,6 +124,8 @@ void XilinxImpl::o5x_parse()
+         o5x_ps = ps;
+         o5x_frac = frac;
+     }
++    if (guard_given && o5x_mode != O5X_STRICT)
++        log_info("o5-exit: -o o5-exit-guard has no effect in mode %s (only in strict)\n", mode.c_str());
+     o5x_charge = o5x_mode >= O5X_SOFT;
+ 
+     hold_model_hook.max_only = [this](const NetInfo *ni, const PortRef &usr) -> delay_t {
+@@ -135,41 +167,15 @@ void XilinxImpl::o5x_marks()
+     }
+     std::vector<std::pair<float, CellInfo *>> order;
+     if (o5x_mode == O5X_HARD) {
+-        TimingAnalyser tmg(ctx);
+-        tmg.setup_only = true;
+-        tmg.setup();
+-        for (auto &n : ctx->nets) {
+-            NetInfo *ni = n.second.get();
+-            if (ni->driver.cell == nullptr)
+-                continue;
+-            for (auto &usr : ni->users)
+-                tmg.set_route_delay(CellPortKey(usr), DelayPair(600));
+-        }
+-        tmg.run(false);
+-        for (CellInfo *ci : cand) {
+-            float sl = std::numeric_limits<float>::max();
+-            for (auto &port : ci->ports) {
+-                if (port.second.type != PORT_OUT || port.second.net == nullptr)
+-                    continue;
+-                for (auto &usr : port.second.net->users)
+-                    if (usr.cell != nullptr && usr.cell->type == id_SLICE_LUTX && is_lut_input(usr.port)) {
+-                        float s = tmg.get_setup_slack(CellPortKey(usr));
+-                        if (s > -1.0e9f && s < 1.0e9f)
+-                            sl = std::min(sl, s);
+-                    }
+-            }
+-            if (sl < std::numeric_limits<float>::max())
+-                order.emplace_back(sl, ci);
+-        }
+-        std::stable_sort(order.begin(), order.end(), [](const std::pair<float, CellInfo *> &a,
+-                                                        const std::pair<float, CellInfo *> &b) {
+-            if (a.first != b.first)
+-                return a.first < b.first;
+-            return a.second->flat_index < b.second->flat_index;
+-        });
+-        order.resize(size_t(std::ceil(double(o5x_frac) * double(order.size()))));
++        std::vector<CellInfo *> ranked = o5x_rank(cand, false);
++        ranked.resize(size_t(std::ceil(double(o5x_frac) * double(ranked.size()))));
++        for (CellInfo *ci : ranked)
++            order.emplace_back(0.0f, ci);
+     } else {
+-        for (CellInfo *ci : cand)
++
++        std::vector<CellInfo *> keep;
++        const bool limited = o5x_guard > 0 && o5x_guard_select(cand, keep);
++        for (CellInfo *ci : limited ? keep : cand)
+             order.emplace_back(0.0f, ci);
+     }
+     o5x_mark.assign(ctx->cells.size(), 0);
+@@ -195,6 +201,243 @@ void XilinxImpl::o5x_marks()
+              n_lut, c_lut, n_ff, c_ff, o5x_mode == O5X_STRICT ? " (nor share their LUT)" : "");
+ }
+ 
++
++
++
++std::vector<CellInfo *> XilinxImpl::o5x_rank(const std::vector<CellInfo *> &cand, bool keep_unranked)
++{
++    std::vector<std::pair<float, CellInfo *>> order;
++    std::vector<CellInfo *> unranked;
++    TimingAnalyser tmg(ctx);
++    tmg.setup_only = true;
++    tmg.setup();
++    for (auto &n : ctx->nets) {
++        NetInfo *ni = n.second.get();
++        if (ni->driver.cell == nullptr)
++            continue;
++        for (auto &usr : ni->users)
++            tmg.set_route_delay(CellPortKey(usr), DelayPair(600));
++    }
++    tmg.run(false);
++    for (CellInfo *ci : cand) {
++        float sl = std::numeric_limits<float>::max();
++        for (auto &port : ci->ports) {
++            if (port.second.type != PORT_OUT || port.second.net == nullptr)
++                continue;
++            for (auto &usr : port.second.net->users)
++                if (usr.cell != nullptr && usr.cell->type == id_SLICE_LUTX && is_lut_input(usr.port)) {
++                    float s = tmg.get_setup_slack(CellPortKey(usr));
++                    if (s > -1.0e9f && s < 1.0e9f)
++                        sl = std::min(sl, s);
++                }
++        }
++        if (sl < std::numeric_limits<float>::max())
++            order.emplace_back(sl, ci);
++        else
++            unranked.push_back(ci);
++    }
++    std::stable_sort(order.begin(), order.end(),
++                     [](const std::pair<float, CellInfo *> &a, const std::pair<float, CellInfo *> &b) {
++                         if (a.first != b.first)
++                             return a.first < b.first;
++                         return a.second->flat_index < b.second->flat_index;
++                     });
++    std::vector<CellInfo *> out;
++    for (auto &e : order)
++        out.push_back(e.second);
++    if (keep_unranked)
++        out.insert(out.end(), unranked.begin(), unranked.end());
++    return out;
++}
++
++
++
++
++
++
++
++
++
++bool XilinxImpl::o5x_guard_select(const std::vector<CellInfo *> &cand, std::vector<CellInfo *> &keep)
++{
++    struct Grp
++    {
++        std::string name;
++        int ff_pos = 0, sites = 0;
++        dict<int32_t, std::pair<int, int>> cs;
++        int ff_slices = 0, lut_full = 0, lut_half = 0;
++        int slices() const { return ff_pos / 4; }
++        int lut_sites() const { return lut_full + (lut_half + 1) / 2; }
++    };
++    auto cs_slices = [](int n, int m) { return std::max((m + 3) / 4, (n + 7) / 8); };
++    auto count_supply = [&](Grp &g, BelId bel) {
++        if (!is_logic_tile(bel))
++            return;
++        const int f = ctx->getBelLocation(bel).z & 0xF;
++        if (f == BEL_FF)
++            g.ff_pos++;
++        else if (f == BEL_6LUT)
++            g.sites++;
++    };
++    std::vector<Grp> grp(1);
++    grp[0].name = "the device";
++    for (BelId bel : ctx->getBels())
++        count_supply(grp[0], bel);
++    dict<IdString, int> region_grp;
++    for (auto &r : ctx->region) {
++        if (!r.second->constr_bels)
++            continue;
++        Grp g;
++        g.name = stringf("region %s", r.first.c_str(ctx));
++        for (BelId bel : r.second->bels)
++            count_supply(g, bel);
++        region_grp[r.first] = int(grp.size());
++        grp.push_back(g);
++    }
++    auto groups_of = [&](const CellInfo *ci, int out[2]) {
++        out[0] = 0;
++        out[1] = -1;
++        if (ci->region != nullptr && region_grp.count(ci->region->name))
++            out[1] = region_grp.at(ci->region->name);
++    };
++
++
++
++
++    auto letter_key = [](const CellInfo *ci) {
++        return stringf("%d/%d/%d/%d/%d", ci->cluster.index, ci->constr_x, ci->constr_y, int(ci->constr_abs_z),
++                       ci->constr_z >> 4);
++    };
++    dict<std::string, int> letter_luts;
++    for (auto &c : ctx->cells)
++        if (c.second->type == id_SLICE_LUTX && c.second->cluster != ClusterId())
++            letter_luts[letter_key(c.second.get())]++;
++    auto has_partner = [&](const CellInfo *ci) {
++        return ci->cluster != ClusterId() && letter_luts.at(letter_key(ci)) > 1;
++    };
++    auto lut_alone = [&](const CellInfo *ci) {
++        const XilinxCellTags *t = get_tags(ci);
++        return t->lut.is_memory || t->lut.is_srl || t->lut.input_count > 5 || t->lut.output_count == 2;
++    };
++
++    for (auto &c : ctx->cells) {
++        const CellInfo *ci = c.second.get();
++        if (!ci->type.in(id_SLICE_LUTX, id_SLICE_FFX))
++            continue;
++        int gi[2];
++        groups_of(ci, gi);
++        for (int k = 0; k < 2; k++) {
++            if (gi[k] < 0)
++                continue;
++            Grp &g = grp[gi[k]];
++            if (ci->type == id_SLICE_FFX) {
++                auto &e = g.cs[get_tags(ci)->ff.control_set];
++                g.ff_slices += cs_slices(e.first + 1, e.second) - cs_slices(e.first, e.second);
++                e.first++;
++            } else {
++                (lut_alone(ci) ? g.lut_full : g.lut_half)++;
++            }
++        }
++    }
++
++    auto mark = [&](const CellInfo *ci, bool apply, bool limit) {
++        int gi[2];
++        groups_of(ci, gi);
++        for (int pass = 0; pass < 2; pass++) {
++            for (int k = 0; k < 2; k++) {
++                if (gi[k] < 0)
++                    continue;
++                Grp &g = grp[gi[k]];
++                if (ci->type == id_SLICE_FFX) {
++                    auto &e = g.cs[get_tags(ci)->ff.control_set];
++                    const int d = cs_slices(e.first, e.second + 1) - cs_slices(e.first, e.second);
++                    if (pass == 0 && limit && d > 0 && g.slices() > 0 && g.ff_slices + d > o5x_guard * g.slices())
++                        return false;
++                    if (pass == 1) {
++                        g.ff_slices += d;
++                        e.second++;
++                    }
++                } else {
++                    if (lut_alone(ci) || has_partner(ci))
++                        continue;
++                    const int now = g.lut_sites(), after = g.lut_full + 1 + g.lut_half / 2;
++                    if (pass == 0 && limit && after > now && g.sites > 0 && after > o5x_guard * g.sites)
++                        return false;
++                    if (pass == 1) {
++                        g.lut_full++;
++                        g.lut_half--;
++                    }
++                }
++            }
++            if (!apply)
++                return true;
++        }
++        return true;
++    };
++    const std::vector<Grp> base = grp;
++    for (CellInfo *ci : cand)
++        mark(ci, true, false);
++
++    int worst = 0;
++    double worst_fill = -1, worst_ff = 0, worst_lut = 0;
++    for (int i = 0; i < int(grp.size()); i++) {
++        const double ff = grp[i].slices() > 0 ? double(grp[i].ff_slices) / grp[i].slices() : 0;
++        const double lut = grp[i].sites > 0 ? double(grp[i].lut_sites()) / grp[i].sites : 0;
++        if (std::max(ff, lut) > worst_fill) {
++            worst_fill = std::max(ff, lut);
++            worst = i;
++            worst_ff = ff;
++            worst_lut = lut;
++        }
++    }
++    const Grp &w = grp[worst];
++    if (worst_fill <= o5x_guard) {
++        log_info("o5-exit: strict needs %.1f %% of the slices (flip-flops) and %.1f %% of the LUT sites of %s "
++                 "(guard %.0f %%)\n",
++                 100 * worst_ff, 100 * worst_lut, w.name.c_str(), 100 * o5x_guard);
++        return false;
++    }
++    const std::string why = stringf("%d of %d slices for its flip-flops (%.1f %%) and %d of %d LUT sites (%.1f %%) of %s",
++                                    w.ff_slices, w.slices(), 100 * worst_ff, w.lut_sites(), w.sites,
++                                    100 * worst_lut, w.name.c_str());
++    grp = base;
++    keep.clear();
++    int k_lut = 0, k_ff = 0;
++    for (CellInfo *ci : o5x_rank(cand, true)) {
++        if (!mark(ci, false, true))
++            continue;
++        mark(ci, true, false);
++        keep.push_back(ci);
++        (ci->type == id_SLICE_LUTX ? k_lut : k_ff)++;
++    }
++    log_info("o5-exit: guard: strict would need %s, above the guard of %.0f %% (-o o5-exit-guard): the rule is kept for "
++             "the %d most critical of %d cells (%d LUTs, %d flip-flops), the others may use the 5LUT / x5FF\n",
++             why.c_str(), 100 * o5x_guard, int(keep.size()), int(cand.size()), k_lut, k_ff);
++    return true;
++}
++
++
++
++bool XilinxImpl::o5x_relax()
++{
++    if (o5x_mode == O5X_STRICT) {
++        log_info("o5-exit: guard: the strict rule leaves a cell without a legal position; placement legalisation "
++                 "restarts in mode hard\n");
++        o5x_mode = O5X_HARD;
++        o5x_marks();
++        return true;
++    }
++    if (o5x_mode == O5X_HARD && !o5x_mark.empty()) {
++        log_info("o5-exit: guard: mode hard still leaves a cell without a legal position; placement legalisation "
++                 "restarts in mode soft (no position rule)\n");
++        o5x_mode = O5X_SOFT;
++        o5x_mark.clear();
++        o5x_mark_by_name.clear();
++        return true;
++    }
++    return false;
++}
++
+ 
+ 
+ 
+diff --git a/himbaechel/uarch/xilinx/xilinx.cc b/himbaechel/uarch/xilinx/xilinx.cc
+index 04d8b6d4..62bcdae7 100644
+--- a/himbaechel/uarch/xilinx/xilinx.cc
++++ b/himbaechel/uarch/xilinx/xilinx.cc
+@@ -134,6 +134,14 @@ po::options_description XilinxImpl::getUArchOptions()
+                            "in placement and routed timing; hard: soft, and the FRAC (default 0.3) most critical cells "
+                            "that drive a LUT input may not use the 5LUT / x5FF; strict: soft, and no cell that drives "
+                            "a LUT input uses the 5LUT / x5FF or shares its LUT with another cluster");
++    specific.add_options()("o5-exit-guard", po::value<std::string>(),
++                           "FRAC[,PROBES] | off: capacity guard of -o o5-exit=strict. When the rule would need more "
++                           "than FRAC (default 0.8) of the slices (flip-flops: 4 allowed positions per slice and "
++                           "control set) or of the LUT sites, it keeps the rule only for the most critical cells that "
++                           "fit in FRAC (0 = no capacity check). When the legaliser still finds no position for a cell "
++                           "after PROBES (default 20) tries per grid position, legalises one cell more than 250 x "
++                           "PROBES times or needs more than 1250 x PROBES tries per cell, placement legalisation "
++                           "restarts in mode hard, then soft (0 = no restart). off = both off");
+     specific.add_options()("lane-x-o5carry-check",
+                            "placement validity: no flip-flop fed through the X pin of a slice position (or of the next "
+                            "position of the same carry) whose 6LUT and 5LUT both use 5 inputs with the 5LUT on the carry "
+@@ -1481,6 +1489,14 @@ void XilinxImpl::configurePlacerStatic(PlacerStaticCfg &cfg)
+     cfg.glbBufTypes.insert(id_BUFGCTRL);
+     cfg.glbBufTypes.insert(id_BUFG_BUFG);
+ 
++
++    if (o5x_mode == O5X_STRICT && o5x_guard_probes > 0) {
++        cfg.legalise_stall = [this]() { return o5x_relax(); };
++        cfg.legalise_stall_probes = o5x_guard_probes;
++        cfg.legalise_stall_pops = 250 * o5x_guard_probes;
++        cfg.legalise_stall_total = 1250 * o5x_guard_probes;
++    }
++
+     cfg.timing_c = 500;
+     cfg.timing_mx = 25;
+     cfg.timing_my = 50;
+diff --git a/himbaechel/uarch/xilinx/xilinx.h b/himbaechel/uarch/xilinx/xilinx.h
+index 222686ad..a4e4a781 100644
+--- a/himbaechel/uarch/xilinx/xilinx.h
++++ b/himbaechel/uarch/xilinx/xilinx.h
+@@ -348,6 +348,12 @@ struct XilinxImpl : HimbaechelAPI
+     dict<IdString, uint8_t> o5x_mark_by_name;
+     inline static thread_local bool o5x_nested = false;
+     int o5x_cbr_why[3] = {0, 0, 0};
++
++
++
++
++    float o5x_guard = 0.8f;
++    int o5x_guard_probes = 20;
+     bool o5x_marked(const CellInfo *c, uint8_t bit) const
+     {
+         return c != nullptr && size_t(c->flat_index) < o5x_mark.size() && (o5x_mark[c->flat_index] & bit);
+@@ -356,6 +362,9 @@ struct XilinxImpl : HimbaechelAPI
+     bool o5x_arc_charged(const NetInfo *ni, const PortRef &usr) const;
+     void o5x_parse();
+     void o5x_marks();
++    std::vector<CellInfo *> o5x_rank(const std::vector<CellInfo *> &cand, bool keep_unranked);
++    bool o5x_guard_select(const std::vector<CellInfo *> &cand, std::vector<CellInfo *> &keep);
++    bool o5x_relax();
+     void o5x_reindex();
+     int o5x_violation(const LogicTileStatus &lts, int i) const;
+     void o5x_report();

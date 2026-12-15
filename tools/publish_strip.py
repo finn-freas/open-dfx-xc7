@@ -1276,32 +1276,209 @@ def patch_hunks(text):
         if m and target is not None:
             old_n = int(m.group(2) if m.group(2) is not None else 1)
             new_n = int(m.group(4) if m.group(4) is not None else 1)
-            j = i + 1
-            o = nn = 0
-            body = []
-            while j < len(lines) and (o < old_n or nn < new_n):
-                c = lines[j][:1]
-                if c == " " or lines[j] in ("\n", "\r\n"):
-                    o += 1
-                    nn += 1
-                elif c == "-":
-                    o += 1
-                elif c == "+":
-                    nn += 1
-                elif c == "\\":
-                    pass
-                else:
-                    break
-                body.append(j)
-                j += 1
-            while j < len(lines) and lines[j].startswith("\\"):
-                body.append(j)
-                j += 1
+            body, j = _hunk_body(lines, i + 1, old_n, new_n)
             hunks.append((target, i, body))
             i = j
             continue
         i += 1
     return lines, hunks
+
+
+def _hunk_body(lines, j, old_n, new_n):
+    o = nn = 0
+    body = []
+    while j < len(lines) and (o < old_n or nn < new_n):
+        c = lines[j][:1]
+        if c == " " or lines[j] in ("\n", "\r\n"):
+            o += 1
+            nn += 1
+        elif c == "-":
+            o += 1
+        elif c == "+":
+            nn += 1
+        elif c == "\\":
+            pass
+        else:
+            break
+        body.append(j)
+        j += 1
+    while j < len(lines) and lines[j].startswith("\\"):
+        body.append(j)
+        j += 1
+    return body, j
+
+
+def patch_sections(lines):
+    """The file sections of a git patch, deleted files included: dicts with the old and new path (None for
+    /dev/null), copy/binary flags and the hunks (header index, old start, old count, new start, new count,
+    body line indices)."""
+    secs, cur, i = [], None, 0
+    while i < len(lines):
+        ln = lines[i]
+        if ln.startswith("diff --git "):
+            m = re.match(r"diff --git a/(.*) b/(.*)$", ln.rstrip("\r\n"))
+            cur = {"old": m.group(1) if m else None, "new": m.group(2) if m else None, "copy": False,
+                   "binary": m is None, "hunks": []}
+            secs.append(cur)
+            i += 1
+            continue
+        if cur is None:
+            i += 1
+            continue
+        m = HUNK.match(ln)
+        if m:
+            old_n = int(m.group(2) if m.group(2) is not None else 1)
+            new_n = int(m.group(4) if m.group(4) is not None else 1)
+            body, j = _hunk_body(lines, i + 1, old_n, new_n)
+            cur["hunks"].append((i, int(m.group(1)), old_n, int(m.group(3)), new_n, body))
+            i = j
+            continue
+        if not cur["hunks"]:
+            for key, field in (("--- ", "old"), ("+++ ", "new"), ("rename from ", "old"), ("rename to ", "new"),
+                               ("copy from ", "old"), ("copy to ", "new")):
+                if ln.startswith(key):
+                    p = ln[len(key):].rstrip("\r\n")
+                    if key in ("--- ", "+++ "):
+                        p = p.split("\t")[0]
+                        p = None if p == "/dev/null" else p[2:] if p.startswith(("a/", "b/")) else p
+                    cur[field] = p
+                    if key == "copy from ":
+                        cur["copy"] = True
+            if ln.startswith("new file mode"):
+                cur["old"] = None
+            elif ln.startswith("deleted file mode"):
+                cur["new"] = None
+            elif ln.startswith(("GIT binary patch", "Binary files ")) or ln.startswith('--- "') or ln.startswith('+++ "'):
+                cur["binary"] = True
+        i += 1
+    return secs
+
+
+def split_git_lines(text):
+    """Lines as git sees them: split at \\n only, terminators kept."""
+    parts = text.split("\n")
+    return [p + "\n" for p in parts[:-1]] + ([parts[-1]] if parts[-1] else [])
+
+
+class SeriesImages:
+    """Original and stripped content (git lines) of every file of an upstream tree that a patch series has
+    touched so far; files are read from the pinned upstream rev on first use."""
+
+    def __init__(self, loader):
+        self.loader, self.files = loader, {}
+
+    def copy(self):
+        c = SeriesImages(self.loader)
+        c.files = dict(self.files)
+        return c
+
+    def image(self, path):
+        if path not in self.files:
+            t = self.loader(path) if self.loader else None
+            self.files[path] = None if t is None else (t, t)
+        return self.files[path]
+
+
+def _find_pos(img, pre, guess, match_beginning, match_end):
+    """Where `git apply` (no fuzz, no whitespace fixing) places a hunk with preimage `pre`: first match
+    from `guess` on, trying guess, guess+1, guess-1, guess+2, ..."""
+    n, m = len(img), len(pre)
+    if m > n:
+        return -1
+    line = 0 if match_beginning else (n - m) if match_end else guess
+    line = max(0, min(line, n))
+
+    def ok(at):
+        if match_beginning and at:
+            return False
+        if match_end and at + m != n:
+            return False
+        return at + m <= n and img[at:at + m] == pre
+
+    back = fwd = line
+    if ok(line):
+        return line
+    while back > 0 or fwd < n:
+        if fwd < n:
+            fwd += 1
+            if ok(fwd):
+                return fwd
+        if back > 0:
+            back -= 1
+            if ok(back):
+                return back
+    return -1
+
+
+def series_context(lines, images, out_lines=None):
+    """Apply one patch of a series, as `git apply` does, to the original and to the stripped content of
+    the files it touches.  A context or - line gets the stripped form of the line it meets in the file, so
+    the stripped series applies in order; matching is by position in the patched file, never by text alone.
+    `out_lines` gives the stripped + lines (default: unchanged).  Returns ({line index: new patch line},
+    images after the patch, notes on files whose content is unknown)."""
+    out_lines = out_lines if out_lines is not None else lines
+    nxt = images.copy()
+    subs, notes = {}, []
+
+    def text_of(ln, nonl):
+        t = ln[1:] if ln[:1] in " -+" else ln
+        return t[:-1] if nonl and t.endswith("\n") else t
+
+    for sec in patch_sections(lines):
+        old, new = sec["old"], sec["new"]
+        if sec["binary"]:
+            img = None
+        elif old is None:
+            img = ([], [])
+        else:
+            img = nxt.image(old)
+            if img is None:
+                notes.append(f"{old}: content unknown, context not mapped")
+        if img is not None:
+            img_o, img_s = list(img[0]), list(img[1])
+            for hidx, o_start, o_n, n_start, n_n, body in sec["hunks"]:
+                pre, olds, post = [], [], []
+                trailing = 0
+                for k, j in enumerate(body):
+                    ln = lines[j]
+                    c = ln[:1]
+                    if c == "\\":
+                        continue
+                    nonl = k + 1 < len(body) and lines[body[k + 1]].startswith("\\")
+                    t = text_of(ln, nonl)
+                    if c == "+":
+                        post.append(("+", t, text_of(out_lines[j], nonl)))
+                        trailing = 0
+                    else:
+                        olds.append((j, t))
+                        pre.append(t)
+                        if c == "-":
+                            trailing = 0
+                        else:
+                            post.append(("ctx", len(pre) - 1, None))
+                            trailing += 1
+                pos = _find_pos(img_o, pre, n_start - 1 if n_start else 0, o_start <= 1, trailing == 0)
+                if pos < 0:
+                    notes.append(f"{old}: hunk at patch line {hidx + 1} does not apply to the original; context not mapped")
+                    img_o = None
+                    break
+                for k, (j, t) in enumerate(olds):
+                    s = img_s[pos + k]
+                    if s != t:
+                        ln = lines[j]
+                        mark = ln[:1] if ln[:1] in " -" else " "
+                        rest = ln[1 + len(t):] if ln[:1] in " -" else ln[len(t):]
+                        subs[j] = mark + s + rest
+                new_o = [t if kind == "+" else pre[t] for kind, t, s in post]
+                new_s = [s if kind == "+" else img_s[pos + t] for kind, t, s in post]
+                img_o[pos:pos + len(pre)] = new_o
+                img_s[pos:pos + len(pre)] = new_s
+            img = None if img_o is None else (img_o, img_s)
+        if old is not None and not sec["copy"] and old != new:
+            nxt.files.pop(old, None)
+        if new is not None:
+            nxt.files[new] = img
+    return subs, nxt, notes
 
 
 def hunk_new_side(lines, body):
@@ -1321,29 +1498,21 @@ def hunk_new_side(lines, body):
     return "".join(parts), plus_ranges, owners
 
 
-def apply_ctx_map(lines, hunks, ctx_map):
-    """Context and - lines that repeat a + line of an earlier patch of the same series get that
-    line's stripped form, so the stripped series still applies in order."""
+def apply_series_subs(lines, subs):
     new_lines = list(lines)
-    subs = {}
-    for target, hidx, body in hunks:
-        m = ctx_map.get(target) if ctx_map else None
-        if not m:
-            continue
-        for j in body:
-            c = lines[j][:1]
-            if c in " -" and lines[j][1:] in m:
-                new_lines[j] = c + m[lines[j][1:]]
-                subs[j] = (lines[j], new_lines[j])
-    return new_lines, subs
+    for j, s in subs.items():
+        new_lines[j] = s
+    return new_lines
 
 
-def strip_patch(text, record, ctx_map=None):
+def strip_patch(text, record, series=None):
     lines, hunks = patch_hunks(text)
-    new_lines, subs = apply_ctx_map(lines, hunks, ctx_map)
+    subs = {}
+    if series is not None:
+        subs, _, _ = series_context(lines, series)
+    new_lines = apply_series_subs(lines, subs)
     record["context_lines_mapped"] = len(subs)
     langs = {}
-    added = {}
     for target, hidx, body in hunks:
         lang = lang_of_path(target)
         if lang is None or lang == "patch":
@@ -1376,12 +1545,15 @@ def strip_patch(text, record, ctx_map=None):
                 if not is_plus:
                     raise LexError(f"hunk for {target}: a context line would change")
                 new_lines[j] = "+" + new
-                added.setdefault(target, {})[old] = new
         langs[lang] = langs.get(lang, 0) + sum(1 for sp in spans if not sp.keep)
     record["patch_langs"] = langs
-    if ctx_map is not None:
-        for t, m in added.items():
-            ctx_map.setdefault(t, {}).update(m)
+    if series is not None:
+        subs2, nxt, notes = series_context(lines, series, new_lines)
+        if subs2 != subs:
+            raise LexError("a context line of this patch meets a + line stripped in the same patch")
+        series.files = nxt.files
+        if notes:
+            record["series_notes"] = notes
     return "".join(new_lines)
 
 
@@ -1398,14 +1570,16 @@ def _clip_spans(spans, ranges):
     return out
 
 
-def verify_patch(orig, out, ctx_map=None):
+def verify_patch(orig, out, series=None):
     """Proof (a) for patches: line counts equal, only + lines changed, each by comment deletion only;
-    context/- lines only where they repeat an earlier stripped + line of the series (ctx_map)."""
+    context/- lines only where, applied in series order, they meet a line that an earlier patch of the
+    series added and the strip changed (series: the file contents before this patch)."""
     lo0, hunks = patch_hunks(orig)
-    lo, subs = apply_ctx_map(lo0, hunks, ctx_map)
     ln = out.splitlines(keepends=True)
-    if len(lo) != len(ln):
+    if len(lo0) != len(ln):
         return "line count changed"
+    subs = series_context(lo0, series, ln)[0] if series is not None else {}
+    lo = apply_series_subs(lo0, subs)
     plus_lines = set()
     for target, hidx, body in hunks:
         plus_lines.update(j for j in body if lo[j].startswith("+"))
@@ -1699,6 +1873,28 @@ def series_rev(tree, name):
     return None
 
 
+def series_source(name):
+    return next((c / name for c in CONFIG["series_cache"] if (c / name / ".git").exists() or (c / name / "HEAD").exists()),
+                None)
+
+
+def series_loader(tree, name):
+    """Reads a file of the pinned upstream rev of a series as git lines (None if absent or not UTF-8)."""
+    src, rev = series_source(name), series_rev(tree, name)
+    if src is None or rev is None:
+        return None
+
+    def load(path):
+        r = subprocess.run(["git", "-C", str(src), "cat-file", "blob", f"{rev}:{path}"], capture_output=True)
+        if r.returncode:
+            return None
+        try:
+            return split_git_lines(r.stdout.decode("utf-8"))
+        except UnicodeDecodeError:
+            return None
+    return load
+
+
 def apply_series(src, rev, patches, dest):
     if dest.exists():
         shutil.rmtree(dest)
@@ -1723,8 +1919,7 @@ def proof_series(orig_tree, strip_tree, out):
         pats = sorted(p.name for p in (orig_tree / d).glob("[0-9]*.patch"))
         if not pats:
             continue
-        src = next((c / name for c in CONFIG["series_cache"] if (c / name / ".git").exists() or (c / name / "HEAD").exists()),
-                   None)
+        src = series_source(name)
         rev = series_rev(orig_tree, name)
         if src is None or rev is None:
             results[name] = {"result": "NOT-RUN", "why": f"no source cache or rev for {name}"}
@@ -2025,9 +2220,9 @@ def series_of(path):
     return None
 
 
-def strip_file(lang, text, record, ctx_map=None):
+def strip_file(lang, text, record, series=None):
     if lang == "patch":
-        return strip_patch(text, record, ctx_map), None
+        return strip_patch(text, record, series), None
     spans = LEXERS[lang](text)
     out, mask, problems = strip_text(text, spans)
     if problems:
@@ -2064,7 +2259,7 @@ def main():
             report["problems"].append(f"{bad} is tracked and would be published")
     counts = {}
     unknown, stripped = [], set()
-    ctx_maps, snapshots = {}, {}
+    series_images, snapshots = {}, {}
     for path, (mode, sha) in sorted(files.items()):
         if mode == "120000" or mode == "160000":
             continue
@@ -2083,8 +2278,13 @@ def main():
             continue
         rec = {"lang": lang}
         ser = series_of(path)
-        cmap = ctx_maps.setdefault(ser, {}) if ser else None
-        snapshots[path] = {t: dict(m) for t, m in cmap.items()} if ser else None
+        if ser and ser not in series_images:
+            loader = series_loader(orig_dir, ser)
+            if loader is None:
+                report["problems"].append(f"series {ser}: no source clone or rev; context lines cannot be mapped")
+            series_images[ser] = SeriesImages(loader)
+        cmap = series_images[ser] if ser else None
+        snapshots[path] = cmap.copy() if ser else None
         try:
             new, spans = strip_file(lang, text, rec, cmap)
         except LexError as ex:

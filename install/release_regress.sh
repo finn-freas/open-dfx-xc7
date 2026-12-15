@@ -10,7 +10,7 @@ JOBS="${OFX_JOBS:-2}"
 DEVICES="${OFX_DEVICES:-xc7a50t}"
 STAGES="${STAGES:-install series noop defaults dsp ofx cli smoke smoke_rvpr identity revalidate}"
 DSP_OLD_REV="${DSP_OLD_REV:-617ab84}"
-PREV_RELEASE_REV="${PREV_RELEASE_REV:-f7bbac6}"
+PREV_RELEASE_REV="${PREV_RELEASE_REV:-d743b96}"
 CTL2D_OLD_REV="${CTL2D_OLD_REV:-$PREV_RELEASE_REV}"
 GATE_OLD_REV="${GATE_OLD_REV:-$PREV_RELEASE_REV}"
 CLI_FLAT="${CLI_FLAT:-blinky_a50 blinky_b3 blinky_cma7 vhdl_blinky vhdl_mixed}"
@@ -18,6 +18,8 @@ CLI_DFX="${CLI_DFX:-rv_pr dfx_a50 dfxpp_a50 dfx_vhdl dfx_rvm dfxppt_a50}"
 CLI_DFX_SEED="${CLI_DFX_SEED:-dfx_a50:3}"
 CLI_EQUIV="${CLI_EQUIV:-vhdl_blinky}"
 CLI_EQUIV_BRAM="${CLI_EQUIV_BRAM:-axi_xbar}"
+CLI_DEBUG="${CLI_DEBUG:-dbg_ila dbg_ila:--trigger,dq=0b1111xxxxxxxx0000,--offset,32 dbg_rtl:--set,sw=1,--trigger,u_core.state=0x2,--offset,4 dbg_mmcm:--trigger,cnt=0x40,--offset,16}"
+CLI_HIDE="${CLI_HIDE:-/mnt/c /opt/Xilinx /tools/Xilinx}"
 OFX_BOARD="${OFX_BOARD:-arty-a7-35t}"
 REVAL_DESIGNS="${REVAL_DESIGNS:-rv_pr rv_b rv_c rv2 rv_ppa rv_ppt rv_m}"
 NATIVE_DESIGNS="${NATIVE_DESIGNS:-rv_pr rv_b rv_c rv2 rv_ppa rv_ppt}"
@@ -59,7 +61,14 @@ Release regression for the ofx toolchain built from install/patches:
               check equiv --from synth --negctl --run (RTL vs netlist, EQY); on $CLI_EQUIV_BRAM build --run and
               check equiv --from all --negctl --run (block RAM: both negative controls, the INIT one and the
               hard-cell pin one, must be detected in each mode); flow/dfx_select_test.py (the dfx
-              candidate choice: fastest timing-clean build, on crafted builds); on $CLI_DFX dfx build --run,
+              candidate choice: fastest timing-clean build, on crafted builds); flow/dbg_sim_models_test.py (the
+              open block RAM / cell models of the debug simulation against RTL and a reference model; 8 broken
+              copies of the block RAM model must each be caught); flow/dbg_sim_cells_test.py (the own clock
+              buffer, DDR, differential I/O and MMCM / PLL models: directed checks, refusals, netlist binding,
+              20 broken copies must each be caught); flow/dbg_sim_cells2_test.py (the own FIFO18E1 / FIFO36E1,
+              IDELAYE2 / ODELAYE2 / IDELAYCTRL, ISERDESE2 / OSERDESE2, STARTUPE2 / DNA_PORT / ICAPE2 / XADC models:
+              directed checks, refusals, netlist binding, broken copies must each be caught); on $CLI_DEBUG debug insert --run and
+              debug capture --via sim --run with $CLI_HIDE hidden (no vendor files readable); on $CLI_DFX dfx build --run,
               dfx verify --run (0 FAIL), timing --dfx, dfx load (dry run); on $CLI_DFX_SEED (example:seed) a copy at
               that [project] seed: dfx build --run, every nextpnr run with that seed
   smoke       install/smoke_test.sh (rv_ppt): blinky + DFX design from RTL in the prefix, native_check, .frames
@@ -398,7 +407,7 @@ st_ofx() {
     in_ofx() { env -i HOME="$HOME" LANG=C.UTF-8 PATH="$CLEAN_PATH" bash -c "cd '$w' && $1"; }
     in_ofx "python3 bin/ofx new $OFX_BOARD proj/blinky" > "$LOGS/ofx_new.log" 2>&1 || rc=1
     cp -a "$w/proj/blinky" "$w/proj/blinky_off"
-    printf '\n[build]\nhardblock_timing = false\ndsp_cascade = false\ndsp_pipeline = false\nasync_reg = false\nclkbuf_keep_buffer_inputs = false\ndsp_init = false\ncarry_di_bypass = false\ncell_timing = "stub"\nplacer = "heap"\nplacer_tuning = false\nsynth_depth = false\ncrit_replace = false\ncrit_bel_repair = false\ncrit_reroute = false\nhold_fix = false\n' >> "$w/proj/blinky_off/ofx.toml"
+    printf '\n[build]\nhardblock_timing = false\ndsp_cascade = false\ndsp_pipeline = false\nasync_reg = false\nclkbuf_keep_buffer_inputs = false\ndsp_init = false\ncarry_di_bypass = false\ncell_timing = "stub"\nplacer = "heap"\nplacer_tuning = false\nsynth_depth = false\ncrit_replace = false\ncrit_bel_repair = false\ncrit_reroute = false\no5_exit = "off"\nhold_fix = false\n' >> "$w/proj/blinky_off/ofx.toml"
     cp -a "$w/proj/blinky" "$w/proj/blinky_seeds"
     sed -i 's/^seed = 1$/seed = 1\nseeds = 2/' "$w/proj/blinky_seeds/ofx.toml"
     cp -a "$w/proj/blinky" "$w/proj/blinky_miss"
@@ -537,6 +546,7 @@ st_cli() {
         echo "[dry] flow/dfx_select_test.py (dfx candidate choice on crafted candidate builds)"
         echo "[dry] flow/keepbest_test.py (keep_best ranking, log and key parsing, refusals)"
         echo "[dry] flow/timing_cli_test.py (ofx timing -n / --through on a synthetic report, dfx_argv report options)"
+        echo "[dry] flow/dbg_sim_models_test.py, flow/dbg_sim_cells_test.py, flow/dbg_sim_cells2_test.py; debug $CLI_DEBUG: debug insert --run, debug capture --via sim --run ($CLI_HIDE hidden)"
         echo "[dry] dfx $CLI_DFX: dfx build --run, dfx verify --run, timing --dfx, dfx load (dry)"
         return 0
     fi
@@ -616,6 +626,49 @@ st_cli() {
     cli_step "dfx_select_unit" "python3 flow/dfx_select_test.py --out '$w/dfx_select_test'" || rc=1
     cli_step "keepbest_unit" "python3 flow/keepbest_test.py --out '$w/keepbest_test'" || rc=1
     cli_step "timing_cli_unit" "python3 flow/timing_cli_test.py" || rc=1
+    cli_step "dbg_sim_models_unit" "python3 flow/dbg_sim_models_test.py --out '$w/dbg_sim_models_test'" || rc=1
+    cli_step "dbg_sim_cells_unit" "python3 flow/dbg_sim_cells_test.py --out '$w/dbg_sim_cells_test'" || rc=1
+    cli_step "dbg_sim_cells2_unit" "python3 flow/dbg_sim_cells2_test.py --out '$w/dbg_sim_cells2_test'" || rc=1
+    local hide=0 dbg_seen=" " es args ncap=0
+    if unshare -rm true 2>/dev/null; then
+        hide=1
+    else
+        echo "INFO debug steps: no user namespaces (unshare -rm), $CLI_HIDE not hidden" | tee -a "$LOGS/cli.log"
+    fi
+    hidden() {
+        unshare -rm bash -c 'for d in $1; do [ -d "$d" ] && { mount -t tmpfs ofx-hidden "$d" || exit 90; }; done
+            shift; exec "$@"' hidden "$CLI_HIDE" "$@"
+    }
+    dbg_step() {
+        local tag=$1 cmd=$2 log="$LOGS/cli_$1.log" t0=$SECONDS r
+        if [ $hide = 1 ]; then
+            hidden env -i HOME="$HOME" LANG=C.UTF-8 PATH="$CLEAN_PATH" bash -c "cd '$w' && $cmd" > "$log" 2>&1
+        else
+            in_cli "$cmd" > "$log" 2>&1
+        fi
+        r=$?
+        printf '%s %-34s exit %d, %4ds  %s\n' "$([ $r = 0 ] && echo PASS || echo FAIL)" "$tag" $r $((SECONDS - t0)) "$cmd" | tee -a "$LOGS/cli.log"
+        return $r
+    }
+    if [ -n "$CLI_DEBUG" ] && [ ! -x "$REPO/toolchain/litex/venv/bin/python3" ]; then
+        echo "SKIP debug ($CLI_DEBUG): no LiteX venv at $REPO/toolchain/litex (not part of the install)" | tee -a "$LOGS/cli.log"
+    elif [ -n "$CLI_DEBUG" ]; then
+        ln -sfn "$(readlink -f "$REPO/toolchain/litex")" "$w/toolchain/litex"
+        for es in $CLI_DEBUG; do
+            e=${es%%:*}; args=""
+            [ "$e" != "$es" ] && args=$(echo "${es#*:}" | tr ',' ' ')
+            d="examples/$e"
+            if [[ "$dbg_seen" != *" $e "* ]]; then
+                dbg_seen="$dbg_seen$e "
+                dbg_step "${e}_debug_insert" "python3 bin/ofx -p $d debug insert --run" || { rc=1; continue; }
+            fi
+            ncap=$((ncap + 1))
+            dbg_step "${e}_debug_capture$ncap" "python3 bin/ofx -p $d debug capture --via sim $args --run" || rc=1
+            if [ -f "$w/$d/build/debug/sim/sim_models.json" ]; then
+                echo "     ${e} sim models: $(python3 -c 'import json,sys,collections; c=collections.Counter(json.load(open(sys.argv[1])).values()); print(", ".join(f"{k} {v}" for k, v in sorted(c.items())))' "$w/$d/build/debug/sim/sim_models.json")" | tee -a "$LOGS/cli.log"
+            fi
+        done
+    fi
     for e in $CLI_DFX; do
         d="examples/$e"
         cli_step "${e}_dfx_build" "python3 bin/ofx -p $d dfx build --run" || { rc=1; continue; }

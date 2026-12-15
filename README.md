@@ -35,6 +35,9 @@ module, sources, XDC, board, clocks and the parts you want to swap, and then it'
 bin/ofx new arty-a7-35t myproj [--dfx]   # skeleton project (board presets in boards/)
 bin/ofx build --run                       # synth -> place and route -> bitstream
 bin/ofx report / bin/ofx timing           # utilisation and Fmax
+bin/ofx drc / bin/ofx power               # DRC and a power estimate, laid out like Vivado's reports
+bin/ofx ip clk|fifo|bram|gt               # little IP generators (clocking, FIFO, block memory, GTP)
+bin/ofx debug insert / capture            # my version of an ILA (LiteScope on MARK_DEBUG nets, over JTAG)
 bin/ofx program [--flash]                 # openFPGALoader (dry run unless --run)
 bin/ofx dfx build --run                   # native DFX flow, pr_check, partials with safety records
 bin/ofx dfx verify --run                  # DRC, pr_check, records, byteman, region2v
@@ -43,7 +46,9 @@ bin/ofx dfx load <partial> [--via jtag]   # ICAP UART loader or openFPGALoader -
 
 Most of these don't build or program anything until you add `--run`. The bigger Arty (A7-100T, xc7a100t) builds
 too, but you have to install with `--devices "xc7a50t xc7a100t"` for it, and that one is also only checked on my
-computer so far. Everything `ofx` can do is in `docs/ofx.md`.
+computer so far. There are presets for more boards now (other Artys, Basys 3, Cmod, Nexys, a few Zynq ones;
+`bin/ofx boards` lists them), same deal: install the chipdb for the part with `--devices`, and none of them have
+been on real hardware either. Everything `ofx` can do is in `docs/ofx.md`.
 
 The install gets a bunch of stuff: nextpnr (openXC7, with my patches on top), the Project X-Ray tools and
 database, the chipdbs, byteman, openFPGALoader with `--partial`, and a pinned yosys (oss-cad-suite) with my
@@ -68,6 +73,14 @@ Here's what's in the repo:
 -- `flow/`: the actual tools. `build_pr_native.py` is the normal flow (it needs the patched nextpnr), `build_pr.py`
   works with stock nextpnr, `partial.py` writes the partials, and `full_check.sh` / `full_check_native.sh` run all
   the checks
+
+-- `bin/ofx` and `ofx/`: the project command from above and the code behind it
+
+-- `boards/`: the board presets
+
+-- `examples/`: small `ofx` projects (blinkies and DFX for the different boards, the debug core, VHDL, a GTP one)
+
+-- `install/`: the installer, and the patches it puts on top of the pinned tools
 
 -- `designs/`: test designs, plus the ones I build in Vivado to compare against
 

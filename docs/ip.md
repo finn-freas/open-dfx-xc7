@@ -10,7 +10,7 @@ Nothing here ran on hardware.
 | Clocking Wizard (clk_wiz 6.0) | `ofx ip clk`, `[[ip.clk]]` | `ofx/ip_clk.py` | `flow/ip_compare.py clk` (parameters, achieved frequencies, simulation with Vivado's MMCME2_ADV/PLLE2_ADV unisim models) |
 | FIFO Generator (13.2) | `ofx ip fifo`, `[[ip.fifo]]` | `ofx/ip_fifo.py` | `flow/ip_compare.py fifo` (cycle compare against fifo_generator's behavioural model) |
 | Block Memory Generator (8.4) | `ofx ip bram`, `[[ip.bram]]` | `ofx/ip_bram.py` | `flow/ip_compare.py bram-sim` (unisim RAMB read-back) and `bram-bits` (INIT in both bitstreams) |
-| ILA + MARK_DEBUG, Hardware Manager | `ofx debug insert`, `ofx debug capture`, `[debug]` | `ofx/debug.py`, `flow/dbg_capture.py` | simulated capture of the whole synthesized design through Vivado's JTAG_SIME2 TAP model |
+| ILA + MARK_DEBUG, Hardware Manager | `ofx debug insert`, `ofx debug capture`, `[debug]` | `ofx/debug.py`, `flow/dbg_capture.py` | simulated capture of the whole synthesized design with open models only (Yosys cell models, ofx's own TAP / BSCANE2 / block RAM models) |
 
 Vivado references are made in batch mode with `create_ip` / `generate_target` (`vivado/ip_clk_ref.tcl`,
 `vivado/ip_fb_ref.tcl`) through `flow/ip_vivado.sh`, which takes the machine-wide Vivado lock.
@@ -67,11 +67,198 @@ How it works:
    BSCANE2 (USER1), so no UART pins are needed. A UARTBone bridge is the other option.
 3. `ofx debug capture` arms a trigger, waits, uploads and writes a VCD with LiteScope's own driver.
    - The byte stream runs over USER1 DR scans in the wire format of openocd's `jtagstream`.
-   - `--via sim` drives those scans through Vivado's `JTAG_SIME2` TAP model in iverilog. The model is
-     connected to the BSCANE2 unisim of the **synthesized netlist of the whole design**: user logic, analyzer
-     and IO/clock buffers, i.e. what `ofx build` places.
+   - `--via sim` drives those scans through a JTAG TAP in iverilog. The TAP and its BSCANE2 are ofx's own
+     model (`ofx/sim/ofx_jtag.v`: IEEE 1149.1 state machine, USER1..4 instructions, bypass otherwise). They
+     are connected to the **synthesized netlist of the whole design**: user logic, analyzer and IO/clock
+     buffers, i.e. what `ofx build` places.
+   - The other cells use Yosys's `share/yosys/xilinx/cells_sim.v`. Cells that Yosys declares without behaviour
+     use ofx's own models, written from the public user guides (UG471, UG472, UG953) with Yosys's port
+     declarations (notice in `ofx/sim/LICENSE.yosys`):
+     - `ofx_bram.v`: RAMB18E1 / RAMB36E1 (TDP and SDP, widths 1 to 72, byte write enables, the three write
+       modes, output register; no cascade, no ECC);
+     - `ofx_clkbuf.v`: BUFGCE / BUFGCE_1 / BUFMRCE (glitch-free enable), BUFGMUX / BUFGMUX_1 / BUFGMUX_CTRL
+       (glitch-free switch, CLK_SEL_TYPE SYNC / ASYNC), BUFR (BYPASS, divide 1 to 8, CE, CLR), BUFIO, BUFMR, BUFH;
+     - `ofx_ddr.v`: IDDR (OPPOSITE_EDGE, SAME_EDGE, SAME_EDGE_PIPELINED), IDDR_2CLK, ODDR (OPPOSITE_EDGE,
+       SAME_EDGE), with INIT, SRTYPE SYNC / ASYNC, set / reset, clock enable and the pin inversions;
+     - `ofx_diffio.v`: IBUFDS, IBUFGDS, IBUFDS_DIFF_OUT, IBUFGDS_DIFF_OUT, OBUFDS, OBUFTDS, IOBUFDS,
+       IOBUFDS_DIFF_OUT. The testbench drives the N pin of a differential clock or data input as the inverse
+       of the P pin;
+     - `ofx_clkgen.v`: MMCME2_ADV / MMCME2_BASE, PLLE2_ADV / PLLE2_BASE, a basic behavioural model (limits
+       below).
+     Parameter bits that synthesis left undefined (flip-flop INIT, block RAM contents) are set to 0, as the
+     bitstream has them. Real parameters (CLKIN1_PERIOD, CLKFBOUT_MULT_F, ...) come out of the JSON netlist as
+     strings and are written back as reals for the four clock management cells.
+   - Every clock input named in `[debug] clock` or the design's `create_clock` constraints is driven at its
+     period, so a design clocked from an MMCM / PLL runs with its generated clocks.
+   - No vendor library is read. A cell that no open model covers stops the capture with its name
+     (`ofx debug capture: --via sim: no open simulation model for ...`); so does a clock management cell
+     that uses a feature the model does not simulate (`--via sim: not modelled by the open simulation models:
+     MMCME2_ADV u_clk: dynamic reconfiguration (DRP: DEN connected)`). The model used per cell type is
+     listed in `build/debug/sim/sim_models.json`. Model warnings (for example a CLKIN1 period more than 1 %
+     away from CLKIN1_PERIOD) are printed as `ofx debug capture: simulation model: WARNING: ...`.
+   - `flow/dbg_sim_models_test.py` (cli stage of the release regression) checks the block RAM model:
+     - against RTL on 18 synthesized memories: TDP 18, SDP 36 / 72, widths 1 / 2 / 4 / 9 / 18 / 36, write-first,
+       NO_CHANGE, byte enables (18 and 36), sync reset to SRVAL with and without enable (RSTRAM), output INIT,
+       a negative-edge clock, two independent clocks. The inputs change between clock edges, so no case races;
+     - directly against a reference model (`flow/dbg_sim_models_ref.v`, 5 RAMB18E1 / RAMB36E1 instances with
+       two independent port clocks) for what synth_xilinx never emits: output register (DOA_REG / DOB_REG = 1,
+       REGCE, RSTREG, both RSTREG_PRIORITY values), RSTRAM / SRVAL, INIT_A / INIT_B, the three write modes and
+       the IS_*_INVERTED pin inversions (clock, enable, RSTRAM, RSTREG);
+     - negative control: 8 broken copies of `ofx_bram.v` (parity write, data write, read address, WRITE_FIRST,
+       NO_CHANGE, output register priority, enable inversion, RSTRAM), each must give mismatches;
+     - refusals: a cell with no open model, an unknown WRITE_MODE.
+   - `flow/dbg_sim_cells_test.py` (cli stage too) checks the clock buffer, DDR, differential I/O and MMCM / PLL
+     models (`flow/dbg_sim_cells_test.v`):
+     - 20 directed self-checking simulations (about 43 000 checks; the stimulus changes between clock edges):
+       BUFGCE enable timing, BUFGMUX switching (a directed waveform, a glitch check over random select changes,
+       ASYNC), BUFR for every BUFR_DIVIDE with CE and CLR, IDDR in its three modes, IDDR_2CLK and ODDR in both
+       modes against a reference model with random D / CE / R / S, the differential buffers' truth tables, and
+       the MMCM / PLL period, phase, high time and LOCKED time of every output on 7 parameter sets (fractional
+       multiply and CLKOUT0 divide, DIVCLK_DIVIDE 2, CLKFBOUT_PHASE, negative phases, duty cycles, a measured
+       CLKIN1_PERIOD 0), RST / PWRDWN, missing or wrong feedback, a stopped input clock and a 2 % input period
+       mismatch (WARNING); x on a BUFGMUX / BUFGMUX_1 / BUFGMUX_CTRL select, on a BUFR CLR and on an MMCM RST;
+       every accepted value of the switch-like parameters;
+     - 35 refusals: each must stop with an ERROR naming the cell and the feature or parameter (DRP, PSEN,
+       CLKINSEL, fine phase shift, spread spectrum, cascade, multiplier and VCO range, fractional duty, BUFR_DIVIDE 9,
+       invalid DDR_CLK_EDGE / SRTYPE / CE_TYPE / CLK_SEL_TYPE / BANDWIDTH / COMPENSATION / *_USE_FINE_PS /
+       CLKOUT4_CASCADE / SS_EN values, a non-integer multiplier or divider where it must be an integer, a
+       fraction that is not a multiple of 0.125, x on DEN / PSEN / CLKINSEL); `sim_features` must name the same
+       parameter and feature problems from a netlist before the simulation;
+     - netlist binding: a design with MMCME2_ADV (fractional), ODDR, IDDR, BUFGMUX, BUFR, OBUFDS and IBUFDS through
+       synth_xilinx and the JSON round trip, simulated next to its RTL: every output agrees;
+     - negative control: 23 broken copies of the four model files (glitchy enable, immediate mux switch, BUFR
+       period and CLR, IDDR / ODDR edge modes, CE, sync reset, IBUFDS / OBUFTDS, MMCM feedback phase sign, duty,
+       DIVCLK_DIVIDE, phase, lock time, reset, feedback check, input warning, input stop, x on S, BUFR CLR and
+       RST), each caught by a failed check.
+   - `flow/dbg_sim_cells2_test.py` (cli stage too) checks the FIFO, I/O delay, SERDES and configuration-block models
+     (`flow/dbg_sim_cells2_test.v`): FIFO18E1 / FIFO36E1 against a scoreboard (sync and async, standard and
+     first-word-fall-through, widths 4 to 72, flags, errors, resets), exact async flag latency, delay times and
+     controls, OSERDESE2 / ISERDESE2 bit order, BITSLIP and the loop back with a BITSLIP search, the XADC DRP port,
+     DNA_PORT, ICAPE2 and STARTUPE2; refusals (ERROR naming cell and parameter); netlist binding of one cell of each
+     family through synth_xilinx and the JSON round trip (the real parameters REFCLK_FREQUENCY and SIM_CCLK_FREQ are
+     restored as for the clock cells); broken copies of the four model files, each caught by a failed check.
+   - `examples/dbg_mmcm` (an `ofx ip clk` MMCM making 80 MHz from 100 MHz, ODDR clock forwarding, an IDDR, a
+     debug core on the MMCM clock) is captured over `--via sim` in the cli stage with the vendor paths hidden.
    - `--via jtag` uses a running `litex_server --jtag`, which is LiteX's openocd jtagstream, on a board. It
      has not been run on hardware.
+
+Known limitations of `ofx debug` (open gaps):
+- **Cells `--via sim` refuses.** Only cells with an open model simulate: Yosys's `cells_sim.v` (LUTs, flip-flops,
+  carry, LUT RAM / SRL, DSP48E1, BUFG / BUFGCTRL / BUFHCE, IBUF / OBUF / OBUFT / IOBUF) and ofx's own models
+  (BSCANE2, block RAM, the clock buffers, IDDR / ODDR, differential I/O, MMCM / PLL, FIFO18E1 / FIFO36E1,
+  IDELAYE2 / ODELAYE2 / IDELAYCTRL, ISERDESE2 / OSERDESE2, STARTUPE2, DNA_PORT, ICAPE2, XADC; limits below). Every
+  other 7-series primitive (GT transceivers, PCIe, PS7, ...) stops the capture by name, by the `ofx/debug.py`
+  refusal check (`sim_cells` against Yosys `cells_sim.v` + `ofx/sim/*.v`). A mode of a modelled cell that the model
+  does not simulate stops the simulation at time 0 with `ERROR: <cell> <instance>: <parameter and value>`:
+  - FIFO18E1 / FIFO36E1 (`ofx/sim/ofx_fifo.v`): ECC; EN_SYN TRUE with first-word-fall-through or DO_REG 1;
+    dual-clock FIFOs (EN_SYN FALSE) with DO_REG 0 and first-word-fall-through with DO_REG 0; almost-flag offsets
+    outside the documented ranges (dual-clock standard AE 5 to depth - 6, first-word-fall-through AE 6 to depth - 5,
+    AF 4 to depth - 7, synchronous 1 to depth - 2); non-zero INIT / SRVAL. In the dual-clock FIFO the output
+    register is always in the path (DO_REG 1 required): DO changes on the read edge and REGCE / RSTREG have no
+    effect, so an open REGCE is accepted. First-word-fall-through is the standard FIFO plus an output register: the
+    capacity is depth + 1, EMPTY falls on the 4th RDCLK edge after a write (3rd in standard mode) and RDCOUNT counts
+    the fetched words. EMPTY / FULL assert at the edge of the operation and deassert on the 3rd edge of the other
+    clock; ALMOSTEMPTY / ALMOSTFULL assert one cycle after the operation and deassert on the 4th edge; the
+    synchronous FIFO has no flag latency. Reset follows the guide (UG473): a WARNING, once per instance and kind,
+    for WREN / RDEN before the first complete reset, a reset shorter than five edges of either clock, WREN / RDEN
+    high in reset and an x reset (the FIFO is held in reset). Limits: the pointer synchronisers are idealised, so a
+    flag can come one cycle later on the device; EN_SYN TRUE with an asynchronous reset is unpredictable on the
+    device and not modelled as such;
+  - IDELAYE2 / ODELAYE2 (`ofx_delay.v`): VAR_LOAD_PIPE, PIPE_SEL TRUE, CINVCTRL_SEL TRUE, values outside 0 to 31,
+    REFCLK_FREQUENCY outside 190 to 210 / 290 to 310 MHz, SIM_DELAY_D other than 0, ODELAYE2 DELAY_SRC CLKIN. Tap
+    time is 1 / (64 * REFCLK_FREQUENCY) with no fixed insertion delay. VAR_LOAD starts at tap 0 (not VALUE); the
+    tap counter wraps at 0 / 31 as documented. CE / INC / LD or CNTVALUEIN at x at a C edge gives a WARNING and
+    x on CNTVALUEOUT / DATAOUT until a valid LD. IDELAYCTRL: RDY needs a RST pulse (else one WARNING), rises after
+    16 REFCLK edges (the count is the model's own) and falls 3 periods after REFCLK stops, staying low until the
+    next RST pulse (one WARNING when REFCLK returns). The RST pulse limit is the 50 ns of UG953 (a NOTE per
+    instance: the data-sheet value was not verified). The simulation does not check that an IDELAYCTRL is
+    present; the delay elements work without it;
+  - ISERDESE2 / OSERDESE2 (`ofx_serdes.v`): NETWORKING only (MEMORY / OVERSAMPLE refused), no cascade (10 / 14
+    bits, SLAVE), no TBYTE, OFB_USED, dynamic clock inversion, non-zero INIT / SRVAL of the ISERDESE2, CE1 / CE2
+    low (an ERROR), IS_D_INVERTED with IOBDELAY other than NONE, CLKB that is not the inverse of CLK (an ERROR,
+    checked also when CLKB is open), OCE low (an ERROR), TRISTATE_WIDTH other than
+    1 or 4 (4 only with DATA_RATE_OQ DDR, DATA_RATE_TQ DDR and DATA_WIDTH 4, then T1 to T4 serialise like D1 to D4). OSERDESE2
+    latency is the documented one (UG471 table 3-11: SDR n:1 n - 1 CLK cycles, DDR 4 / 6 / 8 2 / 3 / 4); the
+    ISERDESE2 word shows two CLKDIV cycles after its last bit. BITSLIP rotates the word left by one in SDR; in DDR it
+    alternates right by one and left by three (UG471); two BITSLIP pulses on consecutive CLKDIV edges warn and the
+    effect shows on Q one CLKDIV edge after the capture (UG471: two CLKDIV cycles to the user logic). TCE low with a
+    registered TQ gives TQ / TFB x with one WARNING. Warnings: RST x, a word taken before any RST pulse, a CLKDIV
+    whose period is not DATA_WIDTH bit times, OCE / TCE open. The sample alignment at coincident CLK / CLKDIV edges
+    is the model's own choice (a NOTE line per ISERDESE2);
+  - STARTUPE2 (GSR / GTS high at any time is an ERROR, PROG_USR TRUE refused; CFGMCLK is a nominal 65 MHz
+    placeholder), DNA_PORT (57 bits, most significant first: a NOTE at the first READ, not verified), ICAPE2 (O is
+    x, the unused bits of X8 / X16 are 0; one WARNING for the first write and one for the first read: configuration
+    is not simulated), XADC (DRP port only, fixed nominal status values, DRDY after 4 DCLK edges: not verified; a
+    WARNING per instance that EOC / EOS / BUSY / ALM / OT never change; INIT_40 bit 9 (event-driven sampling) and
+    SIM_MONITOR_FILE other than design.txt refused, the event bit not being verified; no conversion runs, so a
+    design that waits for EOC / EOS / BUSY hangs in the simulation).
+  A design with such a mode can still be captured over `--via jtag` / `--via uart` on a board. BUFR with an odd
+  BUFR_DIVIDE is high for N / 2 (rounded down) input periods and low for the rest (divide 3: 1 high, 2 low).
+- **MMCM / PLL model limits.** Ideal clocks at the frequency, phase and duty cycle of the static parameters
+  (CLKIN1_PERIOD, CLKFBOUT_MULT(_F), DIVCLK_DIVIDE, CLKOUTn_DIVIDE(_F), CLKOUTn_PHASE, CLKOUTn_DUTY_CYCLE,
+  CLKFBOUT_PHASE), anchored to a rising edge of CLKIN1; no jitter, no loop dynamics, no feedback or insertion
+  delay (COMPENSATION, BANDWIDTH, STARTUP_WAIT have no effect), exact parameter values instead of the hardware's
+  phase / duty resolution. LOCKED rises 64 CLKIN1 cycles after the start (plusarg `+ofx_pll_lock_cycles=N`) once
+  CLKFBIN carries the CLKFBOUT period (within 1 %); RST / PWRDWN stop the outputs and drop LOCKED at once.
+  CLKIN1 is measured: more than 1 % away from CLKIN1_PERIOD gives a warning (timing stays that of
+  CLKIN1_PERIOD); CLKIN1_PERIOD 0 uses the measured period; a stopped CLKIN1 sets CLKINSTOPPED and stops the
+  outputs until RST. Refused by name, before and during the simulation: DRP in use (DEN connected), dynamic
+  phase shift (PSEN connected), fine phase shift (*_USE_FINE_PS TRUE), CLKINSEL not tied high (CLKIN2),
+  CLKOUT4_CASCADE, spread spectrum (SS_EN), a fractional CLKOUT0_DIVIDE_F with a duty cycle other than 0.5,
+  and parameters outside the documented ranges (multiplier, dividers, phase, duty, input / PFD / VCO
+  frequency). DO / DRDY / PSDONE are driven 0.
+  A parameter that must be an integer (CLKFBOUT_MULT of the PLL, DIVCLK_DIVIDE, every CLKOUTn_DIVIDE except
+  the MMCM's CLKOUT0_DIVIDE_F) with a fractional value is refused by name (10.5 is not run as 11); only the
+  MMCM's CLKFBOUT_MULT_F and CLKOUT0_DIVIDE_F may be fractional, in steps of 0.125. A switch-like string
+  parameter (CE_TYPE, CLK_SEL_TYPE, BUFR_DIVIDE, DDR_CLK_EDGE, SRTYPE, BANDWIDTH, COMPENSATION,
+  *_USE_FINE_PS, CLKOUT4_CASCADE, SS_EN) outside its documented set (exact upper case) is refused by name, not
+  run with a default.
+  The range limits are those of the fastest speed grade: the models have no speed grade input, so a part of a
+  slower grade accepts a VCO / PFD / input frequency that the part's data sheet does not allow (the _ADV cells
+  take narrower limits from their VCOCLK_FREQ_* / CLKIN_FREQ_* / CLKPFD_FREQ_* parameters, the _BASE cells use
+  the widest: MMCM VCO 600-1600 MHz, PLL 800-2133 MHz). The duty cycle and phase are checked against their
+  range (0.01-0.99, +-360 degrees) but not against what the divider can produce (duty 0.2 at divide 1 runs as
+  0.2). The outputs are generated once, anchored to the first CLKIN1 edge after RST (or at the second edge when
+  CLKIN1_PERIOD is 0) and keep that timing: a CLKIN1 that is not exactly CLKIN1_PERIOD (within 1 %) drifts
+  against the outputs with one warning and no other message. The outputs run at full frequency from that first
+  edge, before LOCKED, with no frequency or phase wander, so a design that uses the clock before LOCKED looks
+  cleaner than on the board. The buffers have no insertion delay either (input and output edges coincide).
+- **x and z on control pins.** BUFGMUX / BUFGMUX_1 / BUFGMUX_CTRL with S x or z (unconnected): O is x until S
+  is 0 or 1 again, then the switch continues from its state (a clock mux has no safe default). BUFGCE / BUFMRCE
+  with CE x: O is x once the enable is sampled. BUFR with CLR x: the output is x until CLR is 0 / 1; an
+  unconnected CLR is 0. MMCM / PLL with DEN, PSEN or CLKINSEL x: ERROR naming the pin, the simulation ends
+  (z counts as DEN low, PSEN low, CLKINSEL high, the unconnected levels); RST or PWRDWN x: treated as
+  asserted (outputs and LOCKED held low) until it is 0, with one warning printed when the x is seen at 1 ps
+  of simulated time or later (the nets of a legal design are still x during the first picosecond, which is not
+  judged), at most once per cell, as the clock outputs of a cell in
+  reset are held low.
+- **Yosys's BUFGCTRL and BUFHCE models are combinational** (not glitch-free): a select or enable change in the
+  middle of a high pulse cuts it in the simulation.
+- **Unverified behaviours of the own models** (the public guides leave them open; the conservative choice is
+  modelled, none is checked on hardware):
+  - BUFR: the output held during CE low, the first edge on the first enabled input edge after CLR (the
+    odd divides are documented, see above);
+  - BUFGMUX: I0 selected at time 0; BUFGMUX_CTRL modelled as BUFGMUX;
+  - IDDR / ODDR: R and S both high give x (with a warning); a clock that settles at time 0 is not an edge (INIT
+    holds until the first real edge);
+  - differential inputs: equal or undriven P / N give x; DQS_BIAS, DIFF_TERM and IBUF_LOW_PWR have no effect;
+  - MMCM / PLL: the outputs run before LOCKED rises (the hardware lock time is up to the data sheet's
+    maximum, here 64 input cycles); the outputs are held low during RST / PWRDWN; recovery after a stopped
+    input only through RST; an undriven (z) RST / PWRDWN counts as low.
+- **Checked against the public documentation** (no longer listed as unverified): IDDR / ODDR synchronous set /
+  reset acts independently of CE (reset over enable, as the device flip-flops document).
+- **Block RAM model limits.** No cascade (RAM_EXTENSION_*), no ECC, no INIT_FILE (refused at time 0). Cross-port
+  collisions read the old data. X on EN or address counts as 0. RDADDR_COLLISION_HWCONFIG and RAMB36 address
+  bit 15 are accepted and ignored.
+- **BSCANE2 DRCK when the chain is idle.** The model drives DRCK = TCK while SEL and Capture-DR or Shift-DR, and
+  holds it high otherwise. The public library guide's BSCANE2 table (UG953) says only "Gated TCK output. When SEL
+  is asserted, DRCK toggles when CAPTURE or SHIFT are asserted"; it does not give the level outside those states,
+  so the idle level is unverified (not checked on hardware). ofx's debug core does not use DRCK.
+- **LiteX is not shipped (product gap).** `ofx debug insert` and `ofx debug capture` need the repo's
+  `toolchain/litex` (LiteX / LiteScope venv, `CONFIG["litex_python"]` in `ofx/debug.py`). `install/install.sh`
+  does not install LiteX, so `ofx debug` works only in a checkout where `toolchain/litex` was set up by hand; the
+  release regression's cli stage SKIPs the debug steps without it. yosys / iverilog are read from the repo's
+  `toolchain/oss-cad-suite`, which `install/link_repo.sh` points at the installed prefix.
 
 The capture check (`ofx/debug.py` `check_trace`) works as follows:
 - The testbench records the probe bus at every clock edge.

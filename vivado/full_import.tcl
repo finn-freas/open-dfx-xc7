@@ -268,7 +268,7 @@ proc set_site_pips {src out} {
     foreach line [read_lines $src/sitepips.txt] {
         lassign $line site pips
         set ::fimp_sitelist($site) $pips
-        if {[info exists ::env(FIMP_ROUTES)] && $::env(FIMP_ROUTES) eq "free"} { set pips [lsort -unique [string map {AOUTMUX:O6 AUSED:0 BOUTMUX:O6 BUSED:0 COUTMUX:O6 CUSED:0 DOUTMUX:O6 DUSED:0} $pips]] }
+        if {([info exists ::env(FIMP_ROUTES)] && $::env(FIMP_ROUTES) eq "free") || [o6tile_on]} { set pips [lsort -unique [string map {AOUTMUX:O6 AUSED:0 BOUTMUX:O6 BUSED:0 COUTMUX:O6 CUSED:0 DOUTMUX:O6 DUSED:0} $pips]] }
         set s [get_sites -quiet $site]
         if {$s eq ""} { puts $lf "nosite $site"; incr ::fimp_bad(sitepips); continue }
         if {[catch {
@@ -278,7 +278,94 @@ proc set_site_pips {src out} {
         incr ok
     }
     puts $lf "ok $ok"
+    if {[o6tile_ignored]} {
+        set m "o6exit_tile ignored: FIMP_ROUTES=$::env(FIMP_ROUTES) (Vivado routes), the xOUTMUX:O6 site pips stay ours"
+        puts $lf $m
+        puts "NOTE $m"
+    }
     close $lf
+}
+
+proc o6exit_value {} {
+    if {[catch { set v $::env(FIMP_O6EXIT) }]} { set v "" }
+    if {$v in {"" tile}} { return tile }
+    if {$v eq "site"} { return site }
+    error "FIMP_O6EXIT=$v is not a known value: unset or tile = fimp-v2 (the default), site = fimp-v1 (site-pip O6 exit)"
+}
+proc o6tile_asked {} {
+    return [expr {[o6exit_value] eq "tile"}]
+}
+proc fimp_desc {} {
+    if {[info exists ::env(FIMP_ROUTES)] && $::env(FIMP_ROUTES) eq "free"} { return "X free pins" }
+    if {[info exists ::env(FIMP_ROUTES)] && $::env(FIMP_ROUTES) eq "0"} { return "X our pins (site-pip O6 exit)" }
+    if {[o6tile_on]} { return "fimp-v2" }
+    return "fimp-v1 (site-pip O6 exit)"
+}
+proc o6tile_ignored {} {
+    return [expr {[o6tile_asked] && [info exists ::env(FIMP_ROUTES)] && $::env(FIMP_ROUTES) in {0 free}}]
+}
+proc o6tile_on {} {
+    return [expr {[o6tile_asked] && ![o6tile_ignored]}]
+}
+
+proc o6tile_reasons {} {
+    if {![o6tile_on]} { return {} }
+    set r {}
+    if {$::fimp_no6fail} { lappend r "o6exit_tile_failed $::fimp_no6fail" }
+    set want 0
+    foreach site [array names ::fimp_sitelist] {
+        foreach L {A B C D} { if {[lsearch -exact $::fimp_sitelist($site) ${L}OUTMUX:O6] >= 0} { incr want } }
+    }
+    set have [array size ::fimp_o6acc]
+    if {$have != $want} { lappend r "o6exit count mismatch: $want xOUTMUX:O6 exits, $have imposed (tile $::fimp_no6tile, chained [expr {$have - $::fimp_no6tile}]); fimp-v2 imposes a two-exit net only in chained form, an unchained or split one is not supported in fimp-v2 and no composed pair rescues it: the split / composed-pair paths are fimp-v1 only (FIMP_O6EXIT=site, new tag)" }
+    return $r
+}
+
+proc o6tile_account {net roots} {
+    set c [get_cells -quiet -of_objects [get_pins -quiet -leaf -of_objects $net -filter {DIRECTION == OUT}]]
+    if {[llength $c] != 1} { return }
+    set bel [lindex [split [get_property BEL $c] .] end]
+    if {![regexp {^([A-D])6LUT$} $bel -> L]} { return }
+    set site [get_property LOC $c]
+    if {![info exists ::fimp_sitelist($site)] || [lsearch -exact $::fimp_sitelist($site) ${L}OUTMUX:O6] < 0} { return }
+    foreach r $roots { if {[string match *_${L}MUX $r]} { set ::fimp_o6acc($site/$L) $net; return } }
+}
+
+proc o6exit_tile {net xr rf} {
+    if {![regexp {_([A-D])MUX$} $xr -> L]} { return 0 }
+    set c [get_cells -quiet -of_objects [get_pins -quiet -leaf -of_objects $net -filter {DIRECTION == OUT}]]
+    if {[llength $c] != 1 || [lindex [split [get_property BEL $c] .] end] ne "${L}6LUT"} { return 0 }
+    set site [get_property LOC $c]
+    if {![info exists ::fimp_sitelist($site)] || [lsearch -exact $::fimp_sitelist($site) ${L}OUTMUX:O6] < 0} { return 0 }
+    set dr [get_nodes -quiet [regsub {MUX$} $xr ""]]
+    if {[llength $dr] != 1} { return 0 }
+    set done 0
+    foreach style $::CONFIG_STYLES {
+        catch { set_property ROUTE {} $net }
+        if {[catch { set_property ROUTE [chain_string [list $dr $xr] $style] $net }]} { continue }
+        if {[get_property ROUTE_STATUS $net] eq "ROUTED"} { set done 1; break }
+    }
+    if {!$done} {
+        catch { set_property ROUTE {} $net }
+        puts $rf "o6exit_tile_failed $net $xr"
+        incr ::fimp_no6fail
+        return 0
+    }
+    set want [lsort [list $dr $xr]]
+    set joins {}
+    foreach p [get_pips -quiet -of_objects $net] {
+        set k [pipkey $p]
+        if {[lsearch -sorted -exact $::fimp_pips($net) $k] >= 0} { continue }
+        if {![regexp {^([^/]+)/[^.]+\.(.+?)(?:<<->>|->>|->)(.+)$} $p -> t a b]} { continue }
+        if {[lsort [list [node_of $t/$a] [node_of $t/$b]]] eq $want} { lappend joins $k }
+    }
+    set ::fimp_pips($net) [lsort -unique [concat $::fimp_pips($net) $joins]]
+    set ::fimp_nodes($net) [lsort -unique [concat $::fimp_nodes($net) [list $dr]]]
+    puts $rf "o6exit_tile $net $dr -> $xr, tile pip {$joins}: ROUTED"
+    set ::fimp_o6acc($site/$L) $net
+    incr ::fimp_nchained
+    incr ::fimp_no6tile
+    return 1
 }
 
 proc set_routes {src out} {
@@ -286,6 +373,9 @@ proc set_routes {src out} {
     set fixednets {}
     set ::fimp_nets {}
     set ::fimp_nchained 0
+    set ::fimp_no6tile 0
+    set ::fimp_no6fail 0
+    array unset ::fimp_o6acc
     foreach line [read_lines $src/routes.txt] {
         set ident [lindex $line 0]
         set net [get_nets -quiet -of_objects [get_pins -quiet $ident]]
@@ -298,6 +388,7 @@ proc set_routes {src out} {
         if {[llength $bad]} { puts $rf "badpips $net [llength $bad] [lrange $bad 0 3]"; incr ::fimp_bad(badpips) }
         set done 0
         set msg ""
+        if {[o6tile_on] && [llength $roots] == 1 && [o6exit_tile $net [lindex $roots 0] $rf]} { lappend fixednets $net; continue }
         foreach style $::CONFIG_STYLES {
             if {[catch { set_property ROUTE [route_string $roots $style] $net } err]} {
                 if {$msg eq ""} { set msg [string map {"\n" " "} [string range $err 0 300]] }
@@ -329,6 +420,7 @@ proc set_routes {src out} {
                 }
                 set ::fimp_pips($net) [lsort -unique [concat $::fimp_pips($net) $joins]]
                 puts $rf "chained $net [llength $roots] roots [join $order { -> }], join pips {$joins}: ROUTED"
+                if {[o6tile_on]} { o6tile_account $net $roots }
                 incr ::fimp_nchained
                 lappend fixednets $net
                 continue
@@ -366,6 +458,7 @@ proc set_routes {src out} {
     if {[llength $fixednets]} { set_property IS_ROUTE_FIXED 1 $fixednets }
     puts $rf "ok [llength $fixednets] notrouted [array size ::fimp_pending]"
     if {$::fimp_nchained} { puts $rf "chained_nets $::fimp_nchained" }
+    if {[o6tile_on]} { puts $rf "o6exit_tile_nets $::fimp_no6tile failed $::fimp_no6fail" }
     close $rf
 }
 
@@ -982,6 +1075,7 @@ proc fimp_one {src out top} {
     if {$est} { lappend reasons "$est estimated/unrouted marks in the worst-path report" }
     if {!$rok && $unrouted != 0} { lappend reasons "route_design of the remaining nets failed" }
     foreach k {nonet badpips} { if {$::fimp_bad($k)} { lappend reasons "$k $::fimp_bad($k)" } }
+    lappend reasons {*}[o6tile_reasons]
     set margin [expr {[info exists ::env(FIMP_SPLIT_MARGIN)] ? $::env(FIMP_SPLIT_MARGIN) : 0.5}]
     set wns [get_property SLACK [lindex [get_timing_paths -setup -max_paths 1 -nworst 1 -from $seqc -to $seqc] 0]]
     set constu [llength [get_nets -quiet -hierarchical -top_net_of_hierarchical_group -filter {(TYPE == GROUND || TYPE == POWER) && ROUTE_STATUS != ROUTED && ROUTE_STATUS != NOLOADS && ROUTE_STATUS != INTRASITE}]]
@@ -995,7 +1089,7 @@ proc fimp_one {src out top} {
     } else {
         puts $vf "INVALID_FMAX $::fimp_nsplit split nets; a Vivado-routed sink sits on path rank [lindex $firstunclean 0] (slack [lindex $firstunclean 1], WNS $wns)"
     }
-    puts $vf "nets_ours $nok nets_split $::fimp_nsplit nets_diff $nbad vivado_routed_sinks [array size ::fimp_badpin] sites_diff $spbad cells_moved $moved unrouted_signal $unrouted unrouted_const_nets $constu ram_inputs_edited $nd first_route_failed [expr {!$rok}] pip_alias_nets $::fimp_nalias mux_groups_placed [dict get $::fimp_mux placed] mux_groups_fallback [dict get $::fimp_mux fallback] mux_groups_failed [dict get $::fimp_mux failed] chained_nets $::fimp_nchained conflicts_to_route_design $::fimp_nconflict"
+    puts $vf "nets_ours $nok nets_split $::fimp_nsplit nets_diff $nbad vivado_routed_sinks [array size ::fimp_badpin] sites_diff $spbad cells_moved $moved unrouted_signal $unrouted unrouted_const_nets $constu ram_inputs_edited $nd first_route_failed [expr {!$rok}] pip_alias_nets $::fimp_nalias mux_groups_placed [dict get $::fimp_mux placed] mux_groups_fallback [dict get $::fimp_mux fallback] mux_groups_failed [dict get $::fimp_mux failed] chained_nets $::fimp_nchained conflicts_to_route_design $::fimp_nconflict[expr {[o6tile_on] && [info exists ::fimp_no6tile] ? " o6exit_tile_nets $::fimp_no6tile o6exit_tile_failed $::fimp_no6fail o6exit_imposed [array size ::fimp_o6acc]" : ""}][expr {[o6tile_ignored] ? " o6exit_tile_ignored 1" : ""}]"
     puts $vf "worst_paths $npaths clean $nclean first_clean_rank_slack $firstclean first_unclean_rank_slack $firstunclean wns_noicap $wns"
     if {[llength $lrbad]} { puts $vf "leaf_cells checked [lindex $lrbad 0] moved [lindex $lrbad 1] vivado_placed [lindex $lrbad 2] missing [lindex $lrbad 3]" }
     close $vf
@@ -1005,6 +1099,8 @@ proc fimp_one {src out top} {
 }
 
 if {![info exists ::FIMP_LIB_ONLY]} {
+    if {[catch { o6exit_value } err]} { puts "ERROR $err"; exit 2 }
+    puts "description: [fimp_desc]"
     file mkdir $CONFIG_OUTROOT
     foreach name $CONFIG_NAMES {
         set src $CONFIG_SRCROOT/$name
@@ -1014,6 +1110,9 @@ if {![info exists ::FIMP_LIB_ONLY]} {
         if {[file exists [file join $::tcl_run_dir tcl_md5.txt]]} {
             file copy -force [file join $::tcl_run_dir tcl_md5.txt] [file join $out tcl_md5.txt]
         }
+        set df [open $out/fimp_desc.txt w]
+        puts $df [fimp_desc]
+        close $df
         set top [string trim [read [open $src/top.txt]]]
         set ::cur_step read
         set rc [catch { fimp_one $src $out $top } err]

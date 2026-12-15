@@ -1,6 +1,126 @@
 # PROGRESS
 
-## Current status (this section was written 2026-11-05, evening).
+## Current status (written 2026-12-15)
+
+Still nothing has run on a real board. Everything below is only checked on my computer: builds, simulations,
+bitstream decoders, and Vivado as the thing I measure against.
+
+-- Hardware: no board run yet, on any device. The plan for the first board day (Arty A7-35T) is still
+  `docs/hardware-test-plan.md`, step by step, with what I expect to see and when to stop.
+
+-- What only a board can tell me is the same list as before: whether Vivado's 3 extra ICAP bits are needed, whether
+  the run-end pad frame gets committed, what the pass-1 minors 24/25 and the RESET_AFTER_RECONFIG mask bits mean,
+  and how much current the board pulls during a swap.
+
+-- `bin/ofx` is now the normal way to use all this. One `ofx.toml` per project and one command, a bit like a Vivado
+  project. The commands are `new`, `boards`, `device`, `build`, `hls`, `program`, `boot`, `timing`, `drc`, `power`,
+  `check`, `report`, `dfx`, `ip` and `debug` (`python3 bin/ofx --help`). Anything that builds or touches hardware
+  is a dry run until you add `--run`. Everything it does is in `docs/ofx.md`.
+
+-- The installer (`install/install.sh`) builds the whole toolchain from pinned sources into `~/.local/ofx`, no root
+  needed. On top of the pinned tools go my patches: 77 for nextpnr, 9 for yosys (built as plugins) plus 3 for the
+  stock DSP pass, 2 for openFPGALoader (`--partial`), and 5 additions to prjxray-db. The lists are in
+  `docs/install.md` and `install/patches/`. The version is still 0.1.
+
+-- Devices: `ofx build` has built a blinky on every part that has a chipdb (Artix-7 35T/50T/100T/200T, Spartan-7
+  25/50/75/100, Zynq-7000 PL from the 7z007s to the 7z100) and on a Kintex-7 xc7k70t, and most of those bitstreams
+  decode back to the same frames. The DFX examples pass `ofx dfx verify` on most of these parts too. The details
+  and the gaps are in `docs/ofx.md` (Results 4 and 5).
+
+-- xc7a12t, xc7a15t, xc7a25t and xc7a75t can't be built at all for now, because no prjxray-db has their part files.
+
+-- The default install only makes the chipdb for the xc7a50t die (Arty A7-35T and other 35T/50T parts). Other parts
+  need `--devices` at install time, and in the test install only xc7a50t was generated (`docs/install.md`).
+
+-- Board presets: 13 Digilent boards in `boards/` (Arty A7-35T/100T, Arty S7-25/50, Arty Z7-10, Basys 3,
+  Cmod A7-35T, Cmod S7-25, Cora Z7-07S, Nexys A7-50T, Nexys Video, Zybo Z7-10/20). The pins are checked against
+  Digilent's master XDC files, not on the boards.
+
+-- DFX: `docs/dfx-vs-vivado.md` goes through Vivado's DFX feature by feature. On Vivado's own full bitstreams my
+  partials are word-identical to Vivado's, also with RESET_AFTER_RECONFIG and with compression. The one difference
+  on purpose is still the run-end pad frame.
+
+-- Also working offline: regions with BRAM and DSP, more than one partition, greybox modules, a decoupler, and
+  partition pins (those stay opt-in because they're not faster than the anchor flow at every seed).
+
+-- Every DFX build is checked the same way: pr_check (static identical outside the region), byteman applying each
+  partial, region2v (region bits back to a netlist, simulated and proven against the RTL) and a simulated load.
+  `ofx dfx verify` runs all of it.
+
+-- `ofx dfx build` picks the release placer stack by itself when it can (one partition, an xc7a35t-1 or xc7a50t-1
+  part, a release install), and the older variants otherwise (`docs/ofx.md`, `[dfx] stack`).
+
+-- DFX against Vivado's own DFX build of the same RISC-V design, both timed by Vivado: my slowest configuration gets
+  to about 95-96 % of Vivado's, and the partials are the same size. That's one Vivado seed at 5 ns, so not much
+  data yet (`docs/dfx-vs-vivado.md`, row 15).
+
+-- Loading partials: over UART into ICAP, by the CPU itself from SPI flash, or over JTAG with the patched
+  openFPGALoader `--partial`. None of it on a board, and the JTAG path is only traced on a virtual TAP.
+
+-- `ofx build` defaults (the "Release defaults" table in `docs/ofx.md`, each row with its evidence): hard-block
+  timing, DSP cascade placement, DSP pipelining in yosys, a depth-aware LUT mapping where it helps
+  (`synth_depth = "auto"`), ASYNC_REG handling, the static placer with timing data I fitted against Vivado,
+  critical-cell re-placement, critical-bel repair, a critical re-route after routing, the `o5-exit` slice rule,
+  and a hold fix that warns about what it couldn't fix. With all of them off you get the plain flow.
+
+-- The fitted timing, placer tuning and hold fix only apply on xc7a35t-1 / xc7a50t-1 parts, since that's the one
+  die I calibrated.
+
+-- New opt-in nextpnr options (patches 0076 and 0077; no `ofx` key yet, you pass them yourself, see "computed
+  timing, pin exchange and a hold fix that converges" in `docs/ofx.md`): `-o hold-converge=1` keeps the hold fix
+  going until nothing is left below 0 or a pass stops helping.
+
+-- `-o timer-fix=rc` computes setup timing from the open device database and only reports it; `-o timer-fix=rcon`
+  lets routing (and placement, if you want) use that timing. Only on xc7a50t / xc7a35t.
+
+-- `-o pin-exchange=1` swaps LUT input pins after routing so the critical inputs get the fast pins.
+
+-- Those three together, with `timer-fix-parts=route`, on 4 designs x 3 seeds: +3.04 % Fmax on my own timer, 12 of
+  12 runs better. 4 of those runs were checked with Vivado's timer and agree within half a point. It doesn't close
+  hold on every seed (one aes run left 42 endpoints open), so it's not a default.
+
+-- More opt-in options with their numbers (timing-driven global placement, the `tdNeg` / `pinRoute` router passes,
+  `keep_best`, `reset_fold`, ...) are in `docs/ofx.md` too, including some I don't recommend.
+
+-- How far from Vivado: on the Artix-7 QoR scoreboard (`docs/qor-scoreboard.md`, run on 2026-11-24) my default build
+  gets 0.81 of Vivado's Fmax as a geometric mean, timed by Vivado on my placement and routing. So Vivado is still
+  faster on most designs.
+
+-- `ofx timing` prints a Vivado-style timing summary, `ofx drc` checks 46 of Vivado's DRC rules under Vivado's own
+  IDs, and `ofx power` is a vectorless estimate fitted to Vivado's report_power (`docs/timing-reports.md`,
+  `docs/drc.md`, `docs/power.md`).
+
+-- `ofx check equiv` proves with EQY that synthesis kept the RTL's function, and that place, route and bitstream kept
+  the netlist's (`docs/equiv.md`). `ofx build --incremental` reuses an earlier build after a small change
+  (`docs/incremental.md`).
+
+-- Debug: `ofx debug insert` / `capture` is my version of an ILA, a LiteScope analyzer on MARK_DEBUG nets over JTAG.
+  `--via sim` simulates the whole synthesized design with open models only and refuses by name any cell it has no
+  model for. `--via jtag` hasn't run on a board, and the installer doesn't ship LiteX yet (`docs/ip.md`).
+
+-- IP generators: `ofx ip clk`, `fifo`, `bram` and `gt` stand in for the Clocking Wizard, FIFO Generator, Block
+  Memory Generator and the GTP settings of the transceiver wizard. They're checked in simulation, but the
+  comparison with Vivado's generated IP is still pending, and a real GTP link needs analog values that aren't in
+  the public docs (`docs/ip.md`).
+
+-- VHDL works through GHDL, also mixed with Verilog and for DFX modules. SystemVerilog goes through yosys's own
+  parser first and yosys-slang only when that fails (`docs/ofx.md`, `docs/sv-frontend.md`).
+
+-- HLS: `ofx hls` turns C into Verilog with Bambu and co-simulates the C testbench. Bambu is built by its own script,
+  `install/bambu.sh` (`docs/hls.md`).
+
+-- Zynq: `ofx boot` makes the boot files (U-Boot SPL `boot.bin`, a FIT with the PL bitstream and the app, an SD
+  image, an OpenOCD script) for the Zybo Z7-20. Checked in QEMU and in simulation only, nothing booted on a board.
+
+-- `install/release_regress.sh` checks a release: it installs into a fresh prefix, checks that the patch series
+  apply and that the default options change nothing where they mustn't, runs the DSP corner cases, runs `ofx` on
+  the example projects (build, timing, drc, power, equiv, debug capture in simulation, DFX build and verify), and
+  then the smoke tests, the DFX rebuilds and the `.frames` identity checks.
+
+-- Upstream: I haven't sent any of my patches upstream yet. They're drafts in `docs/drafts/`, listed in
+  `docs/drafts/README.md`.
+
+## Status on 2026-11-05
 - Everything is offline; nothing has run on hardware (as of 2026-11-05).
 - **Feature checklist against Vivado DFX:** docs/dfx-vs-vivado.md.
 - **Default flow:** native confinement in a patched nextpnr (docs/phase8, 9, 11).

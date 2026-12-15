@@ -1,0 +1,74 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Finn Freas <215077526+finn-freas@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 22:13:00 -0500
+Subject: [PATCH] timing: o5-exit: the setup-only charge stays out of the early
+ clock latency (clock source walk and forwarded clock path take the minimum
+ without HoldModelHook::max_only)
+
+A LUT input on a clock's source path or on a forwarded clock's path, fed from a 5LUT or an x5FF, added the
+charge to the minimum latency as well as the maximum, so the I/O checks of that clock domain shifted by the
+charge on the hold side too. Without -o o5-exit max_only is empty and both sides take the route delay as before.
+---
+ common/kernel/timing.cc | 27 +++++++++++++++++----------
+ 1 file changed, 17 insertions(+), 10 deletions(-)
+
+diff --git a/common/kernel/timing.cc b/common/kernel/timing.cc
+index 22bfc01d..644acba0 100644
+--- a/common/kernel/timing.cc
++++ b/common/kernel/timing.cc
+@@ -2487,8 +2487,10 @@ DelayPair TimingAnalyser::clock_source_latency(const NetInfo *clock)
+             const bool placed = upstream->driver.cell != nullptr && upstream->driver.cell->bel != BelId() &&
+                                 drv->bel != BelId();
+             if (placed) {
+-                delay_t d = ctx->getNetinfoRouteDelay(upstream, PortRef{drv, port.first});
+-                lo += d;
++                const PortRef pr{drv, port.first};
++                delay_t d = ctx->getNetinfoRouteDelay(upstream, pr);
++
++                lo += hold_model_hook.max_only ? d - hold_model_hook.max_only(upstream, pr) : d;
+                 hi += d;
+             }
+             break;
+@@ -2561,9 +2563,14 @@ bool TimingAnalyser::forwarded_clock_path(const CellInfo *pad, NetInfo *&clock,
+         if (port.second.net != nullptr && port.second.net->driver.cell != nullptr &&
+             port.second.net->driver.cell != pad)
+             net = port.second.net;
+-    auto route = [&](const NetInfo *ni, const CellInfo *sink, IdString pin) -> delay_t {
++
++    auto route = [&](const NetInfo *ni, const CellInfo *sink, IdString pin) -> DelayPair {
+         const bool placed = ni->driver.cell != nullptr && ni->driver.cell->bel != BelId() && sink->bel != BelId();
+-        return placed ? ctx->getNetinfoRouteDelay(ni, PortRef{const_cast<CellInfo *>(sink), pin}) : 0;
++        if (!placed)
++            return DelayPair(0);
++        const PortRef pr{const_cast<CellInfo *>(sink), pin};
++        const delay_t d = ctx->getNetinfoRouteDelay(ni, pr);
++        return DelayPair(hold_model_hook.max_only ? d - hold_model_hook.max_only(ni, pr) : d, d);
+     };
+     for (int hop = 0; net != nullptr && hop < 8; hop++) {
+         CellInfo *drv = net->driver.cell;
+@@ -2580,9 +2587,9 @@ bool TimingAnalyser::forwarded_clock_path(const CellInfo *pad, NetInfo *&clock,
+             delay.min_delay += info.clockToQ.minDelay();
+             delay.max_delay += info.clockToQ.maxDelay();
+             if (with_clock_skew) {
+-                delay_t d = route(clk, drv, info.clock_port);
+-                delay.min_delay += d;
+-                delay.max_delay += d;
++                const DelayPair d = route(clk, drv, info.clock_port);
++                delay.min_delay += d.min_delay;
++                delay.max_delay += d.max_delay;
+             }
+             clock = clk;
+             return true;
+@@ -2598,9 +2605,9 @@ bool TimingAnalyser::forwarded_clock_path(const CellInfo *pad, NetInfo *&clock,
+             upstream = port.second.net;
+             const bool is_the_clock_net = upstream->clkconstr != nullptr;
+             if (!is_the_clock_net || with_clock_skew) {
+-                delay_t d = route(upstream, drv, port.first);
+-                delay.min_delay += d;
+-                delay.max_delay += d;
++                const DelayPair d = route(upstream, drv, port.first);
++                delay.min_delay += d.min_delay;
++                delay.max_delay += d.max_delay;
+             }
+             if (is_the_clock_net) {
+                 clock = ctx->nets.at(upstream->name).get();

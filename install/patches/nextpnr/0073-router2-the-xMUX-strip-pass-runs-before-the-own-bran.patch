@@ -1,0 +1,49 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Finn Freas <215077526+finn-freas@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 22:13:31 -0500
+Subject: [PATCH] router2: the xMUX strip pass runs before the own-branch pass,
+ so a hold-fix take-back of the own-branch pass keeps the strip result; the
+ critBranch + xmuxStrip warning goes (it also failed every such run under
+ --Werror)
+
+The own-branch pass hands the hold fix the routing of before it (ctx->crit_branch_before, every net); with the
+strip pass after it, a take-back also dropped every strip change. With the strip pass first, that routing is
+the one after the strip pass, so a take-back gives the routing of a build without the own-branch pass, as the
+hold fix states. Identical when either option is absent (each pass returns at once when off).
+---
+ common/route/router2.cc | 14 +++-----------
+ 1 file changed, 3 insertions(+), 11 deletions(-)
+
+diff --git a/common/route/router2.cc b/common/route/router2.cc
+index 83f17e46..eab3f266 100644
+--- a/common/route/router2.cc
++++ b/common/route/router2.cc
+@@ -5545,8 +5545,10 @@ struct Router2
+                      (long long)td_used, td_secs, (long long)(post_used - td_used), pr_secs);
+         smooth_congestion(st);
+         crit_reroute(st);
+-        crit_branch(st);
++
++
+         xmux_strip_pass();
++        crit_branch(st);
+ 
+         if (cfg.perf_profile) {
+             std::vector<std::pair<int, IdString>> nets_by_runtime;
+@@ -5731,16 +5733,6 @@ Router2Cfg::Router2Cfg(Context *ctx)
+         else if (key == "router2/xmuxSlew")
+             xmux_slew = ctx->setting<float>("router2/xmuxSlew", 186.0f);
+     }
+-
+-
+-    if (crit_branch > 0 && xmux_strip > 0) {
+-        static bool warned = false;
+-        if (!warned) {
+-            warned = true;
+-            log_warning("router2: critBranch and xmuxStrip are both on: if the hold fix takes back the own-branch "
+-                        "pass, the xmuxStrip changes are taken back with it (no further log line)\n");
+-        }
+-    }
+ 
+ 
+     bool pin_route_given = false;

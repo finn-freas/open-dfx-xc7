@@ -1,0 +1,109 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Finn Freas <215077526+finn-freas@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 22:11:58 -0500
+Subject: [PATCH] xilinx: o5-exit: the hard / strict marks follow their cells
+ when the hold fix renumbers them (o5x_mark kept by cell name, rebuilt after
+ every assignArchInfo)
+
+The cells dict is walked from its newest entry, so a hold-fix buffer takes flat_index 0 and every older cell
+moves up by one; the marks indexed by flat_index then sat on other cells for the rest of the hold fix (the
+source-slice exit test and the buffer bel test read them). No change without -o o5-exit=hard|strict, and none
+before the hold fix's first renumbering.
+---
+ himbaechel/uarch/xilinx/o5x.cc    | 21 +++++++++++++++++++--
+ himbaechel/uarch/xilinx/xilinx.cc |  3 +++
+ himbaechel/uarch/xilinx/xilinx.h  |  3 +++
+ 3 files changed, 25 insertions(+), 2 deletions(-)
+
+diff --git a/himbaechel/uarch/xilinx/o5x.cc b/himbaechel/uarch/xilinx/o5x.cc
+index 66331d6b..ce8df59f 100644
+--- a/himbaechel/uarch/xilinx/o5x.cc
++++ b/himbaechel/uarch/xilinx/o5x.cc
+@@ -173,19 +173,21 @@ void XilinxImpl::o5x_marks()
+             order.emplace_back(0.0f, ci);
+     }
+     o5x_mark.assign(ctx->cells.size(), 0);
++    o5x_mark_by_name.clear();
+     int n_lut = 0, n_ff = 0;
+     for (auto &e : order) {
+         CellInfo *ci = e.second;
+         if (size_t(ci->flat_index) >= o5x_mark.size())
+             continue;
+         if (ci->type == id_SLICE_LUTX) {
+-            o5x_mark[ci->flat_index] = o5x_mode == O5X_STRICT ? (1 | 2) : 1;
++            o5x_mark_by_name[ci->name] = o5x_mode == O5X_STRICT ? (1 | 2) : 1;
+             n_lut++;
+         } else {
+-            o5x_mark[ci->flat_index] = 4;
++            o5x_mark_by_name[ci->name] = 4;
+             n_ff++;
+         }
+     }
++    o5x_reindex();
+     int c_lut = 0, c_ff = 0;
+     for (CellInfo *ci : cand)
+         (ci->type == id_SLICE_LUTX ? c_lut : c_ff)++;
+@@ -193,6 +195,21 @@ void XilinxImpl::o5x_marks()
+              n_lut, c_lut, n_ff, c_ff, o5x_mode == O5X_STRICT ? " (nor share their LUT)" : "");
+ }
+ 
++
++
++
++void XilinxImpl::o5x_reindex()
++{
++    if (o5x_mark.empty())
++        return;
++    o5x_mark.assign(ctx->cells.size(), 0);
++    for (auto &m : o5x_mark_by_name) {
++        auto it = ctx->cells.find(m.first);
++        if (it != ctx->cells.end() && size_t(it->second->flat_index) < o5x_mark.size())
++            o5x_mark[it->second->flat_index] = m.second;
++    }
++}
++
+ 
+ int XilinxImpl::o5x_violation(const LogicTileStatus &lts, int i) const
+ {
+diff --git a/himbaechel/uarch/xilinx/xilinx.cc b/himbaechel/uarch/xilinx/xilinx.cc
+index 0bce19b0..d154dcf0 100644
+--- a/himbaechel/uarch/xilinx/xilinx.cc
++++ b/himbaechel/uarch/xilinx/xilinx.cc
+@@ -1334,6 +1334,7 @@ void XilinxImpl::postPlace()
+         lut6_first();
+     fixup_placement();
+     ctx->assignArchInfo();
++    o5x_reindex();
+     if (ctx->args.options.count("lutram-di-dump"))
+         dump_lutram_di(ctx->args.options.at("lutram-di-dump").as<std::string>() + ".place", false);
+ }
+@@ -2705,6 +2706,8 @@ void XilinxImpl::assign_cell_tags()
+             ci->timing_index = ctx->get_cell_timing_idx(variant);
+         }
+     }
++
++    o5x_reindex();
+ }
+ 
+ void XilinxImpl::index_control_sets()
+diff --git a/himbaechel/uarch/xilinx/xilinx.h b/himbaechel/uarch/xilinx/xilinx.h
+index 5321d15f..4ac234f2 100644
+--- a/himbaechel/uarch/xilinx/xilinx.h
++++ b/himbaechel/uarch/xilinx/xilinx.h
+@@ -341,6 +341,8 @@ struct XilinxImpl : HimbaechelAPI
+     float o5x_frac = 0.3f;
+     bool o5x_charge = false;
+     std::vector<uint8_t> o5x_mark;
++
++    dict<IdString, uint8_t> o5x_mark_by_name;
+     inline static thread_local bool o5x_nested = false;
+     int o5x_cbr_why[3] = {0, 0, 0};
+     bool o5x_marked(const CellInfo *c, uint8_t bit) const
+@@ -351,6 +353,7 @@ struct XilinxImpl : HimbaechelAPI
+     bool o5x_arc_charged(const NetInfo *ni, const PortRef &usr) const;
+     void o5x_parse();
+     void o5x_marks();
++    void o5x_reindex();
+     int o5x_violation(const LogicTileStatus &lts, int i) const;
+     void o5x_report();
+     delay_t predict_delay_base(BelId src_bel, IdString src_pin, BelId dst_bel, IdString dst_pin) const;

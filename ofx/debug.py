@@ -6,8 +6,11 @@ insert   Synthesize the user design with yosys (synth_xilinx -flatten, no I/O or
          synthesized netlist, and wrap it with a LiteScope analyzer core whose host bridge is JTAGBone on a
          BSCANE2 (USER1 by default; no UART pins) or UARTBone. `ofx build` then builds the wrapper.
 capture  Host side: arm a trigger, wait, upload the samples and write a VCD. Transports:
-           sim   the full design (synthesized netlist + core + BSCANE2) in iverilog with Vivado's JTAG_SIME2
-                 TAP model; this tool drives TCK/TMS/TDI through the TAP exactly as a cable would
+           sim   the full design (synthesized netlist + core + BSCANE2) in iverilog with open models only: Yosys's
+                 7-series cell models (share/yosys/xilinx/cells_sim.v) and ofx's own models (ofx/sim/*.v: TAP +
+                 BSCANE2, block RAM, clock buffers, IDDR / ODDR, differential I/O, MMCM / PLL); every clock
+                 input port is driven at its constraint period; this tool drives TCK/TMS/TDI through the TAP
+                 exactly as a cable would
            jtag  a running `litex_server --jtag` (openocd jtagstream) on the board (not tested on hardware)
            uart  UARTBone on a serial port (not tested on hardware)
 """
@@ -25,24 +28,23 @@ from . import FLOW, ROOT
 sys.path.insert(0, str(FLOW))
 
 LX = ROOT / "toolchain" / "litex"
-VIV = Path("/mnt/c/AMDDesignTools/2025.2/Vivado/data/verilog/src")
+OSS = ROOT / "toolchain" / "oss-cad-suite"
 CONFIG = {
-    "yosys": ROOT / "toolchain" / "oss-cad-suite" / "bin" / "yosys",
-    "iverilog": ROOT / "toolchain" / "oss-cad-suite" / "bin" / "iverilog",
-    "vvp": ROOT / "toolchain" / "oss-cad-suite" / "bin" / "vvp",
+    "yosys": OSS / "bin" / "yosys",
+    "iverilog": OSS / "bin" / "iverilog",
+    "vvp": OSS / "bin" / "vvp",
     "litex_python": LX / "venv" / "bin" / "python3",
     "litex_src": [],
     "core_gen": FLOW / "scope_core_gen.py",
-    "unisims": VIV / "unisims",
-    "glbl": VIV / "glbl.v",
+    "cells_sim": OSS / "share" / "yosys" / "xilinx" / "cells_sim.v",
+    "sim_models": ROOT / "ofx" / "sim",
+    "tap_module": "ofx_jtag_tap",
     "out": "debug",
     "depth": 1024,
     "bridge": "jtag",
     "jtag_chain": 1,
     "user_ir": {1: 0x02, 2: 0x03, 3: 0x22, 4: 0x23},
     "ir_len": 6,
-    "jtag_part": {"xc7a35t": "7A35T", "xc7a50t": "7A50T", "xc7a100t": "7A100T", "xc7a200t": "7A200T",
-                  "xc7s50": "XC7S50", "xc7z020": "7Z020"},
     "tck_ns": 20,
     "stream_word_bits": 11,
     "poll_words": 16,
@@ -105,6 +107,7 @@ def spec(proj, sources, xdc_files):
         raise DebugError(f"[debug] bridge must be jtag or uart, not {bridge!r}")
     return {"probes": probes, "rtl_marks": bool(d.get("rtl_marks", True)), "clk": clk, "period_ns": period,
             "depth": int(d.get("depth", xdepth or CONFIG["depth"])), "bridge": bridge,
+            "clocks": [[k, v] for k, v in clocks],
             "jtag_chain": int(d.get("jtag_chain", CONFIG["jtag_chain"])), "uart_pins": d.get("uart_pins", {})}
 
 
@@ -236,6 +239,7 @@ def insert(proj, sources, xdc_files, out, dry):
     (out / "debug.xdc").write_text(xdc_strip(xdc_files, sp))
     meta = {"top": proj.top, "part": proj.part, "probes": probes, "clk": sp["clk"], "period_ns": sp["period_ns"],
             "depth": sp["depth"], "bridge": sp["bridge"], "jtag_chain": sp["jtag_chain"], "ports": ports,
+            "clocks": sp["clocks"],
             "csr_csv": str(out / "core" / "csr.csv"), "analyzer_csv": str(out / "core" / "analyzer.csv"),
             "sources": [str(f) for f in files]}
     (out / "debug.json").write_text(json.dumps(meta, indent=1) + "\n")
@@ -245,12 +249,23 @@ def insert(proj, sources, xdc_files, out, dry):
     return files, out / "debug.xdc"
 
 
-def sim_tb(meta, stim):
+def sim_tb(meta, stim, diff=()):
+    """Testbench: every clock input port (create_clock / [clocks]) toggles at its period, the other inputs hold
+    their --set value (0 by default), the negative pin of a differential input pair (`diff`: [((p port, bit),
+    (n port, bit))]) follows the inverse of its positive pin. The probe bus is recorded at every rising edge of
+    the analyzer clock: the debug clock port, or for an internal debug clock (an MMCM / PLL output, say) the
+    analyzer's clock net in the netlist."""
     ports = meta["ports"]
     clk = meta["clk"]
-    part = CONFIG["jtag_part"].get(re.match(r"(xc7[a-z]\d+t?)", meta["part"])[1], "7A35T")
-    half_ps = int(meta["period_ns"] * 500)
+    tap = CONFIG["tap_module"]
     tck_half = CONFIG["tck_ns"] // 2
+    clocks = {n: float(p) for n, p in meta.get("clocks", [])}
+    if clk in ports:
+        clocks.setdefault(clk, meta["period_ns"])
+    drive = {n: p for n, p in clocks.items() if ports.get(n, ("",))[0] == "input"}
+    if not drive:
+        raise DebugError(f"--via sim: no clock input port to drive (debug clock {clk}, create_clock / [clocks] "
+                         f"ports {sorted(clocks)})")
     L = ["`timescale 1ns/1ps", "module tb_dbg;"]
     for n, (d, w) in ports.items():
         rng = f" [{w - 1}:0]" if w > 1 else ""
@@ -258,15 +273,19 @@ def sim_tb(meta, stim):
             L.append(f"    reg{rng} {vid(n)} = {stim.get(n, 0)};")
         else:
             L.append(f"    wire{rng} {vid(n)};")
-    L += [f"    always #({half_ps / 1000:.3f}) {vid(clk)} = ~{vid(clk)};",
-          f"    {meta['top']} dut (" + ", ".join(f".{vid(n)}({vid(n)})" for n in ports) + ");",
-          "    reg tck = 0, tms = 1, tdi = 0; wire tdo;",
-          f"    JTAG_SIME2 #(.PART_NAME(\"{part}\")) u_tap (.TCK(tck), .TMS(tms), .TDI(tdi), .TDO(tdo));",
+    for (pn, pb), (nn, nb) in diff:
+        sel = lambda n, b: vid(n) + (f"[{b}]" if ports[n][1] > 1 else "")
+        L.append(f"    always @* {sel(nn, nb)} = ~{sel(pn, pb)};")
+    for n, p in drive.items():
+        L.append(f"    always #({int(p * 500) / 1000:.3f}) {vid(n)} = ~{vid(n)};")
+    rec = vid(clk) if clk in ports else "dut.\\u_dbg.dbg_clk "
+    L += [f"    {meta['top']} dut (" + ", ".join(f".{vid(n)}({vid(n)})" for n in ports) + ");",
+          f"    wire tdo = {tap}.tdo;",
           "    integer pf, cyc = 0;",
           "    initial pf = $fopen(\"probe_trace.txt\", \"w\");",
-          f"    always @(posedge {vid(clk)}) begin cyc = cyc + 1; $fdisplay(pf, \"%0d %h\", cyc, dut.\\u_dbg.dbg_probe ); end",
+          f"    always @(posedge {rec}) begin cyc = cyc + 1; $fdisplay(pf, \"%0d %h\", cyc, dut.\\u_dbg.dbg_probe ); end",
           "    task clk1(input m, input d, output o); begin",
-          f"        tms = m; tdi = d; #{tck_half}; o = tdo; tck = 1; #{tck_half}; tck = 0;",
+          f"        {tap}.tms = m; {tap}.tdi = d; #{tck_half}; o = tdo; {tap}.tck = 1; #{tck_half}; {tap}.tck = 0;",
           "    end endtask",
           "    reg [8*2200-1:0] line; reg [8191:0] din, dout; reg [7:0] op; integer r, n, i; reg o;",
           "    task scan(input is_ir, input integer nb); begin",
@@ -307,12 +326,16 @@ class SimJtag:
     def cmd(self, s):
         self.p.stdin.write(s + "\n")
         self.p.stdin.flush()
+        said = []
         while True:
             ln = self.p.stdout.readline()
             if not ln:
-                raise DebugError(f"simulation ended on {s!r}")
+                raise DebugError(f"simulation ended on {s!r}" + "".join(f"\n  {x}" for x in said[-5:]))
             if ln.startswith("OK"):
                 return ln[2:].strip()
+            if ln.startswith(("WARNING", "NOTE")):
+                print(f"ofx debug capture: simulation model: {ln.rstrip()}", file=sys.stderr)
+            said.append(ln.rstrip())
 
     def reset(self):
         self.cmd("R 0 0")
@@ -417,24 +440,205 @@ def comm_for_port(port, csr_csv):
 
 def synth_full(meta, out):
     """The whole design as the build synthesizes it (synth_xilinx, I/O and clock buffers), as a netlist of 7-series
-    primitives; the analyzer's probe bus is kept so the testbench can record it."""
+    primitives; the analyzer's probe bus is kept so the testbench can record it. Undefined (x) parameter bits, the
+    INIT of flip-flops and block RAM contents that synthesis left open, become 0, as in the bitstream."""
     script = [f"read_verilog -sv {' '.join(meta['sources'])}", f"hierarchy -top {meta['top']}", "proc", "flatten",
-              "setattr -set keep 1 w:u_dbg.dbg_probe",
+              "setattr -set keep 1 w:u_dbg.dbg_probe" + ("" if meta["clk"] in meta["ports"] else " w:u_dbg.dbg_clk"),
               f"synth_xilinx -flatten -abc9 -arch xc7 -top {meta['top']}",
-              f"write_verilog -noattr {out / 'full_syn.v'}"]
+              f"setundef -zero -params {meta['top']}",
+              f"write_verilog -noattr {out / 'full_syn.v'}", f"write_json {out / 'full_syn.json'}"]
     (out / "full_syn.ys").write_text("\n".join(script) + "\n")
     run([CONFIG["yosys"], "-q", "-s", out / "full_syn.ys"], out / "full_syn.log")
-    return out / "full_syn.v"
+    net = out / "full_syn.v"
+    net.write_text(real_params(net.read_text()))
+    return net
+
+
+def real_params(text):
+    """Real-valued parameters of the MMCM / PLL cells (CLKFBOUT_MULT_F, CLKIN1_PERIOD, ...), of IDELAYE2 / ODELAYE2
+    (REFCLK_FREQUENCY) and STARTUPE2 (SIM_CCLK_FREQ) as real literals. The
+    inserted design passes through a yosys JSON netlist (inner.v), which keeps a real parameter only as its decimal
+    string; written back as a string ("12.000000"), the simulation would read its characters as a number."""
+    def fix(m):
+        return re.sub(r'\.(\w+)\("(-?\d+\.\d+)"\)', r".\1(\2)", m[0])
+    return re.sub(r"^\s*(MMCME2_ADV|MMCME2_BASE|PLLE2_ADV|PLLE2_BASE|IDELAYE2|ODELAYE2|STARTUPE2)\s+#\(.*?^\s*\)", fix, text, flags=re.M | re.S)
+
+
+def verilog_modules(text):
+    """{module name: (start, end, has behaviour)} of a Verilog file; a module whose body (after the port list,
+    without specify blocks and comments) has no always / assign / initial and no instance is a port-only stub."""
+    blank = lambda m: re.sub(r"[^\n]", " ", m[0])
+    t = re.sub(r"/\*.*?\*/", blank, re.sub(r"//[^\n]*", blank, text), flags=re.S)
+    out = {}
+    for m in re.finditer(r"^[ \t]*module\s+(\w+)(.*?)^[ \t]*endmodule\b[^\n]*\n?", t, re.M | re.S):
+        body = m[2][m[2].find(";") + 1:]
+        body = re.sub(r"\bspecify\b.*?\bendspecify\b", "", body, flags=re.S)
+        live = bool(re.search(r"\b(always|always_ff|always_comb|always_latch|assign|initial)\b", body) or
+                    re.search(r"^\s*[A-Za-z_]\w*\s+(#\s*\(.*?\)\s*)?\\?[A-Za-z_][^\s(]*\s*\(", body, re.M | re.S))
+        out[m[1]] = (m.start(), m.end(), live)
+    return out
+
+
+def sim_models(out):
+    """The model files of the simulation: ofx's own (ofx/sim/*.v) and a copy of Yosys's cells_sim.v without the
+    modules ofx models itself and without port-only stubs (written to `out`). Returns (own files, the Yosys copy,
+    {module: model file it comes from})."""
+    own = sorted(CONFIG["sim_models"].glob("*.v"))
+    if not own or not CONFIG["cells_sim"].exists():
+        raise DebugError(f"simulation models missing: {CONFIG['sim_models']}/*.v or Yosys {CONFIG['cells_sim']}")
+    origin = {}
+    for f in own:
+        origin.update({n: f.name for n in verilog_modules(f.read_text())})
+    text = CONFIG["cells_sim"].read_text(errors="replace")
+    keep, pos = [], 0
+    for n, (a, b, live) in sorted(verilog_modules(text).items(), key=lambda x: x[1][0]):
+        if n in origin or not live:
+            keep.append(text[pos:a])
+            pos = b
+        else:
+            origin[n] = "yosys cells_sim.v"
+    keep.append(text[pos:])
+    lib = out / "yosys_cells_sim.v"
+    lib.write_text("".join(keep))
+    return own, lib, origin
+
+
+def sim_cells(netjson, top, models):
+    """Primitive types of the synthesized netlist (flat: the cells of `top`) with no open simulation model."""
+    mods = json.loads(Path(netjson).read_text())["modules"]
+    types = {c["type"] for c in mods[top].get("cells", {}).values()}
+    return sorted(t for t in types if not t.startswith("$") and t not in models)
+
+
+def _param_true(cell, name):
+    return str(cell.get("parameters", {}).get(name, "")).strip().upper() == "TRUE"
+
+
+def _pin_level(cell, pin, inv):
+    """The constant level a 1-bit input pin sees after its IS_*_INVERTED inversion: 0 / 1, None when a net drives
+    it (it may change), "open" when nothing is connected."""
+    bits = cell.get("connections", {}).get(pin)
+    if not bits:
+        return "open"
+    if bits[0] not in ("0", "1"):
+        return None
+    p = str(cell.get("parameters", {}).get(inv, "0")) if inv else "0"
+    return int(bits[0]) ^ (int(p, 2) & 1 if re.fullmatch(r"[01]+", p) else 0)
+
+
+_BOOL = ("TRUE", "FALSE")
+_CLK_ENUMS = {"BANDWIDTH": ("OPTIMIZED", "HIGH", "LOW"), "COMPENSATION": ("ZHOLD", "BUF_IN", "EXTERNAL", "INTERNAL"),
+              "CLKOUT4_CASCADE": _BOOL, "SS_EN": _BOOL, "CLKFBOUT_USE_FINE_PS": _BOOL,
+              **{f"CLKOUT{n}_USE_FINE_PS": _BOOL for n in range(7)}}
+
+
+def _param_number(v):
+    """A parameter value of a yosys JSON netlist as a number: 32-bit binary string = integer, decimal string = real;
+    None when it is neither."""
+    v = str(v).strip()
+    if re.fullmatch(r"[01]{1,64}", v):
+        return int(v, 2)
+    try:
+        return float(v)
+    except ValueError:
+        return None
+
+
+def clk_param_problems(cell):
+    """Parameter values of an MMCM / PLL netlist cell that its open model refuses: ["PARAM value: why", ...]. A
+    switch-like string outside its documented set; a fractional value on a multiplier / divider that must be an
+    integer (everything but the MMCM's CLKFBOUT_MULT_F and CLKOUT0_DIVIDE_F, which take steps of 0.125)."""
+    t = cell["type"]
+    par = cell.get("parameters", {})
+    out = []
+    for name, allowed in _CLK_ENUMS.items():
+        if name in par and str(par[name]) not in allowed:
+            out.append(f'{name} "{par[name]}" is not a recognised value (allowed: {", ".join(allowed)})')
+    ints = ["DIVCLK_DIVIDE"] + ([f"CLKOUT{n}_DIVIDE" for n in range(1, 7)] if t.startswith("MMCME2") else
+                                [f"CLKOUT{n}_DIVIDE" for n in range(6)] + ["CLKFBOUT_MULT"])
+    steps = ["CLKFBOUT_MULT_F", "CLKOUT0_DIVIDE_F"] if t.startswith("MMCME2") else []
+    for name in ints + steps:
+        if name not in par:
+            continue
+        v = _param_number(par[name])
+        shown = v if isinstance(v, int) else par[name]
+        if v is None:
+            out.append(f"{name} {par[name]} is not a number")
+        elif name in ints and v != int(v):
+            out.append(f"{name} {shown} must be an integer")
+        elif name in steps and v * 8 != int(v * 8):
+            out.append(f"{name} {shown} is not a multiple of 0.125")
+    return out
+
+
+def sim_features(netjson, top):
+    """Features of MMCM / PLL cells that the open models do not simulate or refuse (ofx/sim/ofx_clkgen.v): ["CELL
+    name: feature", ...]. The models refuse these at run time as well; this check names them before the simulation."""
+    cells = json.loads(Path(netjson).read_text())["modules"][top].get("cells", {})
+    out = []
+    for name, c in sorted(cells.items()):
+        t = c["type"]
+        if t not in ("MMCME2_ADV", "MMCME2_BASE", "PLLE2_ADV", "PLLE2_BASE"):
+            continue
+        bad = []
+        if t.endswith("_ADV"):
+            if _pin_level(c, "DEN", None) not in (0, "open"):
+                bad.append("dynamic reconfiguration (DRP: DEN connected)")
+            if _pin_level(c, "CLKINSEL", "IS_CLKINSEL_INVERTED") not in (1, "open"):
+                bad.append("input clock switching (CLKINSEL not tied high: CLKIN2 selectable)")
+        if t == "MMCME2_ADV":
+            if _pin_level(c, "PSEN", "IS_PSEN_INVERTED") not in (0, "open"):
+                bad.append("dynamic phase shift (PSEN connected)")
+            fine = [p for p in c.get("parameters", {}) if p.endswith("_USE_FINE_PS") and _param_true(c, p)]
+            if fine:
+                bad.append(f"fine phase shift ({', '.join(sorted(fine))} TRUE)")
+            if _param_true(c, "SS_EN"):
+                bad.append("spread spectrum (SS_EN TRUE)")
+        if t.startswith("MMCME2") and _param_true(c, "CLKOUT4_CASCADE"):
+            bad.append("cascade (CLKOUT4_CASCADE TRUE)")
+        bad += clk_param_problems(c)
+        out += [f"{t} {name}: {b}" for b in bad]
+    return out
+
+
+def diff_pairs(netjson, top):
+    """Top-level input bits on the I / IB pins of a differential input buffer: [((port, bit), (port, bit))]."""
+    mod = json.loads(Path(netjson).read_text())["modules"][top]
+    where = {b: (n, i) for n, p in mod["ports"].items() if p["direction"] == "input" for i, b in enumerate(p["bits"])}
+    out = []
+    for c in mod.get("cells", {}).values():
+        if c["type"] in ("IBUFDS", "IBUFGDS", "IBUFDS_DIFF_OUT", "IBUFGDS_DIFF_OUT"):
+            i, ib = c["connections"].get("I", [None])[0], c["connections"].get("IB", [None])[0]
+            if i in where and ib in where:
+                out.append((where[i], where[ib]))
+    return sorted(out)
 
 
 def build_sim(meta, out, stim):
-    """iverilog: synthesized netlist of the full design + Vivado's unisim models (BSCANE2, JTAG_SIME2, LUT/FF/RAM)."""
+    """iverilog: synthesized netlist of the full design + Yosys's 7-series cell models + ofx's own models (JTAG TAP,
+    BSCANE2, block RAM, clock buffers, DDR registers, differential I/O, MMCM / PLL). No vendor library: a cell with
+    no open model, or an MMCM / PLL feature the model does not simulate, stops the build with its name."""
     out = Path(out).resolve()
     out.mkdir(parents=True, exist_ok=True)
     net = synth_full(meta, out)
-    (out / "tb_dbg.v").write_text(sim_tb(meta, stim))
-    files = [str(net), str(out / "tb_dbg.v"), str(CONFIG["unisims"] / "JTAG_SIME2.v"), str(CONFIG["glbl"])]
-    cmd = [CONFIG["iverilog"], "-g2012", "-o", out / "sim.vvp", "-s", "tb_dbg", "-s", "glbl", "-y", CONFIG["unisims"]] + files
+    own, lib, origin = sim_models(out)
+    missing = sim_cells(out / "full_syn.json", meta["top"], origin)
+    if missing:
+        raise DebugError(f"--via sim: no open simulation model for {', '.join(missing)} (neither Yosys "
+                         f"{CONFIG['cells_sim']} nor {CONFIG['sim_models']}/*.v models it); capture over jtag/uart "
+                         f"on the board instead")
+    feats = sim_features(out / "full_syn.json", meta["top"])
+    if feats:
+        raise DebugError(f"--via sim: not modelled by the open simulation models: {'; '.join(feats)}; capture over "
+                         f"jtag/uart on the board instead")
+    cells = json.loads((out / "full_syn.json").read_text())["modules"][meta["top"]]["cells"].values()
+    used = sorted({c["type"] for c in cells if c["type"] in origin})
+    (out / "sim_models.json").write_text(json.dumps({t: origin[t] for t in used}, indent=1) + "\n")
+    (out / "tb_dbg.v").write_text(sim_tb(meta, stim, diff_pairs(out / "full_syn.json", meta["top"])))
+    tap = CONFIG["tap_module"]
+    par = [f"-P{tap}.IR_LEN={CONFIG['ir_len']}"] + [f"-P{tap}.USER{k}={v}" for k, v in CONFIG["user_ir"].items()]
+    cmd = [CONFIG["iverilog"], "-g2012", "-o", out / "sim.vvp", "-s", "tb_dbg", "-s", tap] + par + [
+        str(net), str(out / "tb_dbg.v")] + [str(f) for f in own] + ["-l", str(lib)]
     run(cmd, out / "iverilog.log")
     return out / "sim.vvp"
 
