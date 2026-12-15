@@ -64,8 +64,9 @@ nothing is reformatted. In patches a comment-only `+` line becomes an empty `+` 
 line numbers in the patched sources stay valid.
 
 Patch series (`install/patches/{nextpnr,yosys,openfpgaloader}/0*.patch`) are applied in order by
-`install.sh`. When a later patch has a context or `-` line that repeats a `+` line of an earlier patch
-of the same series, that line gets the same stripped form, otherwise the stripped series would not apply.
+`install.sh`. A context or `-` line of a later patch gets the stripped form of the line it lands on in the
+patched file (each hunk is placed where `git apply` puts it, on the pinned upstream source with the earlier
+patches of the series applied), otherwise the stripped series would not apply.
 `install.sh` checks the patched tree against `install/patches/<name>/TREE`; that checksum follows the
 patches, so the export writes the tree id of the stripped series into `TREE` (only after the series proof
 below passed and only if the old `TREE` was the tree of the original series). The report lists each
