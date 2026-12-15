@@ -30,7 +30,10 @@ def main():
     stim = {k: int(v, 0) for k, v in (s.split("=", 1) for s in a.set)}
     host, port = a.server.split(":")
     simdir = Path(a.simdir) if a.simdir else Path(a.meta).parent / "sim"
-    res = debug.capture(meta, a.via, trig, a.offset, a.length, Path(a.vcd), simdir, stim, (host, int(port)), a.uart)
+    try:
+        res = debug.capture(meta, a.via, trig, a.offset, a.length, Path(a.vcd), simdir, stim, (host, int(port)), a.uart)
+    except debug.DebugError as e:
+        sys.exit(f"ofx debug capture: {e}")
     print(json.dumps(res, indent=1))
     if a.json:
         Path(a.json).write_text(json.dumps(res, indent=1) + "\n")

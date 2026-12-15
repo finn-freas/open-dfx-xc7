@@ -1,0 +1,12 @@
+[project]
+name = "dbg_mmcm"
+top = "dbg_mmcm"
+board = "arty-a7-35t"
+sources = ["src/clk_gen.v", "src/dbg_mmcm.v"]
+constraints = ["constraints/dbg_mmcm.xdc"]
+
+[debug]
+insert = true
+clock = "clk_sys"
+period_ns = 12.5
+depth = 128

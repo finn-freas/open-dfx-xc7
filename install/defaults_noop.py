@@ -41,6 +41,7 @@ CONFIG = {
     "crit_replace": {"unchanged": ["blinky", "fir"], "changed": ["rv_soc"]},
     "crit_bel_repair": {"unchanged": ["blinky", "fir", "rv_soc"], "changed": []},
     "crit_reroute": {"unchanged": ["blinky"], "changed": ["fir", "rv_soc"]},
+    "o5_exit": {"changed": ["blinky", "fir", "rv_soc"]},
     "dsp_cases": ["preadd_shared", "xneg_inv", "clkpol_inv", "clkpol_neg_inv", "clkpol_rise", "inv_dsp", "init1_slice"],
     "dsp_pipeline": {"unchanged": ["blinky", "rv_soc", "fir"], "changed": []},
 }
@@ -404,7 +405,7 @@ def cbr_counts(out):
 
 
 def check_crit_replace(p, out, dry, names=None):
-    on = dict(defaults.CONFIG["defaults"], crit_bel_repair=False, crit_reroute=False)
+    on = dict(defaults.CONFIG["defaults"], crit_bel_repair=False, crit_reroute=False, o5_exit="off")
     off = dict(on, crit_replace=False)
     t_on, t_off = defaults.tuning_args(on), defaults.tuning_args(off)
     key = defaults.CONFIG["crit_replace_key"]
@@ -437,7 +438,7 @@ def check_crit_replace(p, out, dry, names=None):
 
 
 def check_crit_bel_repair(p, out, dry, names=None):
-    on = dict(defaults.CONFIG["defaults"], crit_reroute=False)
+    on = dict(defaults.CONFIG["defaults"], crit_reroute=False, o5_exit="off")
     off = dict(on, crit_bel_repair=False)
     t_on, t_off = defaults.tuning_args(on), defaults.tuning_args(off)
     extra = defaults.CONFIG["crit_bel_repair_args"]
@@ -485,7 +486,7 @@ def crr_counts(out):
 
 
 def check_crit_reroute(p, out, dry, names=None):
-    on = dict(defaults.CONFIG["defaults"])
+    on = dict(defaults.CONFIG["defaults"], o5_exit="off")
     off = dict(on, crit_reroute=False)
     t_on, t_off = defaults.tuning_args(on), defaults.tuning_args(off)
     extra = defaults.CONFIG["crit_reroute_args"]
@@ -518,6 +519,118 @@ def check_crit_reroute(p, out, dry, names=None):
             result(built(f0) and built(f1) and c0 is None and c is not None and c[1] > 0 and not c[2] and not same,
                    f"crit_reroute {name}: release placer stack with crp + repair builds with and without "
                    f"{' '.join(extra)}; {what}, .frames {'identical' if same else 'differ'} (changed on purpose)")
+
+
+def o5x_counts(out):
+    """(LUTs marked, LUT candidates, flip-flops marked, FF candidates) from the o5-exit mark line, or None."""
+    for log in [out / "nextpnr.log", out.parent / f"{out.name}.log"] + sorted(out.glob("*.log")):
+        if log.exists():
+            m = re.findall(r"o5-exit: (\d+) of (\d+) LUTs and (\d+) of (\d+) flip-flops that drive a LUT input",
+                           log.read_text(errors="replace"))
+            if m:
+                return tuple(int(x) for x in m[-1])
+    return None
+
+
+def check_o5_exit(p, out, dry, names=None):
+    on = dict(defaults.CONFIG["defaults"])
+    off = dict(on, o5_exit="off")
+    t_on, t_off = defaults.tuning_args(on), defaults.tuning_args(off)
+    extra = ["-o", defaults.CONFIG["o5_exit_arg"].format(mode=on["o5_exit"])]
+    result(on["o5_exit"] == "strict" and t_on == t_off + extra and
+           defaults.tuning_args(dict(off, crit_reroute=False)) == defaults.tuning_args(dict(on, crit_reroute=False))[:-2],
+           f"o5_exit = \"off\" gives the crp + repair + re-route stack unchanged; the default appends {' '.join(extra)}")
+    result(defaults.CONFIG["all_off"]["o5_exit"] == "off", "o5_exit is off with every option off")
+    modes = [m for m in defaults.CONFIG["choices"]["o5_exit"] if m != "off"]
+    result(all(defaults.tuning_args(dict(on, o5_exit=m))[-2:] == ["-o", f"o5-exit={m}"] for m in modes),
+           f"o5_exit = {modes}: -o o5-exit=<mode> appended")
+    spec = CONFIG["o5_exit"]
+    for name in spec["changed"]:
+        if names and name not in names:
+            continue
+        d = CONFIG["designs"][name]
+        src = ROOT / d.get("dir", f"designs/{name}")
+        pxdc = next(src.glob("*.xdc")) if d.get("dir") else None
+        stack = d.get("base_args", []) + ["--placer", "static", "--timing-allow-fail"] + defaults.nextpnr_args(on)
+        f0 = pnr(name, d, stack + t_off, out / name / "stack_crr", p, dry, xdc=pxdc, chipdb=p["tuned_chipdb"])
+        f1 = pnr(name, d, stack + t_on, out / name / "stack_o5x", p, dry, xdc=pxdc, chipdb=p["tuned_chipdb"])
+        if dry:
+            continue
+        c0, c = o5x_counts(out / name / "stack_crr"), o5x_counts(out / name / "stack_o5x")
+        same = built(f0) and built(f1) and filecmp.cmp(f0, f1, shallow=False)
+        what = (f"{c[0]} of {c[1]} LUTs and {c[2]} of {c[3]} flip-flops under the rule" if c else "no o5-exit log line")
+        result(built(f0) and built(f1) and c0 is None and c is not None,
+               f"o5_exit {name}: release placer stack with crp + repair + re-route builds with and without "
+               f"{' '.join(extra)}; {what}, .frames {'identical' if same else 'differ'}")
+
+
+def check_o5_exit_plan(p, out):
+    """o5_exit through plan() / dfx_release() on fake toolchains built from this prefix: the default is strict only
+    with patches 0069, 0071, 0072, 0075 in BUILD-INFO and -o o5-exit-guard in the binary (else off with a note);
+    an explicit mode on a nextpnr without -o o5-exit is refused; o5_exit = "off" passes nothing; with placer_tuning
+    off the plan records "off"; ofx dfx builds never get the option."""
+    import shutil
+    from types import SimpleNamespace
+    info0 = p["nextpnr"].parent.parent / defaults.CONFIG["build_info"]
+    base_info = json.loads(info0.read_text()) if info0.exists() else {}
+    have = [h for h in base_info.get("nextpnr-patches", "").split() if not h.startswith("0075-")]
+    p75 = defaults.CONFIG["o5_exit_patches"][-1] + "-o-o5-exit-guard.patch"
+    real = p["nextpnr"].read_bytes()
+    guard, opt = defaults.CONFIG["o5_exit_guard_needle"], defaults.CONFIG["o5_exit_needle"]
+    bins = {"guard": real if guard in real else real + b"\0" + guard + b"\0",
+            "noguard": real.replace(guard, b"x" * len(guard)),
+            "noopt": real.replace(opt, b"x" * len(opt))}
+    infos = {"guard": have + [p75], "noguard": have, "noopt": have}
+    got = {}
+    for tag in bins:
+        tc = out / f"tc_{tag}"
+        shutil.rmtree(tc, ignore_errors=True)
+        (tc / defaults.CONFIG["plugins"]).parent.mkdir(parents=True)
+        (tc / defaults.CONFIG["plugins"]).symlink_to(p["plugins"])
+        (tc / defaults.CONFIG["release_file"]).write_text("o5-exit plan test\n")
+        nb = tc / defaults.CONFIG["nextpnr_bin"]
+        nb.parent.mkdir(parents=True)
+        nb.write_bytes(bins[tag])
+        nb.chmod(0o755)
+        tuned = tc / defaults.CONFIG["tuned_chipdb"].format(fabric="xc7a50t")
+        tuned.parent.mkdir(parents=True, exist_ok=True)
+        tuned.symlink_to(p["tuned_chipdb"])
+        (tc / defaults.CONFIG["build_info"]).write_text(json.dumps(dict(base_info, **{"nextpnr-patches":
+                                                                                         " ".join(infos[tag])})))
+        for side, opts in (("default", None), ("off", {"o5_exit": "off"}), ("strict", {"o5_exit": "strict"}),
+                           ("notune", {"placer_tuning": False}), ("notune_strict", {"placer_tuning": False,
+                                                                                    "o5_exit": "strict"})):
+            proj = SimpleNamespace(build_opts=opts, part=CONFIG["part"], device={"fabric": "xc7a50t"})
+            try:
+                pl = defaults.plan(proj, Path("x.xdc"), toolchain=tc)
+                args = pl["tuning_args"] + pl["nextpnr_args"]
+                o5 = [a for a in args if a.startswith("o5-exit")]
+                note = [n for n in pl["notes"] if n.startswith("o5_exit")]
+                got[tag, side] = (pl["options"]["o5_exit"], o5, bool(note))
+            except defaults.DefaultsError as e:
+                got[tag, side] = ("refused", str(e)[:60], True)
+        try:
+            v, _, why = defaults.dfx_release(SimpleNamespace(build_opts={"o5_exit": "strict"}, part=CONFIG["part"],
+                                                             device={"fabric": "xc7a50t"}), toolchain=tc)
+            got[tag, "dfx"] = ("dfx", [a for a in (v or {}).get("args", []) if a.startswith("o5-exit")], v is not None)
+        except defaults.DefaultsError as e:
+            got[tag, "dfx"] = ("refused", str(e)[:60], False)
+        shutil.rmtree(tc, ignore_errors=True)
+    result(got["guard", "default"] == ("strict", ["o5-exit=strict"], False),
+           f"o5_exit plan: default with 0075 and the guard: {got['guard', 'default']}")
+    result(got["noguard", "default"] == ("off", [], True) and got["noopt", "default"] == ("off", [], True),
+           f"o5_exit plan: default without 0075 / the guard: {got['noguard', 'default']}; without the option: "
+           f"{got['noopt', 'default']} (off with a note)")
+    result(got["noguard", "strict"] == ("strict", ["o5-exit=strict"], False) and got["noopt", "strict"][0] == "refused",
+           f"o5_exit plan: explicit strict on a nextpnr with the option but no guard: {got['noguard', 'strict']}; "
+           f"without the option: {got['noopt', 'strict']}")
+    result(got["guard", "off"] == ("off", [], False),
+           f"o5_exit plan: o5_exit = \"off\" passes nothing: {got['guard', 'off']}")
+    result(got["guard", "notune"] == ("off", [], False) and got["guard", "notune_strict"] == ("off", [], True),
+           f"o5_exit plan: placer_tuning = false records off: default {got['guard', 'notune']}, explicit strict "
+           f"{got['guard', 'notune_strict']} (with a note)")
+    result(got["guard", "dfx"][0] == "dfx" and got["guard", "dfx"][1] == [] and got["guard", "dfx"][2],
+           f"o5_exit plan: ofx dfx (release stack, explicit strict) passes no -o o5-exit: {got['guard', 'dfx']}")
 
 
 def check_candidates(names, p, out, dry):
@@ -617,6 +730,8 @@ def main():
     check_crit_replace(p, out / "crit_replace", dry, a.designs)
     check_crit_bel_repair(p, out / "crit_replace", dry, a.designs)
     check_crit_reroute(p, out / "crit_replace", dry, a.designs)
+    check_o5_exit(p, out / "crit_replace", dry, a.designs)
+    check_o5_exit_plan(p, out / "o5_exit_plan")
     for name in a.designs:
         d = CONFIG["designs"][name]
         on_args = defaults.nextpnr_args(dict(on, **{k: False for k in d.get("changed_by", [])}))

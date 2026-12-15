@@ -1,0 +1,122 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Finn Freas <finn.freas@gmail.com>
+Date: Wed, 9 Dec 2026 03:26:55 -0500
+Subject: [PATCH] xilinx: opt-in -o di2-timed-early (LUT-RAM / SRL data input
+ DI2 timed as DI1 from placement on) and report-only -o lutram-di-dump=FILE
+
+---
+ himbaechel/uarch/xilinx/hardblock_timing.cc |  4 +-
+ himbaechel/uarch/xilinx/xilinx.cc           | 41 +++++++++++++++++++++
+ himbaechel/uarch/xilinx/xilinx.h            |  4 ++
+ 3 files changed, 47 insertions(+), 2 deletions(-)
+
+diff --git a/himbaechel/uarch/xilinx/hardblock_timing.cc b/himbaechel/uarch/xilinx/hardblock_timing.cc
+index ddc5d8e5..1918eca3 100644
+--- a/himbaechel/uarch/xilinx/hardblock_timing.cc
++++ b/himbaechel/uarch/xilinx/hardblock_timing.cc
+@@ -278,7 +278,7 @@ TimingPortClass XilinxImpl::getPortTimingClass(const CellInfo *cell, IdString po
+ {
+     const HardblockTiming *t = hardblock_timing_of(cell);
+     if (t == nullptr) {
+-        const bool untimed_di2 = di2_timed && cell->type == id_SLICE_LUTX && port == id_DI2;
++        const bool untimed_di2 = (di2_timed || di2_early) && cell->type == id_SLICE_LUTX && port == id_DI2;
+         if (untimed_di2) {
+ 
+             clockInfoCount = 1;
+@@ -317,7 +317,7 @@ TimingClockingInfo XilinxImpl::getPortClockingInfo(const CellInfo *cell, IdStrin
+ {
+     const HardblockTiming *t = hardblock_timing_of(cell);
+     if (t == nullptr) {
+-        const bool untimed_di2 = di2_timed && cell->type == id_SLICE_LUTX && port == id_DI2;
++        const bool untimed_di2 = (di2_timed || di2_early) && cell->type == id_SLICE_LUTX && port == id_DI2;
+         if (untimed_di2) {
+             TimingClockingInfo di;
+             di.clock_port = id_CLK;
+diff --git a/himbaechel/uarch/xilinx/xilinx.cc b/himbaechel/uarch/xilinx/xilinx.cc
+index d760162d..a9514c8a 100644
+--- a/himbaechel/uarch/xilinx/xilinx.cc
++++ b/himbaechel/uarch/xilinx/xilinx.cc
+@@ -140,6 +140,13 @@ po::options_description XilinxImpl::getUArchOptions()
+                            "address pins of the LUT-RAMs of one slice) take one detour per pass, sized for the largest "
+                            "deficit among them, and its setup guard uses the least setup slack of every sink on that pin "
+                            "(off: each sink takes its own detour, the later ones on top of the earlier)");
++    specific.add_options()("di2-timed-early",
++                           "time the LUT-RAM / SRL data input DI2 (as DI1: setup and hold 100 ps) from placement on, so "
++                           "that placement, routing and the passes after them see it (off: only the final analysis "
++                           "after routing does, with -o hold-model)");
++    specific.add_options()("lutram-di-dump", po::value<std::string>(),
++                           "report only: FILE.place / FILE.route get the slack of every connected LUT-RAM / SRL data "
++                           "input DI1 / DI2 after placement / after routing and the hold fix");
+     specific.add_options()("lut-a6-perm","with a chipdb that has the A6 LUT permutation pips: let the router put "
+                            "an input of a LUT that sits alone on the 6LUT on the A6 pin (off: those pips are unused)");
+     specific.add_options()("carry-di-bypass", po::value<std::string>()->implicit_value(""),
+@@ -1080,6 +1087,9 @@ void XilinxImpl::prePlace()
+ {
+ 
+     find_derived_clock_crossings();
++    di2_early = ctx->args.options.count("di2-timed-early") != 0;
++    if (di2_early)
++        log_info("di2-timed-early: LUT-RAM / SRL data input DI2 timed as DI1 from placement on\n");
+     apply_holdbufs();
+     apply_preplaced();
+     close_routed_tiles();
+@@ -1316,6 +1326,35 @@ void XilinxImpl::postPlace()
+         lut6_first();
+     fixup_placement();
+     ctx->assignArchInfo();
++    if (ctx->args.options.count("lutram-di-dump"))
++        dump_lutram_di(ctx->args.options.at("lutram-di-dump").as<std::string>() + ".place", false);
++}
++
++
++
++void XilinxImpl::dump_lutram_di(const std::string &file, bool with_hold)
++{
++    TimingAnalyser tmg(ctx);
++    tmg.setup_only = !with_hold;
++    tmg.with_clock_skew = with_hold;
++    tmg.setup();
++    std::ofstream out(file);
++    for (auto &cell : ctx->cells) {
++        CellInfo *ci = cell.second.get();
++        if (ci->type != id_SLICE_LUTX)
++            continue;
++        for (IdString p : {id_DI1, id_DI2}) {
++            const NetInfo *n = ci->getPort(p);
++            if (n == nullptr || n->driver.cell == nullptr)
++                continue;
++            const CellPortKey key(ci->name, p);
++            const float s = tmg.get_setup_slack(key);
++            const float h = with_hold ? tmg.get_hold_slack(key) : 0;
++            out << ci->name.str(ctx) << "\t" << p.str(ctx) << "\t"
++                << (ci->bel != BelId() ? ctx->getBelName(ci->bel).str(ctx) : std::string("-")) << "\t"
++                << n->name.str(ctx) << "\t" << s << "\t" << h << "\n";
++        }
++    }
+ }
+ 
+ 
+@@ -2326,6 +2365,8 @@ void XilinxImpl::postRoute()
+             ctx->settings.erase(allow_fail_key);
+         had_nonfatal_error = flag_at_entry;
+     }
++    if (ctx->args.options.count("lutram-di-dump"))
++        dump_lutram_di(ctx->args.options.at("lutram-di-dump").as<std::string>() + ".route", true);
+     warn_derived_clock_crossings();
+     const ArchArgs &args = ctx->args;
+ 
+diff --git a/himbaechel/uarch/xilinx/xilinx.h b/himbaechel/uarch/xilinx/xilinx.h
+index 94737de7..b9c3741d 100644
+--- a/himbaechel/uarch/xilinx/xilinx.h
++++ b/himbaechel/uarch/xilinx/xilinx.h
+@@ -416,6 +416,10 @@ struct XilinxImpl : HimbaechelAPI
+ 
+ 
+     bool hold_model_on = false, di2_timed = false;
++
++
++    bool di2_early = false;
++    void dump_lutram_di(const std::string &file, bool with_hold);
+ 
+ 
+     delay_t lutram_clk_o = 370;

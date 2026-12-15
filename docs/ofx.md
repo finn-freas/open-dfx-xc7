@@ -24,7 +24,7 @@ cd myblinky
 ```
 
 A part instead of a board also works (`ofx new xc7z020clg400-1 z`); the XDC then has no pins and ofx says so.
-Five boards have presets (`ofx boards`): Arty A7-35T and A7-100T, Arty S7-50, Zybo Z7-20 (PL only) and Nexys Video.
+13 boards have presets (`ofx boards`), among them Arty A7-35T and A7-100T, Arty S7-50, Zybo Z7-20 (PL only) and Nexys Video.
 Built offline so far: xc7a35t, xc7a100t, xc7s50, xc7z020 (PL) and xc7a200t (see Results 4).
 `ofx device <part>` shows how a part maps to the prjxray-db family, the fabric and the chipdb.
 
@@ -46,7 +46,7 @@ Built offline so far: xc7a35t, xc7a100t, xc7s50, xc7z020 (PL) and xc7a200t (see 
 | `ofx ip fifo --width W --depth D [--impl ...] [--fwft] [flags] [--run]` | FIFO Generator: fabric or built-in FIFO with fifo_generator ports | `ofx/ip_fifo.py` |
 | `ofx ip bram --type T --width W --depth D [--init f.coe] [--reg-a] [--run]` | Block Memory Generator: RAMB36E1/RAMB18E1 with INIT | `ofx/ip_bram.py` |
 | `ofx ip gen [--run]` | generate every `[[ip.clk]]`, `[[ip.fifo]]`, `[[ip.bram]]` of ofx.toml into `build/ip/` (`ofx build` does it too) | `ofx/ip.py` |
-| `ofx debug insert [--run]`, `ofx debug capture [--via sim\|jtag\|uart] [--trigger p=v] [--offset N] [--run]` | ILA: analyzer on MARK_DEBUG nets of the synthesized design over BSCANE2 JTAG; capture to VCD (`--via sim` simulates the whole design with Vivado's JTAG TAP model) | `ofx/debug.py`, `flow/dbg_capture.py`, LiteScope |
+| `ofx debug insert [--run]`, `ofx debug capture [--via sim\|jtag\|uart] [--trigger p=v] [--offset N] [--run]` | ILA: analyzer on MARK_DEBUG nets of the synthesized design over BSCANE2 JTAG; capture to VCD (`--via sim` simulates the whole design with open models: Yosys cells + ofx's TAP / BSCANE2 / block RAM) | `ofx/debug.py`, `flow/dbg_capture.py`, LiteScope |
 | `ofx dfx build [--rms ...] [--run]` | region DRC, the native DFX flow for every RM, pr_check, then one partial per ordered RM pair with `--simulate` and a `.check.json` | `flow/region.py --drc`, `flow/build_pr_native.py`, `flow/partial.py` |
 | `ofx dfx partials [--force] [--run]` | only the partials step | `flow/partial.py` |
 | `ofx dfx verify [--formal] [--no-region2v] [--run]` | region DRC, pr_check results, every safety record (sha256, region gate, clean simulated load), byteman applied to each base and compared with the original target, region2v on each full build and byteman result, optional decoupler proof | `flow/region.py`, byteman, `flow/region2v.py`, `flow/decoupler_prove.sh` |
@@ -182,12 +182,13 @@ Vivado's timer (`flow/release_bench.py`, variants `rel_new` and `rel_qor*`) has 
 | `cell_timing` | `"stub"` | `auto`: the calibrated chipdb (`cal/chipdb-xc7a50t.bin`) for xc7a35t*-1 and xc7a50t*-1 parts (one die); `stub`: never | changes placement everywhere; Vivado's timer on the calibrated placements is better on 4 designs and worse on bram (155.09 -> 149.88), one seed each (Finding 10) |
 | `placer_tuning` | `true` | with the static placer on an xc7a35t*-1 or xc7a50t*-1 part: the tuned chipdb (`tuned/chipdb-xc7a50t.bin`: cell + route calibration, LUT A6 permutation pips and pin delays; since patch 0045 the cal2 timing data, which puts nextpnr's Fmax at 0.94-0.97 of Vivado's on the same placement and gave +5.4 % under Vivado's timer, docs/install.md) and `ofx/defaults.py` `placer_tuning_args` (anchored start, target utilisation 1.0, `sa-refine` with the route-calibrated arc model, `lut-a6-perm`, `lut6-first`, fitted static-placer delay; release patches 0033-0039) | Vivado timer +2.6 % over the stack before it (6 seeds x 4 designs); `false` (or another part, or `placer = "heap"`) = the build without it |
 | `crit_replace` | `true` | with `placer_tuning`: appends `crp=8` (`crit_replace_key`) to the `sa-refine` argument, the critical-cell re-placement pass of release patch 0044: after the annealing, up to 8 rounds take the cells within 0.3 ns of the critical slack, worst first, try each at every legal position near it, near its connections and near its worst neighbours (alone, with its LUT + flip-flop pair, or its whole slice swapped), and keep a move only if nextpnr's own timing analysis shows the worst and the 0.5 % slack no worse; 2-8 s. It does not run in replayed builds (`-o preplaced` / `-o prerouted`), does not move pblock members and moves nothing into an EXCLUDE_PLACEMENT pblock. Turn it off with `crit_replace = false` | Vivado timer, exact placement import, 3 seeds x 5 designs: +1.8 % mean over the stack without it (t 2.3, n 15), no design below on its seed mean (rv_soc +1.4, bram +2.9, rv_big +2.7, rv_mul +1.5, hft_tick +0.4 %); `false` gives the stack's arguments unchanged (`install/defaults_noop.py`) |
-| `crit_bel_repair` | `true` | with `crit_replace` (never without it): appends `-o crit-bel-repair` (`crit_bel_repair_args`), the critical-bel repair of release patch 0046, which runs after sa-refine and its crp pass. Cells with negative setup slack on the placement estimate leave the secondary positions of a slice, whose xMUX exit Vivado routes 50-320 ps slower: a critical LUT goes off the 5LUT and off a physical LUT shared with a LUT of another cluster, a critical flip-flop off the x5FF, by moving to the primary bel of its letter, swapping halves, or moving the less critical cell to the nearest legal bel within 6 tiles; from then on these rules are part of the slice's validity. A design that meets its clock on the placement estimate is left alone. It does not run in replayed builds (`-o preplaced` / `-o prerouted`), does not move pblock members, fixed cells, LUT RAM / SRL, and moves nothing into an EXCLUDE_PLACEMENT pblock. An install whose nextpnr predates 0046 keeps the old arguments with a note; `crit_bel_repair = false` turns it off | Vivado timer, exact placement import, 3 seeds x 5 designs: +2.3 % over crp alone (sd 2.6, t 3.4, n 15), every seed mean up (rv_soc +3.4, bram +0.7, rv_big +0.5, rv_mul +2.9, hft_tick +4.1 %); +3.1 % over the stack without both (t 5.1). Without crp it loses on bram (-0.3 %), hence the coupling. `false` gives the crit_replace stack unchanged (`install/defaults_noop.py`) |
+| `crit_bel_repair` | `true` | with `crit_replace` (never without it): appends `-o crit-bel-repair` (`crit_bel_repair_args`), the critical-bel repair of release patch 0046, which runs after sa-refine and its crp pass. Cells with negative setup slack on the placement estimate leave the secondary positions of a slice, whose xMUX exit Vivado routes 50-320 ps slower: a critical LUT goes off the 5LUT and off a physical LUT shared with a LUT of another cluster, a critical flip-flop off the x5FF, by moving to the primary bel of its letter, swapping halves, or moving the less critical cell to the nearest legal bel within 6 tiles; from then on these rules are part of the slice's validity (since patch 0074 the marks follow their cells when the hold fix adds or removes buffers). A design that meets its clock on the placement estimate is left alone. It does not run in replayed builds (`-o preplaced` / `-o prerouted`), does not move pblock members, fixed cells, LUT RAM / SRL, and moves nothing into an EXCLUDE_PLACEMENT pblock. An install whose nextpnr predates 0046 keeps the old arguments with a note; `crit_bel_repair = false` turns it off | Vivado timer, exact placement import, 3 seeds x 5 designs: +2.3 % over crp alone (sd 2.6, t 3.4, n 15), every seed mean up (rv_soc +3.4, bram +0.7, rv_big +0.5, rv_mul +2.9, hft_tick +4.1 %); +3.1 % over the stack without both (t 5.1). Without crp it loses on bram (-0.3 %), hence the coupling. `false` gives the crit_replace stack unchanged (`install/defaults_noop.py`) |
 | `crit_reroute` | `true` | with `placer_tuning`: appends `--router2-opt critReroute=3` (`crit_reroute_args`), the post-route critical re-route of release patch 0047 (independent of `crit_replace`). Once routing is legal, per round the worst 5 % of the timed sink pins (at most 400), most critical first, are ripped up one at a time and routed again for minimum delay over free wires or the net's own tree; a re-route is kept only when nextpnr's timing model rates it faster, nothing else moves, and the pass is undone if the worst slack ends worse; 3 rounds, at most 3 M search steps (deterministic), 2-12 s on the bench designs and 4-5 s on the LiteX DDR / Ethernet SoCs. Clock, constant, pre-routed, region-contained and partition-pin arcs are never re-routed, and a 6LUT output never newly leaves its slice through both pins. An install whose nextpnr predates 0047 keeps the old arguments with a note; `crit_reroute = false` turns it off. `ofx dfx` builds on the release stack use it too (since release 0048; before, `dfx_release` turned it off), and `crit_reroute = false` turns it off there as well: module builds have nothing it may re-route (region-contained and partition-pin arcs), and `ofx dfx build` + `verify` with and without it on rv_ppt seeds 1-4, rv_pr seeds 1-3 and dfx_vhdl passed every check, with no static pip in the region and no module pip outside it. It is no Fmax gain for DFX builds: the slowest configuration (a module build) stays as it was, +0.4 % mean on rv_ppt | Vivado timer, faithful full import (our routes, every net checked), paired on the seed against the crp + repair stack, 9 certified pairs: +4.3 % (sd 3.7, t 3.4), every design's seed mean up (rv_soc +2.2, bram +8.3, rv_big +1.2, rv_mul +5.8 %; no pair below); nextpnr's own timer on 15 points +4.7 % (hft_tick +12.9 %, not importable). Against crp alone: +5.1 %. `false` gives the crp + repair stack unchanged (`install/defaults_noop.py`) |
+| `o5_exit` | `"strict"` | with `placer_tuning`: appends `-o o5-exit=<mode>` (`o5_exit_arg`), release patches 0069, 0071, 0072 and 0075 (described under "LUT outputs forced out through an xMUX pin" below). `"strict"`: a LUT input fed from a 5LUT (O5) or an x5FF is charged 190 ps (setup only) in placement timing, the sa-refine arc model and the routed delays, and no LUT or flip-flop that drives a LUT input may sit on a 5LUT / x5FF, nor such a LUT share its letter with a LUT of another cluster (a slice validity rule; cells whose bel is fixed by their cluster and LUT-RAM / SRL cells are exempt). Patch 0075 guards it on full designs: when the rule would need more than 80 % of the slices (flip-flops: 4 allowed positions per slice and control set) or of the LUT sites, nextpnr keeps it only for the most critical cells that fit (log line `o5-exit: guard: strict would need ...`), and a placement legalisation that still stalls on it is undone and restarts in mode `hard`, then `soft` (log line `o5-exit: guard: ... restarts in mode hard`); a design that places without the option places with it. Not run on DFX or pblock-confined builds. `"hard"`, `"soft"`, `"report"` pass that mode; `"off"` passes nothing. The default needs an install whose BUILD-INFO lists patches 0069, 0071, 0072 and 0075 and whose nextpnr has the option and `-o o5-exit-guard`; otherwise it is off with a note, and an explicit mode without the option is an error. Not applied to `ofx dfx` builds (not measured there; an explicit mode prints a note) | Vivado timer, faithful full imports (every net on our pips), paired on the seed, `-o o5-exit=strict` against the same build without it, 11 designs x 3 seeds (or1200, rv_soc, vexriscv, rv_mul, rv_big, bram, hft_tick, epfl_mult, aes, vtr_sha, sha256): +4.72 % pooled (sd 5.06, t 5.35, 26 of 33 pairs up); the seven bench / core designs alone +3.42 % (t 2.91, n 21). Gains on seven designs (or1200 +10.2, vexriscv +8.4, vtr_sha +7.8, aes +7.8, epfl_mult +7.0, rv_soc +5.6, sha256 +5.3 %), flat on four (rv_mul -0.33, rv_big -0.08, bram +0.03, hft_tick +0.18 %); single builds from -4.8 % to +13.9 %, so an individual seed can lose a few percent. Hold-failing imports 0 with it, 2 without. Measured on top of the 0063-0067 nextpnr settings (`-o hold-undo-fallback=0`, `--placer-static-tdgp`, `-o hold-we-group`, `-o lane-x-o5carry-check`, the 0066 router passes, `-o hold-shared-pin`), which are not `ofx` defaults; not measured on the `ofx` default stack alone, on DFX builds, or on designs near full LUT or flip-flop use. `"off"` gives the crp + repair + re-route stack unchanged (`install/defaults_noop.py`) |
 | `placer` | `"auto"` | `auto`: `--placer static` at every size (0.1; was: up to 3000 cells, else heap); `static`, `heap` force one | upstream placer, no draft; Vivado's timer on the static placements is 3-34 % better than on heap placements on all 5 qor designs (Finding 7); LiteX DDR/eth SoCs equal within 2 % under Vivado's timer and HeAP does not route mc12_a100 |
 
 All options off (`hardblock_timing`, `dsp_cascade`, `dsp_pipeline`, `async_reg`, `clkbuf_keep_buffer_inputs`, `carry_di_bypass`,
-`placer_tuning`, `crit_replace`, `crit_bel_repair`, `crit_reroute` false, `cell_timing = "stub"`, `placer = "heap"`) gives the plain flow: no yosys script change, no nextpnr argument and the
+`placer_tuning`, `crit_replace`, `crit_bel_repair`, `crit_reroute` false, `o5_exit = "off"`, `cell_timing = "stub"`, `placer = "heap"`) gives the plain flow: no yosys script change, no nextpnr argument and the
 default chipdb (`install/defaults_noop.py` checks this).
 
 Chipdb: the default `chipdb-<fabric>.bin` (the openXC7 nightly's plus the CARRY4 DI timing arcs of patch 0040). The `ofx/` chipdb (with the XADC bel)
@@ -508,6 +509,132 @@ off unless given and has no `ofx` key. On a direct build pass it with `flow/buil
   -155 ps, against 14 without the option; Vivado found none failing). Not measured together with the 0066 router
   passes.
 - Without the option the placement, routing and FASM are those of patch 0066.
+
+### Opt-in, nextpnr only: LUT-RAM data input DI2 timed from placement on (`-o di2-timed-early`)
+
+`-o di2-timed-early` (patch 0068) is off unless given and has no `ofx` key. On a direct build pass it with
+`flow/build_openxc7.py --opt di2-timed-early` (or on the nextpnr command line).
+
+- What it does: the data input DI2 of LUT-RAM and SRL cells is timed as DI1 (the chipdb's DI1 setup and hold, 100 ps)
+  from placement on, so placement, routing and the passes after them see it. Without the option only the final
+  analysis after routing times DI2, under `-o hold-model`.
+- `-o lutram-di-dump=FILE` (report only, changes nothing): FILE.place and FILE.route list the slack of every
+  connected DI1 / DI2 input, with its bel and net, after placement and after routing and the hold fix.
+- Measured (Vivado's timer on faithful full imports, 24 pairs: rv_soc, rv_mul, rv_big at placement seeds 31-38, the
+  option on top of the 0063-0067 settings above against the same build without it): mean Fmax +0.79 % (sd 6.1,
+  paired t 0.63); per design rv_soc +2.4 %, rv_mul -0.2 %, rv_big +0.1 %; no failing hold endpoint in any of the 48
+  builds. That is neutral: this is a timing-correctness option and no Fmax gain is claimed. Without it Vivado's worst
+  path ended on a LUT-RAM / SRL cell in 2 of the 24 builds, with it in none. bram and hft_tick: FASM identical with
+  and without (no DI2 in use).
+- Without the option the placement, routing and FASM are those of patch 0067.
+
+### LUT outputs forced out through an xMUX pin (`-o o5-exit`; `ofx` default `strict`)
+
+`-o o5-exit=MODE[,PS[,FRAC]]` (patch 0069) is off unless given. `ofx build` passes `-o o5-exit=strict` by default
+with the release placer stack (`[build] o5_exit`, table above; `o5_exit = "off"` turns it off). On a direct build
+pass it with `flow/build_openxc7.py --opt o5-exit=strict` (or on the nextpnr command line).
+
+- What it does: a LUT on a 5LUT bel (O5) or a flip-flop on an x5FF bel can leave its slice only through the
+  AMUX..DMUX pin, and Vivado's timer makes every LUT input fed that way about 190 ps slower. The option charges PS
+  (default 190) on such arcs:
+  - `report`: nothing changes; after routing the timer runs without and with the charge and logs both.
+  - `soft`: the charge is part of the placement timing, the sa-refine arc model and the routed arc delays.
+  - `hard`: soft, and from before legalisation the FRAC (default 0.3) most critical cells that drive a LUT input may
+    not sit on a 5LUT or an x5FF; the rule is part of the slice's validity, so the legaliser and every later move
+    keep it.
+  - `strict`: soft, and the rule holds for every cell that drives a LUT input; such a LUT also shares its letter with
+    no LUT of another cluster.
+  Cells whose bel inside the letter is fixed by their cluster, and LUT-RAM / SRL cells, are exempt.
+- The charge is setup-only: the hold model takes its minimum route delay from the delay without it. Without
+  `-o hold-model` the timer's minimum delay of a charged arc is also the delay without it; that part is implemented
+  and inert without the option, but no run has shown its effect yet (the one build without the hold model had no hold
+  violation to fix).
+- Measured (Vivado's timer on faithful full imports, `-o o5-exit=hard` on top of the 0063-0067 settings above against
+  the same build without it): or1200 at placement seeds 31-36: mean Fmax +6.22 % (sd 5.11, paired t 2.98), single
+  runs from -2.55 % to +13.04 %; rv_soc, rv_mul, rv_big at seeds 31-34 (12 runs): +1.66 % (se 1.01), so no harm
+  shown there and no gain claimed. No failing hold endpoint in any of the 36 builds. Measured on these four designs
+  and in mode `hard` only.
+- Measured for `strict` (the `ofx` default; Vivado's timer on faithful full imports, `-o o5-exit=strict` on top of
+  the 0063-0067 settings above against the same build without it, 11 designs x 3 seeds): pooled +4.72 % (sd 5.06,
+  paired t 5.35, 26 of 33 builds better); gains on or1200, vexriscv, vtr_sha, aes, epfl_mult, rv_soc and sha256
+  (+5.3 to +10.2 % per design), flat on rv_mul, rv_big, bram and hft_tick (-0.33 to +0.18 %); single builds from
+  -4.8 % to +13.9 %, so one seed can lose a few percent. Failing hold endpoints in 0 of the 33 imports with it, in 2
+  without. Not measured on the `ofx` default stack without the 0063-0067 settings, on DFX builds, or on designs near
+  full LUT / flip-flop use (there patch 0075 keeps the rule for the most critical cells only, or restarts the
+  legalisation in mode `hard` / `soft`; `-o o5-exit-guard=FRAC[,PROBES]` sets its limits, `off` turns it off).
+- Since patch 0071 the cells under the rule in `hard` and `strict` are kept by name, so a mark stays on its cell when
+  the hold fix inserts or removes buffers (before, after the first hold buffer a mark could point at another cell).
+  Since patch 0072, when a clock passes through a charged LUT input (a gated clock), the charge is added to its
+  maximum latency only (before, to the minimum too, which made the I/O checks that use its early latency
+  optimistic by the charge).
+- Without the option the placement, routing and FASM are those of patch 0068.
+
+### Opt-in, nextpnr only: router avoidance of the xMUX exit (`xmuxAvoid`, `xmuxStrip`)
+
+Two router2 keys of patch 0070, off unless given and with no `ofx` key. On a direct build pass them with
+`flow/build_openxc7.py --nextpnr-arg` (or on the nextpnr command line). The measured setting:
+
+```
+--opt o5-exit=hard
+--nextpnr-arg=--router2-opt=xmuxStrip=200 --nextpnr-arg=--router2-opt=xmuxAvoid=186
+```
+
+- `xmuxAvoid=PS`: in the router's search, the AMUX..DMUX exit of a LUT-driven net with LUT sinks costs PS times the
+  worst criticality of those sinks, since leaving through that pin slows every LUT sink of the net.
+- `xmuxStrip=N`: after routing, up to N such nets that use the exit and whose LUT sinks are within `xmuxStripWindow`
+  (1.0 ns) of the worst slack, with `xmuxSlew` (186 ps) charged on each LUT sink, are routed again from the direct pin
+  only, and kept when their worst sink slack in that model improves. The pass has no hold check of its own and
+  relies on the hold fix; the hold fix's own re-route does not run it.
+- With `critBranch` (patch 0062) also on, the strip pass runs before the own-branch pass (patch 0073), so a hold fix
+  that takes the own-branch pass back keeps the `xmuxStrip` changes; without `xmuxAvoid` an own-branch move can still
+  route a stripped net back through the xMUX pin. Patches 0070-0072 instead warned when both keys were on (under
+  `--Werror` that warning stopped the run).
+- Measured (Vivado's timer on faithful full imports, the two keys on top of `-o o5-exit=hard` and the 0063-0067
+  settings against the same build without the keys): or1200 at placement seeds 31-48 (18 runs): mean Fmax +2.36 %
+  (sd 2.41, paired t 4.16), 17 of 18 runs better, single runs from -4.70 % to +6.24 %. rv_soc, rv_mul, rv_big at
+  seeds 31-34 (12 runs): mean -1.90 % (sd 4.00; rv_soc -0.2 %, rv_mul -3.5 %, rv_big -2.0 %), single runs from
+  -8.8 % to +4.6 %. No failing hold endpoint in any of the 30 builds with the keys, or in the 30 baseline builds. The keys help or1200 and cost the rv designs:
+  not recommended in general. Not measured without `-o o5-exit`.
+- Without the keys the placement, routing and FASM are those of patch 0069.
+
+### Opt-in, nextpnr only: computed timing, pin exchange and a hold fix that converges (`timer-fix`, `pin-exchange`, `hold-converge`)
+
+Options of patches 0076-0077, off unless given and with no `ofx` key. On a direct build pass them with
+`flow/build_openxc7.py --opt` (or on the nextpnr command line). The measured setting, on top of the release defaults
+(hold model and hold fix on) and the 0063-0067 settings above:
+
+```
+--opt timer-fix=rcon --opt timer-fix-parts=route --opt hold-converge=1 --opt pin-exchange=1
+```
+
+- `-o timer-fix=rc` (report only): after routing, setup timing computed from the open device database (routed nets
+  as RC trees, cell arcs and end checks from the bel timing files) and logged as `timer-fix rc report: clock ...`.
+  `-o timer-fix=rcon`: placement and routing use that computed model; `-o timer-fix-parts=route` keeps placement on
+  the default model and uses it from routing on (router search on the computed pip delays including the xMUX exit,
+  critical re-route and LUT pin re-choice judged on the routed tree). The hold side stays on uncorrected delays.
+  xc7a50t / xc7a35t only: on any other device the option is an error.
+- `-o pin-exchange=1` (needs `rc` or `rcon`): after routing, before the hold fix, the physical pins of every LUT with
+  an input near the worst slack are exchanged so its critical inputs get the fast pins, judged with the computed
+  timing. Only routing changes; LUT-RAM / SRL letters are never exchanged (the guard is per LUT letter).
+- `-o hold-converge=1` (with the hold model and the hold fix): the hold fix runs until nothing is left below 0 model
+  slack or no pass gains: a re-route that moves only what a moved sink left, every startpoint of the model's cone
+  fixed on its own path, fixes taken back for setup retried with a wider search, then the rest fixed without a
+  per-endpoint setup guard (a pass that costs more than `-o hold-converge-cost`, default 100 ps, or makes a met clock
+  miss is undone). Closing line `Hold-fix result: ... remaining R` or the warning `HOLD NOT CLOSED: ...`.
+- Measured, the setting above against the same build with `-o timer-fix=rc` (report only), aes, sha256, vtr_sha,
+  epfl_mult at seeds 101-103: our computed timer +3.04 % pooled (paired t 5.75, 12 of 12 runs better; per design aes
+  +5.07 %, sha256 +2.48 %, vtr_sha +3.18 %, epfl_mult +1.42 %); controls rv_soc +0.03 % (seeds -4.38 / +4.43 %),
+  or1200 +0.50 %. Every screen run with the setting (16 of 16) ended hold-closed (remaining 0); the builds without it
+  left 18 endpoints below 0 in all. Run time 0.88 x. The gain is this pooled +3.04 %, measured on our meter only.
+  Vivado's timer on faithful full imports of 4 of the 12 screen pairs, picked after the screen and among its larger
+  gainers (our meter +5.12 % mean on the same 4; no import of epfl_mult): aes +5.43 % / +6.92 %, sha256 +3.80 %,
+  vtr_sha +4.19 % (4 of 4 better), each within 0.5 point of our meter; the imports show that our meter agrees with
+  Vivado's timer, they are not an estimate of the pooled gain.
+- Limits: on aes seed 122 the setting left 42 hold endpoints open (`HOLD NOT CLOSED`), so the fix does not close
+  every seed; checks the model cannot bound (logic-gated latches) are counted as remaining but leave the exit status
+  0 under the warning form of the hold fix; rv_soc moved -4.4 % on one seed on our timer. Not a default.
+- Without the options the placement, routing and FASM are those of patch 0075; under the hold model the log has the
+  new closing line and the verdict line ends `; remaining R` in every build.
 
 ### Opt-in: keep the best of several builds (`keep_best`)
 
@@ -1254,3 +1381,12 @@ Every hard-coded device reference in `flow/` and what was done with it:
 - VHDL: no `library unisim`; no external names; the GHDL/yosys path does not report what Vivado's VHDL front end
   would warn about. VHDL designs larger than the examples untested.
 - ofx uses the in-repo `toolchain/` paths; it does not yet read the installer's prefix (`install/`, `~/.local/ofx`).
+- `ofx debug` needs LiteX / LiteScope (`toolchain/litex`), which `install/install.sh` does not ship (product gap); without
+  it `ofx debug insert` / `capture` cannot run and the release regression SKIPs the debug steps.
+- `ofx debug capture --via sim` uses open models only (Yosys `cells_sim.v`, `ofx/sim/*.v`; ofx's own models cover
+  block RAM, BSCANE2, BUFGCE / BUFGMUX / BUFR / BUFIO / BUFMR / BUFH, IDDR / ODDR, differential I/O buffers, a basic
+  MMCM / PLL, FIFO18E1 / FIFO36E1, IDELAYE2 / ODELAYE2 / IDELAYCTRL, ISERDESE2 / OSERDESE2, STARTUPE2, DNA_PORT,
+  ICAPE2 and XADC) and refuses by name every cell with no open model; modelled cells refuse the modes they do not
+  simulate (FIFO ECC, SERDES cascade / MEMORY interfaces, delay pipelines, XADC event mode, ...: docs/ip.md); also an
+  MMCM / PLL that uses DRP, dynamic or fine phase shift, CLKIN2, cascade or spread spectrum. The BSCANE2 model's DRCK level outside Capture-DR / Shift-DR is not settled by the public documentation
+  (held high; unused by the debug core). Details: docs/ip.md "Known limitations of `ofx debug`".

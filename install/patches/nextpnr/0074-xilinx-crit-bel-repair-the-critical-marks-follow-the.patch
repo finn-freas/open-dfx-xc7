@@ -1,0 +1,115 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Finn Freas <finn.freas@gmail.com>
+Date: Wed, 9 Dec 2026 23:58:10 -0500
+Subject: [PATCH] xilinx: crit-bel-repair: the critical marks follow their
+ cells when the hold fix renumbers them (cbr_crit kept by cell name, rebuilt
+ after every assignArchInfo)
+
+The cells dict is walked from its newest entry, so a hold-fix buffer takes flat_index 0 and every older cell
+moves up by one; cbr_crit, indexed by flat_index and read by the logic tile validity check while the rule is on
+(after crit_bel_repair), then sat on other cells for the rest of the hold fix (the source-slice exit test reads
+it). No change without -o crit-bel-repair, and none before the hold fix first renumbers the cells.
+---
+ himbaechel/uarch/xilinx/crit_bel.cc | 23 +++++++++++++++++++++--
+ himbaechel/uarch/xilinx/xilinx.cc   |  5 ++++-
+ himbaechel/uarch/xilinx/xilinx.h    |  3 +++
+ 3 files changed, 28 insertions(+), 3 deletions(-)
+
+diff --git a/himbaechel/uarch/xilinx/crit_bel.cc b/himbaechel/uarch/xilinx/crit_bel.cc
+index 478884df..6d7cd84d 100644
+--- a/himbaechel/uarch/xilinx/crit_bel.cc
++++ b/himbaechel/uarch/xilinx/crit_bel.cc
+@@ -120,6 +120,7 @@ void XilinxImpl::crit_bel_marks()
+         worst = std::min(worst, s);
+     }
+     cbr_crit.assign(ctx->cells.size(), 0);
++    cbr_crit_by_name.clear();
+     int n_lut = 0, n_ff = 0, c_lut = 0, c_ff = 0;
+     for (auto &e : sl) {
+         const bool lut = e.first->type == id_SLICE_LUTX;
+@@ -127,13 +128,29 @@ void XilinxImpl::crit_bel_marks()
+         if (e.second == none || e.second >= cbr_thr)
+             continue;
+         if (size_t(e.first->flat_index) < cbr_crit.size())
+-            cbr_crit[e.first->flat_index] = 1;
++            cbr_crit_by_name.insert(e.first->name);
+         (lut ? c_lut : c_ff)++;
+     }
++    cbr_reindex();
+     log_info("crit-bel-repair: worst slack %.3f ns, critical below %.3f ns: %d of %d LUTs, %d of %d flip-flops\n",
+              worst == none ? 0.0 : ctx->getDelayNS(worst), ctx->getDelayNS(cbr_thr), c_lut, n_lut, c_ff, n_ff);
+ }
+ 
++
++
++
++void XilinxImpl::cbr_reindex()
++{
++    if (cbr_crit.empty())
++        return;
++    cbr_crit.assign(ctx->cells.size(), 0);
++    for (IdString n : cbr_crit_by_name) {
++        auto it = ctx->cells.find(n);
++        if (it != ctx->cells.end() && size_t(it->second->flat_index) < cbr_crit.size())
++            cbr_crit[it->second->flat_index] = 1;
++    }
++}
++
+ void XilinxImpl::crit_bel_repair()
+ {
+     if (!ctx->args.options.count("crit-bel-repair"))
+@@ -422,8 +439,10 @@ void XilinxImpl::crit_bel_repair()
+             for (int b : {int(BEL_6LUT), int(BEL_5LUT), int(BEL_FF2)}) {
+                 CellInfo *c = lts.cells[(s.letter << 4) | b];
+                 const bool involved = rule == 1 ? (b != BEL_FF2) : (rule == 2 ? b == BEL_5LUT : b == BEL_FF2);
+-                if (c != nullptr && involved && size_t(c->flat_index) < cbr_crit.size())
++                if (c != nullptr && involved && size_t(c->flat_index) < cbr_crit.size()) {
+                     cbr_crit[c->flat_index] = 0;
++                    cbr_crit_by_name.erase(c->name);
++                }
+             }
+             n_cleared++;
+         }
+diff --git a/himbaechel/uarch/xilinx/xilinx.cc b/himbaechel/uarch/xilinx/xilinx.cc
+index d154dcf0..04d8b6d4 100644
+--- a/himbaechel/uarch/xilinx/xilinx.cc
++++ b/himbaechel/uarch/xilinx/xilinx.cc
+@@ -1335,6 +1335,7 @@ void XilinxImpl::postPlace()
+     fixup_placement();
+     ctx->assignArchInfo();
+     o5x_reindex();
++    cbr_reindex();
+     if (ctx->args.options.count("lutram-di-dump"))
+         dump_lutram_di(ctx->args.options.at("lutram-di-dump").as<std::string>() + ".place", false);
+ }
+@@ -2706,8 +2707,10 @@ void XilinxImpl::assign_cell_tags()
+             ci->timing_index = ctx->get_cell_timing_idx(variant);
+         }
+     }
+-
++
++
+     o5x_reindex();
++    cbr_reindex();
+ }
+ 
+ void XilinxImpl::index_control_sets()
+diff --git a/himbaechel/uarch/xilinx/xilinx.h b/himbaechel/uarch/xilinx/xilinx.h
+index 4ac234f2..222686ad 100644
+--- a/himbaechel/uarch/xilinx/xilinx.h
++++ b/himbaechel/uarch/xilinx/xilinx.h
+@@ -318,11 +318,14 @@ struct XilinxImpl : HimbaechelAPI
+     delay_t cbr_thr = 0;
+     bool cbr_off = false;
+     std::vector<uint8_t> cbr_crit;
++
++    pool<IdString> cbr_crit_by_name;
+     bool cbr_is_crit(const CellInfo *c) const
+     {
+         return c != nullptr && size_t(c->flat_index) < cbr_crit.size() && cbr_crit[c->flat_index];
+     }
+     void crit_bel_marks();
++    void cbr_reindex();
+     void crit_bel_repair();
+     int crit_bel_violation(const LogicTileStatus &lts, int i) const;
+ 

@@ -1,0 +1,377 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Finn Freas <finn.freas@gmail.com>
+Date: Wed, 9 Dec 2026 17:21:14 -0500
+Subject: [PATCH] router2: opt-in xMUX exit avoidance (--router2-opt
+ xmuxAvoid=PS: search cost on the xMUX exit of 6LUT nets with LUT sinks;
+ xmuxStrip=N: re-route up to N near-critical such nets from the direct pin,
+ kept when better)
+
+---
+ common/route/router2.cc             | 262 +++++++++++++++++++++++++++-
+ common/route/router2.h              |  10 ++
+ himbaechel/uarch/xilinx/hold_fix.cc |   2 +
+ 3 files changed, 272 insertions(+), 2 deletions(-)
+
+diff --git a/common/route/router2.cc b/common/route/router2.cc
+index 1426fccc..83f17e46 100644
+--- a/common/route/router2.cc
++++ b/common/route/router2.cc
+@@ -111,6 +111,11 @@ struct Router2
+         // The pins' own box, before any margin -- what budget mode sizes from.
+         BoundingBox pin_bb;
+         int bb_expansions = 0;
++
++
++        PipId xmux_pip;
++        int xmux_luts = 0;
++        float xmux_pen = 0;
+     };
+ 
+     struct WireScore
+@@ -739,8 +744,78 @@ struct Router2
+                                      (float(it->second - smooth_target) / float(smooth_target));
+         }
+ 
+-        return smooth_cost * (base_cost * hist_cost * present_cost / (1 + (source_uses * crit_weight)) + bias_cost +
+-                              base_cost * resource_hist_cost * resource_present_cost / (1 + crit_weight));
++        const float cost =
++                smooth_cost * (base_cost * hist_cost * present_cost / (1 + (source_uses * crit_weight)) + bias_cost +
++                               base_cost * resource_hist_cost * resource_present_cost / (1 + crit_weight));
++        if (cfg.xmux_avoid > 0 && pip != PipId() && pip == nd.xmux_pip)
++            return cost + nd.xmux_pen;
++        return cost;
++    }
++
++
++    void xmux_set_pen(NetInfo *net, PerNetData &nd)
++    {
++        nd.xmux_pen = 0;
++        if (nd.xmux_pip == PipId())
++            return;
++        float w = timing_driven ? 0.0f : 1.0f;
++        if (timing_driven)
++            for (auto usr : net->users.enumerate())
++                if (usr.value.cell != nullptr && usr.value.cell->type == xmux_lut_type)
++                    w = std::max(w, get_arc_crit(net, usr.index));
++        nd.xmux_pen = 1e-3f * cfg.xmux_avoid * w;
++    }
++
++
++
++    IdString xmux_lut_type;
++    void xmux_setup()
++    {
++        if ((cfg.xmux_avoid <= 0 && cfg.xmux_strip <= 0) || !ctx->crit_reroute_exit_class)
++            return;
++        xmux_lut_type = ctx->id("SLICE_LUTX");
++        int n_nets = 0;
++        for (size_t n = 0; n < nets_by_udata.size(); n++) {
++            NetInfo *ni = nets_by_udata.at(n);
++            if (ni == nullptr || ni->driver.cell == nullptr || ni->driver.cell->type != xmux_lut_type)
++                continue;
++            auto &nd = nets.at(n);
++            if (nd.src_wire == WireId())
++                continue;
++            int luts = 0;
++            for (auto &usr : ni->users)
++                if (usr.cell != nullptr && usr.cell->type == xmux_lut_type)
++                    ++luts;
++            if (luts == 0)
++                continue;
++            for (PipId p : ctx->getPipsDownhill(nd.src_wire))
++                if (ctx->crit_reroute_exit_class(p) == 2) {
++                    nd.xmux_pip = p;
++                    nd.xmux_luts = luts;
++                    ++n_nets;
++                    break;
++                }
++        }
++        log_info("xMUX exit avoidance: %d nets driven by a 6LUT O6 with LUT sinks (cost %.0f ps x criticality, "
++                 "post-route pass %d nets)\n",
++                 n_nets, cfg.xmux_avoid, cfg.xmux_strip);
++    }
++
++    bool xmux_used(const PerNetData &nd) const
++    {
++        if (nd.xmux_pip == PipId())
++            return false;
++        auto fnd = nd.wires.find(ctx->getPipDstWire(nd.xmux_pip));
++        return fnd != nd.wires.end() && fnd->second.first == nd.xmux_pip;
++    }
++
++    int xmux_count_used() const
++    {
++        int used = 0;
++        for (size_t n = 0; n < nets.size(); n++)
++            if (nets_by_udata.at(n) != nullptr && xmux_used(nets.at(n)))
++                ++used;
++        return used;
+     }
+ 
+     float get_togo_cost(NetInfo *net, store_index<PortRef> user, int wire, WireId src_sink, bool bwd, float crit_weight)
+@@ -1656,6 +1731,8 @@ struct Router2
+         t.wire_by_loc.clear();
+         t.in_wire_by_loc.clear();
+         auto &nd = nets.at(net->udata);
++        if (cfg.xmux_avoid > 0)
++            xmux_set_pen(net, nd);
+         bool failed_slack = false;
+         for (auto usr : net->users.enumerate())
+             failed_slack |= arc_failed_slack(net, usr.index);
+@@ -3022,6 +3099,8 @@ struct Router2
+                     continue;
+                 WireId next = ctx->getPipDstWire(dh);
+                 delay_t key = delay_t(cr_delay.at(w)) + cr_pip_delay(dh) + ctx->getWireDelay(next).maxDelay();
++                if (cfg.xmux_avoid > 0 && dh == nd.xmux_pip)
++                    key += delay_t(cfg.xmux_avoid);
+                 const int next_idx = wire_to_idx.at(next);
+                 const int64_t bound = lower_bound(next_idx);
+                 if (key + bound >= limit)
+@@ -3243,6 +3322,159 @@ struct Router2
+                  int(cands.size()), tried, kept, failed);
+     }
+ 
++
++
++
++
++
++    void xmux_strip_pass()
++    {
++        if (cfg.xmux_strip <= 0 || !timing_driven || !ctx->crit_reroute_exit_class)
++            return;
++        auto t0 = std::chrono::high_resolution_clock::now();
++        auto set_raw_delays = [&](int n) {
++            NetInfo *ni = nets_by_udata.at(n);
++            auto &nd = nets.at(n);
++            for (auto usr : ni->users.enumerate()) {
++                delay_t d = 0;
++                for (int j = 0; j < int(nd.arcs.at(usr.index.idx()).size()); j++)
++                    d = std::max(d, get_route_delay(n, usr.index, j));
++                tmg.set_route_delay(CellPortKey(usr.value), DelayPair(d));
++            }
++        };
++        for (size_t n = 0; n < nets_by_udata.size(); n++)
++            if (nets_by_udata.at(n) != nullptr)
++                set_raw_delays(int(n));
++        tmg.run(false);
++        const float slew = cfg.xmux_slew;
++        auto is_lut = [&](const PortRef &p) { return p.cell != nullptr && p.cell->type == xmux_lut_type; };
++        struct Cand
++        {
++            float eff;
++            int net;
++        };
++        std::vector<Cand> cands;
++        float wns = std::numeric_limits<float>::max();
++        int used_before = 0;
++        for (size_t n = 0; n < nets_by_udata.size(); n++) {
++            NetInfo *ni = nets_by_udata.at(n);
++            if (ni == nullptr || ni->driver.cell == nullptr || is_dedi_const_net(ni))
++                continue;
++            auto &nd = nets.at(n);
++            if (nd.src_wire == WireId() || driven_by_clock_resource(ni))
++                continue;
++            const bool used = xmux_used(nd);
++            float worst = std::numeric_limits<float>::max(), eff = worst;
++            for (auto usr : ni->users.enumerate()) {
++                const float s = float(tmg.get_setup_slack(CellPortKey(usr.value)));
++                worst = std::min(worst, s);
++                eff = std::min(eff, s - ((used && is_lut(usr.value)) ? slew : 0.0f));
++            }
++            wns = std::min(wns, worst);
++            if (!used)
++                continue;
++            ++used_before;
++            if (eff >= 1.0e8f)
++                continue;
++            bool ok = true;
++            dict<WireId, int> sink_uses;
++            for (auto usr : ni->users.enumerate()) {
++                if (!cr_arc_is_eligible(ni, nd, usr.index) ||
++                    ++sink_uses[nd.arcs.at(usr.index.idx()).at(0).sink_wire] > 1) {
++                    ok = false;
++                    break;
++                }
++            }
++            if (ok)
++                cands.push_back(Cand{eff, int(n)});
++        }
++        std::stable_sort(cands.begin(), cands.end(), [](const Cand &a, const Cand &b) { return a.eff < b.eff; });
++        float ref = wns;
++        if (!cands.empty())
++            ref = std::min(ref, cands.front().eff);
++        const float window = cfg.xmux_strip_window * 1000.0f;
++
++        auto all_snap = snapshot_all();
++        const int arch_fail_before = arch_fail;
++        unbind_arch_routing();
++        cr_pops = cr_pips_seen = 0;
++        cr_budget = cfg.crit_reroute_budget;
++        cr_budget_hit = false;
++        cr_lb_rate = 0;
++        cr_owner.clear();
++        cr_movable.clear();
++        cr_hint = nullptr;
++        cr_phys = 0;
++        ctx->crit_reroute_no_thru = !cfg.crit_reroute_thru;
++        const delay_t no_limit = delay_t(1) << 28;
++        int tried = 0, kept = 0, failed = 0;
++        for (auto &c : cands) {
++            if (tried >= cfg.xmux_strip || c.eff > ref + window || cr_budget_hit)
++                break;
++            ++tried;
++            NetInfo *ni = nets_by_udata.at(c.net);
++            auto &nd = nets.at(c.net);
++            auto snap = snapshot_net(ni);
++            std::vector<std::pair<float, store_index<PortRef>>> order;
++            dict<int, delay_t> old_d;
++            for (auto usr : ni->users.enumerate()) {
++                old_d[usr.index.idx()] = get_route_delay(c.net, usr.index, 0);
++                order.emplace_back(float(tmg.get_setup_slack(CellPortKey(usr.value))), usr.index);
++            }
++            std::stable_sort(order.begin(), order.end(),
++                             [](const std::pair<float, store_index<PortRef>> &a,
++                                const std::pair<float, store_index<PortRef>> &b) { return a.first < b.first; });
++            for (auto &o : order)
++                ripup_arc(ni, o.second, 0);
++            cr_force_forbid = 2;
++            bool routed = true;
++            for (auto &o : order) {
++                std::vector<CrHop> path;
++                delay_t d = 0;
++                if (!cr_search(ni, o.second, no_limit, path, d)) {
++                    routed = false;
++                    break;
++                }
++                cr_bind_path(nd, o.second, nd.arcs.at(o.second.idx()).at(0), path);
++            }
++            cr_force_forbid = 0;
++            float new_eff = std::numeric_limits<float>::max();
++            if (routed)
++                for (auto &o : order)
++                    new_eff = std::min(new_eff, o.first - float(get_route_delay(c.net, o.second, 0) -
++                                                                old_d.at(o.second.idx())));
++            const bool keep = routed && !xmux_used(nd) && new_eff > c.eff;
++            if (!keep) {
++                if (!routed)
++                    ++failed;
++                restore_net(ni, snap);
++                continue;
++            }
++            ++kept;
++            set_raw_delays(c.net);
++            log_info("    xMUX exit %s: worst sink slack with the xMUX charge %.3f -> %.3f ns (%d sinks, %d LUT)\n",
++                     ctx->nameOf(ni), ctx->getDelayNS(delay_t(c.eff)), ctx->getDelayNS(delay_t(new_eff)),
++                     int(order.size()), nd.xmux_luts);
++        }
++        ctx->crit_reroute_no_thru = false;
++        tmg.run(false);
++        failed_nets.clear();
++        if (!bind_and_check_all() || !failed_nets.empty()) {
++            log_info("    xMUX exit pass: the arch would not bind the result, reverting\n");
++            restore_all(all_snap);
++            failed_nets.clear();
++            arch_fail = arch_fail_before;
++            unbind_arch_routing();
++            if (!bind_and_check_all())
++                log_error("Internal error: the routing from before the xMUX exit pass no longer binds.\n");
++        }
++        auto t1 = std::chrono::high_resolution_clock::now();
++        log_info("xMUX exit pass: %d nets on the xMUX pin with LUT sinks, %d candidates, %d tried, %d kept, %d "
++                 "unroutable; %d left; %.2fs\n",
++                 used_before, int(cands.size()), tried, kept, failed, xmux_count_used(),
++                 std::chrono::duration<float>(t1 - t0).count());
++    }
++
+     bool cr_multi_is_eligible(const NetInfo *ni, const PerNetData &nd, store_index<PortRef> usr) const
+     {
+         const auto &arcs = nd.arcs.at(usr.idx());
+@@ -4022,6 +4254,8 @@ struct Router2
+                     continue;
+                 WireId next = ctx->getPipDstWire(dh);
+                 delay_t key = delay_t(cr_delay.at(w)) + cr_pip_delay(dh) + ctx->getWireDelay(next).maxDelay();
++                if (cfg.xmux_avoid > 0 && dh == nd.xmux_pip)
++                    key += delay_t(cfg.xmux_avoid);
+                 const int next_idx = wire_to_idx.at(next);
+                 if (cp_box_on && (flat_wires.at(next_idx).x < cp_box.x0 || flat_wires.at(next_idx).x > cp_box.x1 ||
+                                  flat_wires.at(next_idx).y < cp_box.y0 || flat_wires.at(next_idx).y > cp_box.y1))
+@@ -5138,6 +5372,7 @@ struct Router2
+         check_region_routing();
+         find_all_reserved_wires();
+         partition_nets();
++        xmux_setup();
+         curr_cong_weight = cfg.init_curr_cong_weight;
+         hist_cong_weight = cfg.hist_cong_weight;
+         ThreadContext st;
+@@ -5311,6 +5546,7 @@ struct Router2
+         smooth_congestion(st);
+         crit_reroute(st);
+         crit_branch(st);
++        xmux_strip_pass();
+ 
+         if (cfg.perf_profile) {
+             std::vector<std::pair<int, IdString>> nets_by_runtime;
+@@ -5483,6 +5719,28 @@ Router2Cfg::Router2Cfg(Context *ctx)
+ 
+         crit_branch_own = ctx->setting<bool>("router2/critBranchOwn", true);
+     }
++
++    for (auto &s : ctx->settings) {
++        const std::string key = s.first.str(ctx);
++        if (key == "router2/xmuxAvoid")
++            xmux_avoid = ctx->setting<float>("router2/xmuxAvoid", 0.0f);
++        else if (key == "router2/xmuxStrip")
++            xmux_strip = ctx->setting<int>("router2/xmuxStrip", 0);
++        else if (key == "router2/xmuxStripWindow")
++            xmux_strip_window = ctx->setting<float>("router2/xmuxStripWindow", 1.0f);
++        else if (key == "router2/xmuxSlew")
++            xmux_slew = ctx->setting<float>("router2/xmuxSlew", 186.0f);
++    }
++
++
++    if (crit_branch > 0 && xmux_strip > 0) {
++        static bool warned = false;
++        if (!warned) {
++            warned = true;
++            log_warning("router2: critBranch and xmuxStrip are both on: if the hold fix takes back the own-branch "
++                        "pass, the xmuxStrip changes are taken back with it (no further log line)\n");
++        }
++    }
+ 
+ 
+     bool pin_route_given = false;
+diff --git a/common/route/router2.h b/common/route/router2.h
+index fa7a89fc..d6b64166 100644
+--- a/common/route/router2.h
++++ b/common/route/router2.h
+@@ -118,6 +118,16 @@ struct Router2Cfg
+     float crit_reroute_exit_window = 0.5f;
+     float crit_reroute_exit_gain = 0.0f;
+ 
++
++
++
++
++
++    float xmux_avoid = 0.0f;
++    int xmux_strip = 0;
++    float xmux_strip_window = 1.0f;
++    float xmux_slew = 186.0f;
++
+ 
+ 
+ 
+diff --git a/himbaechel/uarch/xilinx/hold_fix.cc b/himbaechel/uarch/xilinx/hold_fix.cc
+index 13f31a4d..7ebfbebb 100644
+--- a/himbaechel/uarch/xilinx/hold_fix.cc
++++ b/himbaechel/uarch/xilinx/hold_fix.cc
+@@ -830,6 +830,8 @@ void XilinxImpl::fixup_hold()
+ 
+ 
+     rcfg.crit_branch = 0;
++
++    rcfg.xmux_strip = 0;
+ 
+     // Bisection aid: reroute the already-routed design without inserting
+     // anything, to separate a router2 re-entrancy problem from an insertion bug.

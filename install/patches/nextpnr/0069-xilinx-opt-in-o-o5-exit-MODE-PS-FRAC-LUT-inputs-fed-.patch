@@ -1,0 +1,651 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Finn Freas <finn.freas@gmail.com>
+Date: Wed, 9 Dec 2026 16:30:15 -0500
+Subject: [PATCH] xilinx: opt-in -o o5-exit=MODE[,PS[,FRAC]] (LUT inputs fed
+ from a 5LUT or an x5FF leave through the xMUX pin: a setup-only charge,
+ report / soft / hard / strict, hard and strict also a placement-validity rule
+ from before legalisation)
+
+---
+ common/kernel/timing.cc                 |  16 +-
+ common/kernel/timing.h                  |   3 +
+ himbaechel/uarch/xilinx/CMakeLists.txt  |   1 +
+ himbaechel/uarch/xilinx/clock_tree.cc   |  10 +
+ himbaechel/uarch/xilinx/crit_bel.cc     |  22 ++
+ himbaechel/uarch/xilinx/hold_model.cc   |  11 +-
+ himbaechel/uarch/xilinx/o5x.cc          | 281 ++++++++++++++++++++++++
+ himbaechel/uarch/xilinx/sa_refine.cc    |   8 +
+ himbaechel/uarch/xilinx/xilinx.cc       |  17 ++
+ himbaechel/uarch/xilinx/xilinx.h        |  29 +++
+ himbaechel/uarch/xilinx/xilinx_place.cc |   4 +
+ 11 files changed, 394 insertions(+), 8 deletions(-)
+ create mode 100644 himbaechel/uarch/xilinx/o5x.cc
+
+diff --git a/common/kernel/timing.cc b/common/kernel/timing.cc
+index 1db4216d..22bfc01d 100644
+--- a/common/kernel/timing.cc
++++ b/common/kernel/timing.cc
+@@ -334,11 +334,14 @@ void TimingAnalyser::get_route_delays()
+             if (usr.cell->bel == BelId())
+                 continue;
+             DelayPair d(ctx->getNetinfoRouteDelay(ni, usr));
+-            if (hold_model_hook.route_min) {
++            if (hold_model_hook.route_min || hold_model_hook.max_only) {
+                 int nclk = 0;
+                 const bool clock_pin = ctx->getPortTimingClass(usr.cell, usr.port, nclk) == TMG_CLOCK_INPUT;
+-                if (!clock_pin)
+-                    d.min_delay = std::min(d.max_delay, hold_model_hook.route_min(ni, usr, d.max_delay));
++                if (!clock_pin) {
++                    const delay_t m =
++                            hold_model_hook.max_only ? d.max_delay - hold_model_hook.max_only(ni, usr) : d.max_delay;
++                    d.min_delay = hold_model_hook.route_min ? std::min(m, hold_model_hook.route_min(ni, usr, m)) : m;
++                }
+             }
+             ports.at(CellPortKey(usr)).route_delay = d;
+         }
+@@ -1479,9 +1482,10 @@ CriticalPath TimingAnalyser::build_critical_path_report(domain_id_t domain_pair,
+         seg_logic.net = IdString();
+         report.segments.push_back(seg_logic);
+ 
+-
+-
+-        auto port_it = hold_model_hook.route_min ? ports.find(CellPortKey(sink)) : ports.end();
++
++
++        auto port_it = (hold_model_hook.route_min || hold_model_hook.max_only) ? ports.find(CellPortKey(sink))
++                                                                               : ports.end();
+         auto net_delay = port_it != ports.end() ? port_it->second.route_delay
+                                                 : DelayPair(ctx->getNetinfoRouteDelay(net, sink));
+ 
+diff --git a/common/kernel/timing.h b/common/kernel/timing.h
+index 6a6a7b16..335ed355 100644
+--- a/common/kernel/timing.h
++++ b/common/kernel/timing.h
+@@ -35,6 +35,9 @@ constexpr delay_t hold_unmodelled = 1000000;
+ struct HoldModelHook
+ {
+     std::function<delay_t(const NetInfo *net, const PortRef &sink, delay_t max_delay)> route_min;
++
++
++    std::function<delay_t(const NetInfo *net, const PortRef &sink)> max_only;
+     std::function<delay_t(const CellInfo *launch, const CellInfo *capture, IdString capture_port, delay_t arrival,
+                           int n_logic)>
+             adjust;
+diff --git a/himbaechel/uarch/xilinx/CMakeLists.txt b/himbaechel/uarch/xilinx/CMakeLists.txt
+index d00a89ff..8a7a93ac 100644
+--- a/himbaechel/uarch/xilinx/CMakeLists.txt
++++ b/himbaechel/uarch/xilinx/CMakeLists.txt
+@@ -13,6 +13,7 @@ set(SOURCES
+     hold_fix.cc
+     hold_model.cc
+     mmcm_tables.cc
++    o5x.cc
+     pack_carry.cc
+     pack.cc
+     pack_clocking.cc
+diff --git a/himbaechel/uarch/xilinx/clock_tree.cc b/himbaechel/uarch/xilinx/clock_tree.cc
+index 9b298a89..91c467cc 100644
+--- a/himbaechel/uarch/xilinx/clock_tree.cc
++++ b/himbaechel/uarch/xilinx/clock_tree.cc
+@@ -244,6 +244,16 @@ bool XilinxImpl::lut_input_route_delay(const NetInfo *net_info, const PortRef &s
+ 
+ bool XilinxImpl::getArcDelayOverride(const NetInfo *net_info, const PortRef &sink, DelayQuad &delay) const
+ {
++    if (o5x_charge && !o5x_nested && o5x_arc_charged(net_info, sink)) {
++
++        o5x_nested = true;
++        DelayQuad d = ctx->getNetinfoRouteDelayQuad(net_info, sink);
++        o5x_nested = false;
++        d.rise.max_delay += o5x_ps;
++        d.fall.max_delay += o5x_ps;
++        delay = d;
++        return true;
++    }
+     if (lut_inputs_fixed && lut_input_route_delay(net_info, sink, delay))
+         return true;
+     if (!ct_enabled)
+diff --git a/himbaechel/uarch/xilinx/crit_bel.cc b/himbaechel/uarch/xilinx/crit_bel.cc
+index 238104fb..478884df 100644
+--- a/himbaechel/uarch/xilinx/crit_bel.cc
++++ b/himbaechel/uarch/xilinx/crit_bel.cc
+@@ -141,6 +141,7 @@ void XilinxImpl::crit_bel_repair()
+     const bool replay = ctx->args.options.count("preplaced") || ctx->args.options.count("prerouted");
+     if (replay)
+         return;
++    std::fill(std::begin(o5x_cbr_why), std::end(o5x_cbr_why), 0);
+     {
+         std::string s = ctx->args.options.at("crit-bel-repair").as<std::string>();
+         int thr = 0, rules = 7, radius = 6;
+@@ -224,6 +225,7 @@ void XilinxImpl::crit_bel_repair()
+         return crit_bel_violation(*ts.lts, (z >> 4) & 7) == 0;
+     };
+ 
++    int refused[4] = {0, 0, 0, 0};
+     auto apply = [&](const Target &target) {
+         std::vector<std::tuple<CellInfo *, BelId, PlaceStrength>> old;
+         for (auto &t : target)
+@@ -237,6 +239,7 @@ void XilinxImpl::crit_bel_repair()
+             if (t.second == BelId() || !ctx->checkBelAvail(t.second) ||
+                 !ctx->isValidBelForCellType(t.first->type, t.second)) {
+                 ok = false;
++                refused[0]++;
+                 break;
+             }
+             ctx->bindBel(t.second, t.first, std::get<2>(old[i]));
+@@ -246,12 +249,14 @@ void XilinxImpl::crit_bel_repair()
+             for (auto &t : target)
+                 if (!ctx->isBelLocationValid(t.second) || !letter_clean(t.second)) {
+                     ok = false;
++                    refused[ctx->isBelLocationValid(t.second) ? 2 : 1]++;
+                     break;
+                 }
+         if (ok)
+             for (auto &o : old)
+                 if (!ctx->isBelLocationValid(std::get<1>(o)) || !letter_clean(std::get<1>(o))) {
+                     ok = false;
++                    refused[3]++;
+                     break;
+                 }
+         if (!ok) {
+@@ -274,6 +279,7 @@ void XilinxImpl::crit_bel_repair()
+     auto in = [](const std::vector<CellInfo *> &v, const CellInfo *c) {
+         return std::find(v.begin(), v.end(), c) != v.end();
+     };
++    int reloc_tried = 0;
+ 
+     auto relocate = [&](const std::vector<CellInfo *> &mem) {
+         CellInfo *root = mem.front();
+@@ -300,6 +306,8 @@ void XilinxImpl::crit_bel_repair()
+                                 break;
+                             }
+                         }
++                        if (free)
++                            reloc_tried++;
+                         if (free && apply(target))
+                             return true;
+                     }
+@@ -341,6 +349,8 @@ void XilinxImpl::crit_bel_repair()
+         CellInfo *l5c = lts.cells[(s.letter << 4) | BEL_5LUT];
+         CellInfo *ff2c = lts.cells[(s.letter << 4) | BEL_FF2];
+         bool done = false;
++        bool any_unit = false;
++        reloc_tried = 0;
+         if (rule == 2 || rule == 4) {
+             CellInfo *culprit = rule == 2 ? l5c : ff2c;
+             if (unit_of(culprit, mem)) {
+@@ -385,6 +395,7 @@ void XilinxImpl::crit_bel_repair()
+                     }
+                 }
+                 if (!done && unit_of(culprit, mem)) {
++                    any_unit = true;
+                     done = relocate(mem);
+                     n_moved += done;
+                 }
+@@ -396,10 +407,13 @@ void XilinxImpl::crit_bel_repair()
+             for (CellInfo *victim : {first, second}) {
+                 if (done || !unit_of(victim, mem))
+                     continue;
++                any_unit = true;
+                 done = relocate(mem);
+                 n_moved += done;
+             }
+         }
++        if (!done && o5x_mode != O5X_OFF)
++            o5x_cbr_why[!any_unit ? 0 : (reloc_tried == 0 ? 1 : 2)]++;
+     }
+ 
+     for (auto &s : scan()) {
+@@ -432,6 +446,14 @@ void XilinxImpl::crit_bel_repair()
+              "%d x5FF\n",
+              n_viol, by_rule[1], by_rule[2], by_rule[4], n_shift, n_swap, n_moved, n_cleared, n_pairs, n_lone5,
+              n_ff2);
++    if (o5x_mode != O5X_OFF)
++        log_info("o5-exit: crit-bel-repair left %d positions: %d with no movable unit (cluster or fixed cell), %d with "
++                 "no free bel for the unit within the radius, %d whose free bels were all refused by legality\n",
++                 o5x_cbr_why[0] + o5x_cbr_why[1] + o5x_cbr_why[2], o5x_cbr_why[0], o5x_cbr_why[1], o5x_cbr_why[2]);
++    if (o5x_mode != O5X_OFF)
++        log_info("o5-exit: crit-bel-repair moves refused: %d bel taken or wrong type, %d target tile illegal (control "
++                 "set, pins), %d target letter breaks a rule, %d old letter still breaks a rule or illegal\n",
++                 refused[0], refused[1], refused[2], refused[3]);
+ }
+ 
+ NEXTPNR_NAMESPACE_END
+diff --git a/himbaechel/uarch/xilinx/hold_model.cc b/himbaechel/uarch/xilinx/hold_model.cc
+index 99cfb070..6284b865 100644
+--- a/himbaechel/uarch/xilinx/hold_model.cc
++++ b/himbaechel/uarch/xilinx/hold_model.cc
+@@ -668,7 +668,9 @@ void XilinxImpl::install_hold_model(const std::string &file)
+                     PortRef pr;
+                     pr.cell = const_cast<CellInfo *>(d);
+                     pr.port = p.first;
+-                    const delay_t rmax = c->getNetinfoRouteDelay(p.second.net, pr);
++                    const delay_t rmax =
++                            c->getNetinfoRouteDelay(p.second.net, pr) -
++                            (hold_model_hook.max_only ? hold_model_hook.max_only(p.second.net, pr) : delay_t(0));
+                     const delay_t r = hold_model_hook.route_min(p.second.net, pr, rmax);
+                     const delay_t cell = std::max<delay_t>(0, dq.minDelay() - shared->logic);
+                     const Cone &sub = (*self)(p.second.net, depth + 1, memo);
+@@ -725,7 +727,12 @@ void XilinxImpl::install_hold_model(const std::string &file)
+         PortRef pr;
+         pr.cell = const_cast<CellInfo *>(capture);
+         pr.port = port;
+-        const delay_t r0 = dnet ? hold_model_hook.route_min(dnet, pr, c->getNetinfoRouteDelay(dnet, pr)) : 0;
++        const delay_t r0 =
++                dnet ? hold_model_hook.route_min(dnet, pr,
++                                                 c->getNetinfoRouteDelay(dnet, pr) -
++                                                         (hold_model_hook.max_only ? hold_model_hook.max_only(dnet, pr)
++                                                                                   : delay_t(0)))
++                     : 0;
+         Memo memo;
+         const Cone &cone = (*walk)(dnet, 0, memo);
+         if (cone.io)
+diff --git a/himbaechel/uarch/xilinx/o5x.cc b/himbaechel/uarch/xilinx/o5x.cc
+new file mode 100644
+index 00000000..66331d6b
+--- /dev/null
++++ b/himbaechel/uarch/xilinx/o5x.cc
+@@ -0,0 +1,281 @@
++/*
++ *  nextpnr -- Next Generation Place and Route
++ *
++ *  Permission to use, copy, modify, and/or distribute this software for any
++ *  purpose with or without fee is hereby granted, provided that the above
++ *  copyright notice and this permission notice appear in all copies.
++ *
++ *  THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
++ *  WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
++ *  MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
++ *  ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
++ *  WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
++ *  ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
++ *  OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
++ *
++ */
++
++
++
++
++
++
++
++
++
++
++
++
++
++
++
++
++#include <algorithm>
++#include <cmath>
++#include <cstdio>
++#include <limits>
++#include "log.h"
++#include "nextpnr.h"
++#include "timing.h"
++#include "util.h"
++#include "xilinx.h"
++
++#define HIMBAECHEL_CONSTIDS "uarch/xilinx/constids.inc"
++#include "himbaechel_constids.h"
++
++NEXTPNR_NAMESPACE_BEGIN
++
++namespace {
++bool is_lut_input(IdString p) { return p.in(id_A1, id_A2, id_A3, id_A4, id_A5, id_A6); }
++}
++
++bool XilinxImpl::o5x_slow_exit(BelId src_bel, BelId dst_bel, IdString dst_pin) const
++{
++    if (src_bel == BelId() || dst_bel == BelId() || !is_lut_input(dst_pin))
++        return false;
++    const int sf = ctx->getBelLocation(src_bel).z & 0xF;
++    if (sf != BEL_5LUT && sf != BEL_FF2)
++        return false;
++    const int df = ctx->getBelLocation(dst_bel).z & 0xF;
++    if (df != BEL_6LUT && df != BEL_5LUT)
++        return false;
++    return is_logic_tile(src_bel) && is_logic_tile(dst_bel);
++}
++
++bool XilinxImpl::o5x_arc_charged(const NetInfo *ni, const PortRef &usr) const
++{
++    if (ni == nullptr || ni->driver.cell == nullptr || usr.cell == nullptr)
++        return false;
++    return o5x_slow_exit(ni->driver.cell->bel, usr.cell->bel, usr.port);
++}
++
++void XilinxImpl::o5x_parse()
++{
++    if (!ctx->args.options.count("o5-exit"))
++        return;
++    std::string s = ctx->args.options.at("o5-exit").as<std::string>();
++    std::string mode = s.substr(0, s.find(','));
++    if (mode == "report")
++        o5x_mode = O5X_REPORT;
++    else if (mode == "soft")
++        o5x_mode = O5X_SOFT;
++    else if (mode == "hard")
++        o5x_mode = O5X_HARD;
++    else if (mode == "strict")
++        o5x_mode = O5X_STRICT;
++    else
++        log_error("-o o5-exit expects report|soft|hard|strict[,PS[,FRAC]], got '%s'\n", s.c_str());
++    if (s.find(',') != std::string::npos) {
++        int ps = 190;
++        float frac = o5x_frac;
++        const int n = sscanf(s.c_str() + s.find(',') + 1, "%d,%f", &ps, &frac);
++        if (n < 1 || ps < 0 || frac < 0 || frac > 1)
++            log_error("-o o5-exit expects report|soft|hard|strict[,PS[,FRAC]], got '%s'\n", s.c_str());
++        o5x_ps = ps;
++        o5x_frac = frac;
++    }
++    o5x_charge = o5x_mode >= O5X_SOFT;
++
++    hold_model_hook.max_only = [this](const NetInfo *ni, const PortRef &usr) -> delay_t {
++        if (!o5x_charge || o5x_nested || !o5x_arc_charged(ni, usr))
++            return 0;
++        const delay_t charged = ctx->getNetinfoRouteDelay(ni, usr);
++        o5x_nested = true;
++        const delay_t plain = ctx->getNetinfoRouteDelay(ni, usr);
++        o5x_nested = false;
++        return charged - plain;
++    };
++    log_info("o5-exit: mode %s, %d ps on a LUT input fed from a 5LUT or an x5FF%s\n", mode.c_str(), int(o5x_ps),
++             o5x_mode == O5X_REPORT ? " (final report only)" : "");
++}
++
++void XilinxImpl::o5x_marks()
++{
++    if (o5x_mode < O5X_HARD)
++        return;
++    auto drives_lut_input = [&](const CellInfo *ci) {
++        for (auto &port : ci->ports) {
++            if (port.second.type != PORT_OUT || port.second.net == nullptr)
++                continue;
++            for (auto &usr : port.second.net->users)
++                if (usr.cell != nullptr && usr.cell->type == id_SLICE_LUTX && is_lut_input(usr.port))
++                    return true;
++        }
++        return false;
++    };
++    std::vector<CellInfo *> cand;
++    for (auto &c : ctx->cells) {
++        CellInfo *ci = c.second.get();
++        if (!ci->type.in(id_SLICE_LUTX, id_SLICE_FFX))
++            continue;
++        if (ci->attrs.count(id_X_LUT_AS_DRAM) || ci->attrs.count(id_X_LUT_AS_SRL))
++            continue;
++        if (drives_lut_input(ci))
++            cand.push_back(ci);
++    }
++    std::vector<std::pair<float, CellInfo *>> order;
++    if (o5x_mode == O5X_HARD) {
++        TimingAnalyser tmg(ctx);
++        tmg.setup_only = true;
++        tmg.setup();
++        for (auto &n : ctx->nets) {
++            NetInfo *ni = n.second.get();
++            if (ni->driver.cell == nullptr)
++                continue;
++            for (auto &usr : ni->users)
++                tmg.set_route_delay(CellPortKey(usr), DelayPair(600));
++        }
++        tmg.run(false);
++        for (CellInfo *ci : cand) {
++            float sl = std::numeric_limits<float>::max();
++            for (auto &port : ci->ports) {
++                if (port.second.type != PORT_OUT || port.second.net == nullptr)
++                    continue;
++                for (auto &usr : port.second.net->users)
++                    if (usr.cell != nullptr && usr.cell->type == id_SLICE_LUTX && is_lut_input(usr.port)) {
++                        float s = tmg.get_setup_slack(CellPortKey(usr));
++                        if (s > -1.0e9f && s < 1.0e9f)
++                            sl = std::min(sl, s);
++                    }
++            }
++            if (sl < std::numeric_limits<float>::max())
++                order.emplace_back(sl, ci);
++        }
++        std::stable_sort(order.begin(), order.end(), [](const std::pair<float, CellInfo *> &a,
++                                                        const std::pair<float, CellInfo *> &b) {
++            if (a.first != b.first)
++                return a.first < b.first;
++            return a.second->flat_index < b.second->flat_index;
++        });
++        order.resize(size_t(std::ceil(double(o5x_frac) * double(order.size()))));
++    } else {
++        for (CellInfo *ci : cand)
++            order.emplace_back(0.0f, ci);
++    }
++    o5x_mark.assign(ctx->cells.size(), 0);
++    int n_lut = 0, n_ff = 0;
++    for (auto &e : order) {
++        CellInfo *ci = e.second;
++        if (size_t(ci->flat_index) >= o5x_mark.size())
++            continue;
++        if (ci->type == id_SLICE_LUTX) {
++            o5x_mark[ci->flat_index] = o5x_mode == O5X_STRICT ? (1 | 2) : 1;
++            n_lut++;
++        } else {
++            o5x_mark[ci->flat_index] = 4;
++            n_ff++;
++        }
++    }
++    int c_lut = 0, c_ff = 0;
++    for (CellInfo *ci : cand)
++        (ci->type == id_SLICE_LUTX ? c_lut : c_ff)++;
++    log_info("o5-exit: %d of %d LUTs and %d of %d flip-flops that drive a LUT input may not use the 5LUT / x5FF%s\n",
++             n_lut, c_lut, n_ff, c_ff, o5x_mode == O5X_STRICT ? " (nor share their LUT)" : "");
++}
++
++
++int XilinxImpl::o5x_violation(const LogicTileStatus &lts, int i) const
++{
++    CellInfo *l6c = lts.cells[(i << 4) | BEL_6LUT];
++    CellInfo *l5c = lts.cells[(i << 4) | BEL_5LUT];
++    CellInfo *ff2c = lts.cells[(i << 4) | BEL_FF2];
++    if (l5c != nullptr && o5x_marked(l5c, 1)) {
++        const bool free_z = l5c->cluster == ClusterId() || (l5c->cluster == l5c->name && !l5c->constr_abs_z);
++        if (free_z)
++            return 2;
++    }
++    if (l6c != nullptr && l5c != nullptr && (o5x_marked(l6c, 2) || o5x_marked(l5c, 2))) {
++        const bool one_cluster = l6c->cluster != ClusterId() && l6c->cluster == l5c->cluster;
++        if (!one_cluster)
++            return 1;
++    }
++    if (ff2c != nullptr && o5x_marked(ff2c, 4)) {
++        const bool free_z = ff2c->cluster == ClusterId() ||
++                            (l5c != nullptr && ff2c->cluster == l5c->name && !l5c->constr_abs_z);
++        if (free_z)
++            return 4;
++    }
++    return 0;
++}
++
++void XilinxImpl::o5x_report()
++{
++    if (o5x_mode == O5X_OFF)
++        return;
++    const bool was = o5x_charge;
++    for (int pass = 0; pass < 2; pass++) {
++        o5x_charge = pass == 1;
++        TimingAnalyser tmg(ctx);
++        tmg.setup_only = false;
++        tmg.with_clock_skew = true;
++        tmg.setup(false, false, true);
++        auto &r = tmg.get_timing_result();
++        for (auto &cp : r.clock_paths) {
++            int k = 0;
++            for (auto &seg : cp.second.segments) {
++                if (seg.type != CriticalPath::Segment::Type::ROUTING || !ctx->nets.count(seg.net) ||
++                    !ctx->cells.count(seg.to.first))
++                    continue;
++                const NetInfo *ni = ctx->nets.at(seg.net).get();
++                PortRef usr;
++                usr.cell = ctx->cells.at(seg.to.first).get();
++                usr.port = seg.to.second;
++                k += o5x_arc_charged(ni, usr);
++            }
++            log_info("o5-exit: %s timer, clock '%s': %.2f MHz, %d slow-exit LUT arcs on its critical path\n",
++                     pass ? "charged" : "uncharged", cp.first.c_str(ctx), r.clock_fmax.at(cp.first).achieved, k);
++        }
++    }
++    o5x_charge = was;
++    int arcs = 0, drv5 = 0, drvff2 = 0, lut5 = 0, shared = 0, ff2 = 0;
++    for (auto &n : ctx->nets) {
++        const NetInfo *ni = n.second.get();
++        int k = 0;
++        for (auto &usr : ni->users)
++            k += o5x_arc_charged(ni, usr);
++        arcs += k;
++        if (k > 0)
++            ((ctx->getBelLocation(ni->driver.cell->bel).z & 0xF) == BEL_5LUT ? drv5 : drvff2)++;
++    }
++    pool<std::pair<int, int>> slices;
++    for (size_t ti = 0; ti < tile_status.size(); ti++) {
++        if (!tile_status[ti].lts)
++            continue;
++        const auto &lts = *tile_status[ti].lts;
++        for (int i = 0; i < 8; i++) {
++            const bool l6 = lts.cells[(i << 4) | BEL_6LUT] != nullptr;
++            const bool l5 = lts.cells[(i << 4) | BEL_5LUT] != nullptr;
++            lut5 += l5;
++            shared += l6 && l5;
++            ff2 += lts.cells[(i << 4) | BEL_FF2] != nullptr;
++        }
++        for (int z = 0; z < 128; z++)
++            if (lts.cells[z] != nullptr)
++                slices.insert(std::make_pair(int(ti), z >> 6));
++    }
++    log_info("o5-exit: design: %d slow-exit LUT arcs from %d 5LUT and %d x5FF drivers; %d LUTs on a 5LUT (%d sharing "
++             "a letter), %d x5FF; %d slices used\n",
++             arcs, drv5, drvff2, lut5, shared, ff2, int(slices.size()));
++}
++
++NEXTPNR_NAMESPACE_END
+diff --git a/himbaechel/uarch/xilinx/sa_refine.cc b/himbaechel/uarch/xilinx/sa_refine.cc
+index 8cb79aeb..f7d9f981 100755
+--- a/himbaechel/uarch/xilinx/sa_refine.cc
++++ b/himbaechel/uarch/xilinx/sa_refine.cc
+@@ -157,6 +157,14 @@ struct SARefine
+ 
+ 
+     delay_t arc_delay(BelId sb, IdString sp, BelId db, IdString dp) const
++    {
++        delay_t d = arc_delay_base(sb, sp, db, dp);
++        if (impl->o5x_charge && impl->o5x_slow_exit(sb, db, dp))
++            d += impl->o5x_ps;
++        return d;
++    }
++
++    delay_t arc_delay_base(BelId sb, IdString sp, BelId db, IdString dp) const
+     {
+         if (sb == BelId() || db == BelId())
+             return 0;
+diff --git a/himbaechel/uarch/xilinx/xilinx.cc b/himbaechel/uarch/xilinx/xilinx.cc
+index a9514c8a..0bce19b0 100644
+--- a/himbaechel/uarch/xilinx/xilinx.cc
++++ b/himbaechel/uarch/xilinx/xilinx.cc
+@@ -128,6 +128,12 @@ po::options_description XilinxImpl::getUArchOptions()
+                            "(default 0) off the secondary positions of a slice: a critical LUT shares no physical "
+                            "LUT with another cluster (RULES bit 0), is not on the 5LUT (bit 1), a critical flip-flop "
+                            "is not on the x5FF (bit 2); default 7, repair radius 6 tiles");
++    specific.add_options()("o5-exit", po::value<std::string>(),
++                           "MODE[,PS[,FRAC]]: a LUT input fed from a 5LUT (O5) or an x5FF leaves through the xMUX pin "
++                           "and costs PS more (default 190). report: the charge only in a final report; soft: charged "
++                           "in placement and routed timing; hard: soft, and the FRAC (default 0.3) most critical cells "
++                           "that drive a LUT input may not use the 5LUT / x5FF; strict: soft, and no cell that drives "
++                           "a LUT input uses the 5LUT / x5FF or shares its LUT with another cluster");
+     specific.add_options()("lane-x-o5carry-check",
+                            "placement validity: no flip-flop fed through the X pin of a slice position (or of the next "
+                            "position of the same carry) whose 6LUT and 5LUT both use 5 inputs with the 5LUT on the carry "
+@@ -1137,6 +1143,8 @@ void XilinxImpl::prePlace()
+         if (ci->bel != BelId())
+             notifyBelChange(ci->bel, ci);
+     }
++    o5x_parse();
++    o5x_marks();
+ }
+ 
+ 
+@@ -2452,6 +2460,7 @@ void XilinxImpl::postRoute()
+             }
+         }
+     }
++    o5x_report();
+     fixup_routing();
+     lut_inputs_fixed = true;
+     ctx->assignArchInfo();
+@@ -2879,6 +2888,14 @@ delay_t XilinxImpl::estimateDelay(WireId src, WireId dst) const
+ }
+ 
+ delay_t XilinxImpl::predictDelay(BelId src_bel, IdString src_pin, BelId dst_bel, IdString dst_pin) const
++{
++    delay_t d = predict_delay_base(src_bel, src_pin, dst_bel, dst_pin);
++    if (o5x_charge && !o5x_nested && o5x_slow_exit(src_bel, dst_bel, dst_pin))
++        d += o5x_ps;
++    return d;
++}
++
++delay_t XilinxImpl::predict_delay_base(BelId src_bel, IdString src_pin, BelId dst_bel, IdString dst_pin) const
+ {
+     bool both_bels_known = src_bel != BelId() && dst_bel != BelId();
+     if (!both_bels_known)
+diff --git a/himbaechel/uarch/xilinx/xilinx.h b/himbaechel/uarch/xilinx/xilinx.h
+index b9c3741d..5321d15f 100644
+--- a/himbaechel/uarch/xilinx/xilinx.h
++++ b/himbaechel/uarch/xilinx/xilinx.h
+@@ -326,6 +326,35 @@ struct XilinxImpl : HimbaechelAPI
+     void crit_bel_repair();
+     int crit_bel_violation(const LogicTileStatus &lts, int i) const;
+ 
++
++
++    enum
++    {
++        O5X_OFF = 0,
++        O5X_REPORT = 1,
++        O5X_SOFT = 2,
++        O5X_HARD = 3,
++        O5X_STRICT = 4
++    };
++    int o5x_mode = O5X_OFF;
++    delay_t o5x_ps = 190;
++    float o5x_frac = 0.3f;
++    bool o5x_charge = false;
++    std::vector<uint8_t> o5x_mark;
++    inline static thread_local bool o5x_nested = false;
++    int o5x_cbr_why[3] = {0, 0, 0};
++    bool o5x_marked(const CellInfo *c, uint8_t bit) const
++    {
++        return c != nullptr && size_t(c->flat_index) < o5x_mark.size() && (o5x_mark[c->flat_index] & bit);
++    }
++    bool o5x_slow_exit(BelId src_bel, BelId dst_bel, IdString dst_pin) const;
++    bool o5x_arc_charged(const NetInfo *ni, const PortRef &usr) const;
++    void o5x_parse();
++    void o5x_marks();
++    int o5x_violation(const LogicTileStatus &lts, int i) const;
++    void o5x_report();
++    delay_t predict_delay_base(BelId src_bel, IdString src_pin, BelId dst_bel, IdString dst_pin) const;
++
+     void fixup_placement();
+     void fixup_routing();
+     void fixup_hold();
+diff --git a/himbaechel/uarch/xilinx/xilinx_place.cc b/himbaechel/uarch/xilinx/xilinx_place.cc
+index e71fef39..54f748e8 100644
+--- a/himbaechel/uarch/xilinx/xilinx_place.cc
++++ b/himbaechel/uarch/xilinx/xilinx_place.cc
+@@ -163,6 +163,10 @@ bool XilinxImpl::xc7_logic_tile_valid(IdString tile_type, const LogicTileStatus
+         for (int i = 0; i < 8; i++)
+             if (crit_bel_violation(lts, i))
+                 return false;
++    if (!o5x_mark.empty())
++        for (int i = 0; i < 8; i++)
++            if (o5x_violation(lts, i))
++                return false;
+     // Per-position site-exit (OUTMUX) budget, run UNCONDITIONALLY.  Each
+     // letter position has exactly ONE selectable output pin ([A-D]MUX: O5,
+     // XOR = carry O, CY = carry CO, A5Q, ...) besides the dedicated O6 pin

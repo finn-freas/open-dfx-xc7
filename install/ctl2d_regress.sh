@@ -38,8 +38,17 @@ n=$(grep -c "^\[run\] yosys" "$WORK/a_new.log")
 c=$(grep -c "inputs changed since the last build" "$WORK/a_new.log")
 g=$(python3 -c "import json,sys; j=json.load(open(sys.argv[1])); print(int('ctl2d' in j or 'ctl2d' in j.get('options', {})))" \
     "$WORK/a/build/impl/ofx_defaults.json" 2>/dev/null || echo 1)
-result $([ "$n" = 0 ] && [ "$c" = 0 ] && [ "$g" = 0 ] && [ -f "$WORK/a/build/impl/blinky.fasm" ]; echo $?) \
-  "(a) key absent: OLD -> NEW rebuild in place: yosys runs $n, key changes $c, ctl2d in the plan $g"
+defs() { (cd "$1" && python3 -c "import json; from ofx import defaults; print(json.dumps(defaults.CONFIG['defaults'], sort_keys=True))"); }
+if [ "$(defs "$OLD")" = "$(defs "$NEW")" ]; then
+  result $([ "$n" = 0 ] && [ "$c" = 0 ] && [ "$g" = 0 ] && [ -f "$WORK/a/build/impl/blinky.fasm" ]; echo $?) \
+    "(a) key absent: OLD -> NEW rebuild in place: yosys runs $n, key changes $c, ctl2d in the plan $g"
+else
+  inrepo "$NEW" && build "$R" "$WORK/a" "$WORK/a_new2.log"
+  n2=$(grep -c "^\[run\] yosys" "$WORK/a_new2.log")
+  c2=$(grep -c "inputs changed since the last build" "$WORK/a_new2.log")
+  result $([ "$n2" = 0 ] && [ "$c2" = 0 ] && [ "$g" = 0 ] && [ -f "$WORK/a/build/impl/blinky.fasm" ]; echo $?) \
+    "(a) key absent: the defaults of OLD and NEW differ, OLD -> NEW key changes $c, yosys runs $n (not judged); NEW again: yosys runs $n2, key changes $c2, ctl2d in the plan $g"
+fi
 
 mkproj "$WORK/b0" "$D/blinky" blinky 10; mkproj "$WORK/b1" "$D/blinky" blinky 10 "ctl2d = true"
 build "$NEW" "$WORK/b0" "$WORK/b0.log"; build "$NEW" "$WORK/b1" "$WORK/b1.log"

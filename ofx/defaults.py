@@ -36,6 +36,11 @@ CONFIG = {
     "hold_strict_needle": b"hold-strict",
     "hold_fix_parts": r"^xc7a(35|50)t\w*-1$",
     "crit_reroute_args": ["--router2-opt", "critReroute=3"],
+    "o5_exit_arg": "o5-exit={mode}",
+    "o5_exit_patches": ("0069-xilinx-opt-in-o-o5-exit", "0071-xilinx-o5-exit-the-hard-strict-marks",
+                        "0072-timing-o5-exit-the-setup-only-charge", "0075-xilinx-o5-exit-strict-capacity-guard"),
+    "o5_exit_needle": b"o5-exit",
+    "o5_exit_guard_needle": b"o5-exit-guard",
     "static_max_cells": None,
     "defaults": {
         "hardblock_timing": True,
@@ -51,6 +56,7 @@ CONFIG = {
         "crit_replace": True,
         "crit_bel_repair": True,
         "crit_reroute": True,
+        "o5_exit": "strict",
         "synth_depth": "auto",
     },
     "all_off": {
@@ -68,13 +74,15 @@ CONFIG = {
         "crit_replace": False,
         "crit_bel_repair": False,
         "crit_reroute": False,
+        "o5_exit": "off",
     },
     "optin": ("hold_fix", "dsp_pipeline_cascade", "ctl2d", "hold_strict", "hold_fix_budget", "dsp_pipeline_deep_move",
               "reset_fold", "reset_fold_ce"),
     "dsp_pipeline_gate_needle": b"-pipeline-cascade",
     "dsp_pipeline_move_needle": b"-pipeline-deep-move",
     "choices": {"cell_timing": ("auto", "stub"), "placer": ("auto", "static", "heap"),
-                "synth_depth": ("auto", True, False, "timing"), "hold_fix": (True, False, "warn")},
+                "synth_depth": ("auto", True, False, "timing"), "hold_fix": (True, False, "warn"),
+                "o5_exit": ("off", "report", "soft", "hard", "strict")},
     "xadc_cell": "XADC",
     "synth_depth_dir": Path(__file__).resolve().parent / "synth_depth",
     "synth_depth_cmds": ["opt_expr -mux_undef -noclkinv", "read_verilog -icells -lib -specify +/xilinx/abc9_model.v",
@@ -409,6 +417,17 @@ def plan(proj, xdc, toolchain=None):
         if opts[k] and k not in (proj.build_opts or {}) and not all(nextpnr_has(npnr, n) for n in needles):
             opts[k] = False
             out["notes"].append(f"{k}: default off, {npnr} predates the option (rerun install/install.sh)")
+    if opts["o5_exit"] != "off":
+        has_opt = nextpnr_has(npnr, CONFIG["o5_exit_needle"])
+        if "o5_exit" not in (proj.build_opts or {}):
+            lack = [p for p in CONFIG["o5_exit_patches"] if not any(h.startswith(p) for h in install_patches(tc))]
+            if not has_opt or lack or not nextpnr_has(npnr, CONFIG["o5_exit_guard_needle"]):
+                opts["o5_exit"] = "off"
+                out["notes"].append(f"o5_exit: default off, {npnr} predates -o o5-exit=strict with its capacity "
+                                    f"guard (nextpnr patches 0069, 0071, 0072 and 0075; rerun install/install.sh)")
+        elif not has_opt:
+            raise DefaultsError(f"[build] o5_exit = {opts['o5_exit']!r} needs a nextpnr with -o o5-exit ({npnr} "
+                                f"predates it; rerun install/install.sh), or set o5_exit = \"off\"")
     if "hold_fix" not in (proj.build_opts or {}):
         if not re.match(CONFIG["hold_fix_parts"], proj.part):
             out["notes"].append(f"hold_fix: default off on {proj.part} (the hold model is measured for xc7a35t-1 / "
@@ -442,6 +461,11 @@ def plan(proj, xdc, toolchain=None):
                    if re.match(CONFIG["cal_parts"], proj.part) else
                    f"tuned for xc7a35t-1 / xc7a50t-1 only (calibrated chipdb), not {proj.part}")
             out["notes"].append(f"placer_tuning: off, {why}")
+    if not opts["placer_tuning"]:
+        if (proj.build_opts or {}).get("o5_exit", "off") != "off":
+            out["notes"].append("o5_exit: not applied, it is passed with placer_tuning only (static placer on a "
+                                "calibrated part)")
+        opts["o5_exit"] = "off"
     if not opts["dsp_init"] and not opts["dsp_pipeline"]:
         out["notes"].append(CONFIG["stock_dsp_warning"].format(
             why="dsp_init = false" if "dsp_init" in (proj.build_opts or {}) else
@@ -542,7 +566,18 @@ def tuning_args(opts):
             args += CONFIG["crit_bel_repair_args"]
     if opts.get("crit_reroute"):
         args += CONFIG["crit_reroute_args"]
+    if opts.get("o5_exit", "off") not in ("off", False, None):
+        args += ["-o", CONFIG["o5_exit_arg"].format(mode=opts["o5_exit"])]
     return args
+
+
+def install_patches(tc):
+    """The nextpnr patch file names the install's BUILD-INFO lists (empty without one)."""
+    info = Path(tc) / CONFIG["build_info"]
+    try:
+        return json.loads(info.read_text()).get("nextpnr-patches", "").split() if info.exists() else []
+    except (OSError, ValueError):
+        return []
 
 
 def needs_netlist(p):
@@ -622,7 +657,9 @@ def dfx_ignored(proj):
             ["note: the default hold fix (warnings only) is not applied to ofx dfx builds"] if "hold_fix" not in b else
             []) + \
         ([CONFIG["dfx_dsp_pipeline_note"]] if b.get("dsp_pipeline") is True else []) + \
-        (["WARNING: [build] ctl2d = true is NOT applied to ofx dfx builds (ofx build only)"] if b.get("ctl2d") else [])
+        (["WARNING: [build] ctl2d = true is NOT applied to ofx dfx builds (ofx build only)"] if b.get("ctl2d") else []) + \
+        ([f"note: [build] o5_exit = {b['o5_exit']!r} is not applied to ofx dfx builds (ofx build only)"]
+         if b.get("o5_exit", "off") != "off" else [])
 
 
 def dfx_release(proj, toolchain=None):
@@ -656,7 +693,8 @@ def dfx_release(proj, toolchain=None):
     crr_old = not nextpnr_has(npnr, CONFIG["default_nextpnr_options"]["crit_reroute"])
     if opts["crit_reroute"] and "crit_reroute" not in (proj.build_opts or {}) and crr_old:
         opts["crit_reroute"] = False
-    args = CONFIG["dfx_release_args"] + ["--placer", "static"] + nextpnr_args(dict(opts, hold_fix=False)) + tuning_args(opts)
+    args = CONFIG["dfx_release_args"] + ["--placer", "static"] + nextpnr_args(dict(opts, hold_fix=False)) + \
+        tuning_args(dict(opts, o5_exit="off"))
     return {"nextpnr": str(npnr), "contain_routing": True, "args": args}, str(tuned), None
 
 
