@@ -1,28 +1,3 @@
-"""ofx ip gt: attribute calculator and wrapper generator for one GTPE2_CHANNEL + GTPE2_COMMON (Artix-7 GTP).
-
-From the line rate, the reference clock and the datapath choices (8b/10b in the GT or raw code groups, TX / RX
-buffer or buffer bypass, comma alignment, clock correction) it derives the attributes that follow from the public
-user guide (UG482 v1.9) and writes a Verilog wrapper with the clock buffers and the reset / phase-alignment
-sequencers, plus an XDC. Rules and where they come from:
-
-  PLL dividers     f_PLL = f_ref * N1 * N2 / M, line rate = 2 * f_PLL / D (equations 2-1, 2-2); N1 = PLLx_FBDIV_45 in
-                   {4, 5}, N2 = PLLx_FBDIV in 1..5, M = PLLx_REFCLK_DIV in {1, 2}, D = TX/RXOUT_DIV in {1, 2, 4, 8}
-                   (table 2-7); f_PLL within 1.6 .. 3.3 GHz. Among exact solutions: N1 = 5 for a 20-bit internal
-                   datapath and 4 for a 16-bit one where possible, then the smallest M, then the smallest D.
-  data widths      TX/RX_DATA_WIDTH 20 for 8b/10b or raw 10-bit code groups, 16 for raw bytes (table 3-1).
-  CDR              RXCDR_CFG from tables 4-13 (scrambled / PRBS), 4-14 (SSC) and 4-15 (8b/10b) by RXOUT_DIV and the
-                   reference clock tolerance.
-  buffers          TXBUF_EN / TX_XCLK_SEL (TXOUT with the buffer, TXUSR without), RXBUF_EN / RX_XCLK_SEL (RXREC /
-                   RXUSR), TXSYNC_OVRD 1 and the RXSYNC_* single-lane auto settings for bypass ("TX Buffer Bypass",
-                   "RX Buffer Bypass"); the matching TXOUTCLKSEL / RXOUTCLKSEL port values.
-  comma            K28.5 in both disparities: ALIGN_*COMMA_* (RX byte and word alignment), DEC_*COMMA_DETECT.
-  clock correction CLK_COR_SEQ_* from the ordered set given (e.g. K28.5,D16.2 = /I2/).
-  CLK25 dividers   ceil(f_ref / 25 MHz): the usual GT convention; UG482 does not state the rule.
-
-Not derivable from public text, left at the UNISIM default unless given: the analog and equalisation attributes
-(PMA_RSV*, RXLPM_*, RX_BIAS_CFG, RX_CM_*, TX drive / emphasis, PLLx_CFG, ES_*, RXPI_*, TXPI_*, CFOK_*, ...), and
-CLK_COR_MIN_LAT / CLK_COR_MAX_LAT, which UG482 says the wizard chooses (they are inputs here).
-"""
 import math
 import re
 
@@ -55,7 +30,6 @@ class GtError(Exception):
 
 
 def symbol(s):
-    """K28.5 / D16.2 -> the 10-bit CLK_COR_SEQ / comparison value {0, K, byte}"""
     m = re.fullmatch(r"([KD])(\d+)\.(\d)", s.strip().upper())
     if not m:
         raise GtError(f"bad code-group name {s!r} (expected K28.5, D16.2, ...)")
@@ -90,7 +64,6 @@ def pll(line_rate, refclk, internal):
 
 def solve(line_rate, refclk, encoding="8b10b", tx_buffer=True, rx_buffer=True, comma="K28.5", clk_cor=None,
           cc_min_lat=None, cc_max_lat=None, ppm=200, ssc=False, pll_index=0, cdr=True):
-    """line_rate in Gb/s, refclk in MHz; encoding 8b10b | raw20 (10-bit code groups) | raw16 (bytes)"""
     if encoding not in ("8b10b", "raw20", "raw16"):
         raise GtError(f"encoding {encoding!r}: 8b10b, raw20 or raw16")
     internal = 16 if encoding == "raw16" else 20
@@ -323,7 +296,6 @@ def xdc(res):
 
 
 def instance_params(text, prim):
-    """parameters of the first instance of prim in a Verilog source, as written"""
     m = re.search(prim + r"\s*#\s*\((.*?)\n\s*\)\s*\w+\s*\(", text, re.S)
     if not m:
         return {}

@@ -1,7 +1,4 @@
 #!/usr/bin/env python3
-"""Summarise the Vivado references of flow/xdc5_tools/vivado_ref.sh (build/xdc5ref/<design>/paths.txt): per design
-the clocks, and per (kind, launch clock@edge, capture clock@edge, exception) the requirement(s), path count, worst
-slack and one start / end pin. usage: vivado_summary.py [design...]"""
 import re
 import sys
 from collections import defaultdict

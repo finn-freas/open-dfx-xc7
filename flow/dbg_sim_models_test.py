@@ -109,7 +109,6 @@ def tb(name, ins, outs, cycles):
 
 
 def run_sim(tag, top, files, own, lib, out, plus=()):
-    """iverilog + vvp; returns (stdout of vvp or the compile error, {result name: (compared, mismatches)})."""
     vvp = out / f"{tag}.vvp"
     r = subprocess.run([str(debug.CONFIG["iverilog"]), "-g2012", "-o", str(vvp), "-s", top] + [str(f) for f in files]
                        + [str(f) for f in own] + ["-l", str(lib)], capture_output=True, text=True)
@@ -121,9 +120,6 @@ def run_sim(tag, top, files, own, lib, out, plus=()):
 
 
 def run_all(mems, own, lib, out, netdir, cycles, first_fail=False, report=None):
-    """The direct reference check (all its instances), then every memory. Returns [(name, mismatches)] of the
-    failed ones (mismatches -1: no result, e.g. a compile error); with first_fail the memories stop at the first
-    one with mismatches. report(name, ok, text, stdout) is called per result."""
     failed = []
     text, res = run_sim("ref", "tb_ref", [CONFIG["ref"]], own, lib, out, [f"+cycles={cycles}"])
     if not res:

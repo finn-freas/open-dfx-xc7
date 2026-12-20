@@ -1,0 +1,303 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Finn Freas <215077526+finn-freas@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 19:31:55 -0500
+Subject: [PATCH] router2: --router2-opt upSearch=1 (opt-in): the arc search of
+ upstream 55126b25
+
+Port of the search part of upstream YosysHQ/nextpnr 55126b25 "router2: Bunch of improvements"
+(#1956): visits are compared and stored by cost (not by base delay) and only the cheapest visit
+of a wire is expanded; the search keeps the cheapest of several meeting points and stops at
+iter * (1.5 + crit); existing routing is seeded with the cost of the route up to it; the togo
+estimate is no longer divided by the net's use of the wire; in every single-thread do_route()
+call (fewer than 200 nets) crit_weight is normalised by the largest weight of the arcs being
+routed, and reset to 1 when the call returns. That includes the rounds of --router2-opt tdNeg:
+td_negotiate() re-routes its nets through do_route(), and each iteration of a round with fewer
+than 200 nets runs single-threaded (rounds start at 100-300 nets and fall to a handful), so
+tdNeg's critical arcs get the normalised (larger) congestion weight too. Upstream skips the
+normalisation in its timing-driven rip-up iterations, the analogue of tdNeg; here it is kept
+(the measured gain includes it). pinRoute, smoothing and critReroute call route_net() directly
+and keep a weight of 1; the hold-fix re-routes run a whole router2 pass and normalise like the
+main loop. The timing-driven ripup parts of #1956 are not ported (our flow does not use
+router/tmg_ripup). Our own searches (critReroute, own-branch, pinRoute) are not changed.
+Absent: old search, unchanged.
+---
+ common/route/router2.cc | 120 ++++++++++++++++++++++++++++++++++------
+ common/route/router2.h  |   5 ++
+ 2 files changed, 108 insertions(+), 17 deletions(-)
+
+diff --git a/common/route/router2.cc b/common/route/router2.cc
+index 37e5e46..898af8e 100644
+--- a/common/route/router2.cc
++++ b/common/route/router2.cc
+@@ -567,7 +567,7 @@ struct Router2
+         DeterministicRNG rng;
+ 
+         // Used to add existing routing to the heap
+-        pool<WireId> in_wire_by_loc;
++        dict<WireId, float> in_wire_by_loc;
+         dict<std::pair<int, int>, pool<WireId>> wire_by_loc;
+     };
+ 
+@@ -827,6 +827,11 @@ struct Router2
+     {
+         auto &nd = nets.at(net->udata);
+         auto &wd = flat_wires[wire];
++        if (cfg.up_search) {
++
++            delay_t est_delay = ctx->estimateDelay(bwd ? src_sink : wd.w, bwd ? wd.w : src_sink);
++            return ctx->getDelayNS(est_delay) + cfg.ipin_cost_adder;
++        }
+         int source_uses = 0;
+         if (nd.wires.count(wd.w)) {
+             source_uses = nd.wires.at(wd.w).second;
+@@ -1294,9 +1299,31 @@ struct Router2
+         WireId cursor = ad.sink_wire;
+         if (!nd.wires.count(cursor))
+             return;
++        if (cfg.up_search) {
++
++            std::vector<std::pair<WireId, PipId>> routed_path;
++            while (cursor != nd.src_wire) {
++                auto &entry = nd.wires.at(cursor);
++                routed_path.emplace_back(cursor, entry.first);
++                cursor = ctx->getPipSrcWire(entry.first);
++            }
++            std::reverse(routed_path.begin(), routed_path.end());
++            float cost = 0;
++            for (auto &route_entry : routed_path) {
++                cost += score_wire_for_arc(net, i, phys_pin, route_entry.first, route_entry.second, 0.5f);
++                if (!t.in_wire_by_loc.count(route_entry.first)) {
++                    t.in_wire_by_loc[route_entry.first] = cost;
++                    for (auto dh : ctx->getPipsDownhill(route_entry.first)) {
++                        Loc dh_loc = ctx->getPipLocation(dh);
++                        t.wire_by_loc[std::make_pair(dh_loc.x, dh_loc.y)].insert(route_entry.first);
++                    }
++                }
++            }
++            return;
++        }
+         while (cursor != nd.src_wire) {
+             if (!t.in_wire_by_loc.count(cursor)) {
+-                t.in_wire_by_loc.insert(cursor);
++                t.in_wire_by_loc[cursor] = 0.f;
+                 for (auto dh : ctx->getPipsDownhill(cursor)) {
+                     Loc dh_loc = ctx->getPipLocation(dh);
+                     t.wire_by_loc[std::make_pair(dh_loc.x, dh_loc.y)].insert(cursor);
+@@ -1379,6 +1406,9 @@ struct Router2
+         // Calculate a timing weight based on criticality
+         float crit = get_arc_crit(net, i);
+         float crit_weight = std::max<float>(0.05f, (1.0f - std::pow(crit, 2)));
++
++        if (cfg.up_search)
++            crit_weight = std::min(crit_weight / max_crit_weight, 1.f);
+         ROUTE_LOG_DBG("     crit=%.3f crit_weight=%.3f\n", crit, crit_weight);
+         // Check if arc was already done _in this iteration_
+         if (t.processed_sinks.count(dst_wire))
+@@ -1412,18 +1442,20 @@ struct Router2
+             ROUTE_LOG_DBG("src_wire = %s -> dst_wire = %s\n", ctx->nameOfWire(src_wire), ctx->nameOfWire(dst_wire));
+ 
+             // Add 'forward' direction startpoints to queue
+-            auto seed_queue_fwd = [&](WireId wire) {
++            auto seed_queue_fwd = [&](WireId wire, float seed_cost) {
+                 WireScore base_score;
+                 base_score.delay = 0;
+                 base_score.cost = 0;
+                 if (ad.td_rip && cfg.td_neg_seed && wire != fwd_root) {
+                     base_score.delay = td_tree_delay_ns(nd, wire);
+                     base_score.cost = base_score.delay;
++                } else if (cfg.up_search) {
++                    base_score.cost = seed_cost;
+                 }
+                 int wire_idx = wire_to_idx.at(wire);
+                 base_score.togo_cost = get_togo_cost(net, i, wire_idx, bwd_root, false, crit_weight);
+                 t.fwd_queue.push(QueuedWire(wire_idx, base_score));
+-                set_visited_fwd(t, wire_idx, PipId(), base_score.delay);
++                set_visited_fwd(t, wire_idx, PipId(), cfg.up_search ? base_score.cost : base_score.delay);
+             };
+             auto &dst_data = flat_wires.at(bwd_root_idx);
+             // Look for nearby existing routing
+@@ -1442,7 +1474,13 @@ struct Router2
+                                                         route_starts_at_part_pin ? ad.part_pin : WireId()))
+                             continue;
+                         ROUTE_LOG_DBG("   seeding with %s\n", ctx->nameOfWire(wire));
+-                        seed_queue_fwd(wire);
++                        float seed_cost = 0.f;
++                        if (cfg.up_search) {
++                            auto fc = t.in_wire_by_loc.find(wire);
++                            if (fc != t.in_wire_by_loc.end())
++                                seed_cost = fc->second;
++                        }
++                        seed_queue_fwd(wire, seed_cost);
+                     }
+                 }
+ 
+@@ -1451,7 +1489,7 @@ struct Router2
+             if (!const_mode) {
+                 if (mode == 1) {
+                     // Seed forwards with the source wire, if less than 8 existing wires added
+-                    seed_queue_fwd(fwd_root);
++                    seed_queue_fwd(fwd_root, 0.f);
+                 } else {
+                     set_visited_fwd(t, fwd_root_idx, PipId(), 0.0);
+                 }
+@@ -1487,12 +1525,25 @@ struct Router2
+                     auto curr = t.fwd_queue.top();
+                     t.fwd_queue.pop();
+                     ++explored;
++                    auto &curr_data = flat_wires.at(curr.wire);
+                     if (was_visited_bwd(curr.wire, std::numeric_limits<float>::max())) {
+-                        // Meet in the middle; done
+-                        midpoint_wire = curr.wire;
+-                        break;
++                        if (!cfg.up_search) {
++
++                            midpoint_wire = curr.wire;
++                            break;
++                        }
++
++                        float curr_cost = curr_data.cost_fwd + curr_data.cost_bwd;
++                        if (midpoint_wire == -1 || curr_cost < best_midpoint_cost) {
++                            midpoint_wire = curr.wire;
++                            best_midpoint_cost = curr_cost;
++                            toexplore = std::min(toexplore, int(iter * (1.5 + crit)));
++                        }
++                        continue;
+                     }
+-                    auto &curr_data = flat_wires.at(curr.wire);
++
++                    const bool expand_fwd = !cfg.up_search || curr.score.cost <= curr_data.cost_fwd;
++                    if (expand_fwd)
+                     for (PipId dh : ctx->getPipsDownhill(curr_data.w)) {
+                         // Skip pips outside of box in bounding-box mode
+                         if (is_bb && !hit_test_pip(nd.bb, ctx->getPipLocation(dh)))
+@@ -1506,7 +1557,7 @@ struct Router2
+                         next_score.cost = curr.score.cost + score_wire_for_arc(net, i, phys_pin, next, dh, crit_weight);
+                         next_score.togo_cost =
+                                 cfg.estimate_weight * get_togo_cost(net, i, next_idx, bwd_root, false, crit_weight);
+-                        if (was_visited_fwd(next_idx, next_score.delay)) {
++                        if (was_visited_fwd(next_idx, cfg.up_search ? next_score.cost : next_score.delay)) {
+                             // Don't expand the same node twice.
+                             continue;
+                         }
+@@ -1534,7 +1585,7 @@ struct Router2
+                         }
+                         if (!thread_test_wire(t, nwd))
+                             continue; // thread safety issue
+-                        set_visited_fwd(t, next_idx, dh, next_score.delay);
++                        set_visited_fwd(t, next_idx, dh, cfg.up_search ? next_score.cost : next_score.delay);
+                         t.fwd_queue.push(QueuedWire(next_idx, next_score, t.rng.rng()));
+                     }
+                 }
+@@ -1560,9 +1611,18 @@ struct Router2
+                         }
+                     } else {
+                         if (was_visited_fwd(curr.wire, std::numeric_limits<float>::max())) {
+-                            // Meet in the middle; done
+-                            midpoint_wire = curr.wire;
+-                            break;
++                            if (!cfg.up_search) {
++
++                                midpoint_wire = curr.wire;
++                                break;
++                            }
++                            float curr_cost = curr_data.cost_fwd + curr_data.cost_bwd;
++                            if (midpoint_wire == -1 || curr_cost < best_midpoint_cost) {
++                                midpoint_wire = curr.wire;
++                                best_midpoint_cost = curr_cost;
++                                toexplore = std::min(toexplore, int(iter * (1.5 + crit)));
++                            }
++                            continue;
+                         }
+                     }
+                     // Don't allow the same wire to be bound to the same net with a different driving pip
+@@ -1571,6 +1631,8 @@ struct Router2
+                     if (fnd_wire != nd.wires.end())
+                         bound_pip = fnd_wire->second.first;
+ 
++                    const bool expand_bwd = !cfg.up_search || curr.score.cost <= curr_data.cost_bwd;
++                    if (expand_bwd)
+                     for (PipId uh : ctx->getPipsUphill(curr_data.w)) {
+                         if (bound_pip != PipId() && bound_pip != uh)
+                             continue;
+@@ -1587,7 +1649,7 @@ struct Router2
+                                                        ? 0
+                                                        : cfg.estimate_weight * get_togo_cost(net, i, next_idx, fwd_root,
+                                                                                              true, crit_weight);
+-                        if (was_visited_bwd(next_idx, next_score.delay)) {
++                        if (was_visited_bwd(next_idx, cfg.up_search ? next_score.cost : next_score.delay)) {
+                             // Don't expand the same node twice.
+                             continue;
+                         }
+@@ -1610,7 +1672,7 @@ struct Router2
+                         }
+                         if (!thread_test_wire(t, nwd))
+                             continue; // thread safety issue
+-                        set_visited_bwd(t, next_idx, uh, next_score.delay);
++                        set_visited_bwd(t, next_idx, uh, cfg.up_search ? next_score.cost : next_score.delay);
+                         t.bwd_queue.push(QueuedWire(next_idx, next_score, t.rng.rng()));
+                     }
+                 }
+@@ -2244,16 +2306,39 @@ struct Router2
+         }
+     }
+ 
++
++    float max_crit_weight = 1;
++
+     void do_route()
+     {
++        max_crit_weight = 1;
+         // Don't multithread if fewer than 200 nets (heuristic)
+         if (route_queue.size() < 200) {
+             ThreadContext st;
+             st.rng.rngseed(ctx->rng64());
+             st.bb = BoundingBox(0, 0, std::numeric_limits<int>::max(), std::numeric_limits<int>::max());
++            if (cfg.up_search) {
++
++
++                max_crit_weight = 0.05f;
++                for (size_t j = 0; j < route_queue.size(); j++) {
++                    auto &nd = nets[route_queue[j]];
++                    NetInfo *net = nets_by_udata[route_queue[j]];
++                    for (auto usr : net->users.enumerate()) {
++                        auto &ad = nd.arcs.at(usr.index.idx());
++                        for (size_t k = 0; k < ad.size(); k++) {
++                            if (!check_arc_routing(net, usr.index, k) || arc_failed_slack(net, usr.index)) {
++                                auto cw = std::max<float>(0.05f, (1.0f - std::pow(get_arc_crit(net, usr.index), 2)));
++                                max_crit_weight = std::max(max_crit_weight, cw);
++                            }
++                        }
++                    }
++                }
++            }
+             for (size_t j = 0; j < route_queue.size(); j++) {
+                 route_net(st, nets_by_udata[route_queue[j]], false);
+             }
++            max_crit_weight = 1;
+             return;
+         }
+         const int Nq = 4, Nv = 2, Nh = 2;
+@@ -5816,6 +5901,7 @@ Router2Cfg::Router2Cfg(Context *ctx)
+         curr_cong_mult = ctx->setting<float>("router2/currCongWeightMult", 2.0f);
+         estimate_weight = ctx->setting<float>("router2/estimateWeight", 1.25f);
+     }
++    up_search = ctx->setting<bool>("router2/upSearch", false);
+     {
+         // Order the route queue by worst absolute slack instead of by
+         // criticality.  See the comment at the sort site.
+diff --git a/common/route/router2.h b/common/route/router2.h
+index f55999b..80d75c4 100644
+--- a/common/route/router2.h
++++ b/common/route/router2.h
+@@ -81,6 +81,11 @@ struct Router2Cfg
+     // Order the route queue by worst absolute slack rather than by criticality.
+     bool slack_order;
+ 
++
++
++
++    bool up_search = false;
++
+     // Bound on bounding-box growth for congested nets; 0 = unbounded (the
+     // historical behaviour).
+     int bb_expand_max;

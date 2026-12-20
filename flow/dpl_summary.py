@@ -1,8 +1,3 @@
-"""One row per Vivado dump of the dpl study: Vivado's timer (WNS, Fmax, Fmax without the ICAP endpoint) and the
-packing metrics of flow/dpl_metrics.py.
-
-  dpl_summary.py NAME...      (names under the dpl_xtime dump root; globs allowed)
-"""
 import fnmatch
 import json
 import os

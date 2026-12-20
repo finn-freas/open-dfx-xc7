@@ -126,6 +126,37 @@ build x_hold_ratio new $BIN && {
   has   "x_hold_ratio: -setup 2 without -hold 1 warns" "set_multicycle_path 2 -setup \(on line 11\) has no -hold 1 on the same paths"
 }
 
+build x_gen_reg new $BIN && {
+  has   "x_gen_reg: div_reg/Q (a BUFG behind it), -source a port" "create_generated_clock: clock 'cdiv' of 20\.000 ns on net .* from clock 'clk' \(on line 12\)"
+  has   "x_gen_reg: bus bit cnt_reg[3]/Q, -source a register's C pin" "create_generated_clock: clock 'ccnt' of 160\.000 ns on net .* \(on line 13\)"
+  has   "x_gen_reg: hierarchical u0/cnt_reg[3]/Q, -multiply_by 2 -divide_by 32, -source a buffer pin" "create_generated_clock: clock 'cu0' of 160\.000 ns on net .* \(on line 14\)"
+  has   "x_gen_reg: sclk_reg/Q of an output reg (an OBUF behind it), -source a net" "create_generated_clock: clock 'csclk' of 20\.000 ns on net .* \(on line 15\)"
+  has   "x_gen_reg: get_cells sclk_reg" "set_false_path \(line 16\): 16 -from cell\(s\), 0 -through pin\(s\), 1 -to cell\(s\)"
+  has_final "x_gen_reg: the div domain is timed at 20 ns" "Max frequency for clock +'div': .* at 50\.00 MHz"
+  has_final "x_gen_reg: the cnt[3] domain at 160 ns" "Max frequency for clock +'cnt\[3\]': .* at 6\.25 MHz"
+  has_final "x_gen_reg: the u0.cnt[3] domain at 160 ns" "Max frequency for clock +'u0\.cnt\[3\]': .* at 6\.25 MHz"
+  has_final "x_gen_reg: clk_g -> div is timed against the 10 ns edge pair" "Max delay for posedge clk_g +-> posedge div +: .* at requirement 10\.00 ns"
+  hasnt "x_gen_reg: get_clocks cdiv -> ccnt (generated clocks by -name) removes the div -> cnt[3] paths" "Max delay for posedge div +-> posedge cnt\[3\]"
+  hasnt "x_gen_reg: nothing unmatched, no clock left at the default" "matched nothing|match(es)? no|no [a-z]+ matched|none of this design|has no timing constraint|NOT created"
+}
+build x_xdc_nomatch new $BIN && {
+  has   "x_xdc_nomatch: generated clock target" "create_generated_clock: target \[get_pins dvi_reg/Q\] matched nothing, so the clock is NOT created \(on line 12\)"
+  has   "x_xdc_nomatch: generated clock source" "create_generated_clock: the source \[get_ports clck\] matched nothing, so the clock is NOT created \(on line 13\)"
+  has   "x_xdc_nomatch: create_clock port" "create_clock: target \[get_ports nosuch_port\] matched nothing.*\(on line 14\)"
+  has   "x_xdc_nomatch: set_property port, in the closing summary" "XDC: set_property on 1 port target\(s\) that match no port of this design.*\[get_ports nosuch_port2\] \(line 15\)"
+  has   "x_xdc_nomatch: get_cells, one name" "set_false_path \(line 16\): -from \[get_cells nosuch_reg\] matches no cell"
+  has   "x_xdc_nomatch: get_cells, one name of two" "XDC: get_cells: no cells matched 'nosuch2_reg'; the command takes the others only \(on line 17\)"
+  has   "x_xdc_nomatch: get_pins" "set_max_delay \(line 18\): -from \[get_pins nosuch_reg/C\] matches no cell"
+  has   "x_xdc_nomatch: get_nets in -through" "set_multicycle_path 2 \(line 19\): -through \[get_nets nosuch_net\] matches no pin"
+  has   "x_xdc_nomatch: get_clocks in set_false_path" "clock 'nosuch_clk' \(on line 20\) is none of this design's clocks"
+  has   "x_xdc_nomatch: get_clocks in set_clock_groups" "clock 'nosuch_clk2' \(on line 21\) is none of this design's clocks"
+  has   "x_xdc_nomatch: set_property cell" "set_property: \[get_cells nosuch3_reg\] matches no cell.*\(on line 22\)"
+  has   "x_xdc_nomatch: set_input_delay port" "set_input_delay: the ports match no port.*\(on line 23\)"
+  has   "x_xdc_nomatch: set_property net" "set_property: \[get_nets nosuch_net2\] matches no net.*\(on line 24\)"
+  has   "x_xdc_nomatch: get_ports, one name of two" "XDC: get_ports: no ports matched 'nosuch_in2'.*\(on line 25\)"
+  hasnt "x_xdc_nomatch: -quiet silences the per-name warning" "nosuch4_reg"
+}
+
 variant x_gen_div late "create_generated_clock" \
   "create_generated_clock -name clk_div -source [get_pins div_reg/C] -divide_by 2 [get_pins div_reg/Q]" && {
   has   "x_gen_div, source behind the clock buffer: the generated clock is made after the derived clocks" "create_generated_clock: clock 'clk_div' of 20\.000 ns on net 'div', from clock 'clk'"

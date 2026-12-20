@@ -1,0 +1,278 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Finn Freas <215077526+finn-freas@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 03:04:26 -0500
+Subject: [PATCH] xilinx hold model: opt-in -o hold-noclock (a clock net no
+ clock reaches times no hold check, as Vivado no_clock)
+
+A clock net no clock reaches: no clock constraint on it or on any net of
+its combinational fan-in, which ends only at register outputs and
+constants, with no clock buffer, pad or MMCM / PLL on the way (a latch
+gate decoded from flip-flop outputs, a register-divided clock without a
+buffer or a generated clock). Anything else counts as clocked. The
+classification is remembered per net name.
+
+With -o hold-model -o hold-noclock:
+- crossing_declared(): a crossing whose launch or capture clock net no
+  clock reaches is not timed; that startpoint is skipped, like a
+  crossing declared asynchronous, and the rest of the endpoint's cone
+  is modelled as before.
+- adjust(): a capture register on such a net, or a timer launch on one
+  (launch clock other than the capture clock), is exempt from the hold
+  check.
+- crossing report: such endpoints are listed in a "not timed (no clock
+  reaches ...)" group with a count line, not in the "not modelled"
+  warning; each such capture clock net is named in a warning with the
+  number of register inputs it clocks (they get no hold check, their
+  startpoints on that net included).
+- find_derived_clock_crossings() also uses crossing_declared(), so such
+  a pair is dropped from the setup NOT SIGNED OFF list when both nets
+  share a fabric source.
+
+Latch transparency (D to Q while the gate is open) is not checked, as
+in Vivado. Without the option nothing changes.
+---
+ himbaechel/uarch/xilinx/hold_model.cc | 115 ++++++++++++++++++++++++--
+ himbaechel/uarch/xilinx/xilinx.cc     |   4 +
+ 2 files changed, 110 insertions(+), 9 deletions(-)
+
+diff --git a/himbaechel/uarch/xilinx/hold_model.cc b/himbaechel/uarch/xilinx/hold_model.cc
+index 6284b86..4dd831a 100644
+--- a/himbaechel/uarch/xilinx/hold_model.cc
++++ b/himbaechel/uarch/xilinx/hold_model.cc
+@@ -263,13 +263,70 @@ ClockPath clock_path(const Context *ctx, const NetInfo *net)
+     return cp;
+ }
+ 
++
++
++
++
++
++bool no_clock_walk(const Context *ctx, const NetInfo *net)
++{
++    if (net == nullptr)
++        return false;
++    std::vector<const NetInfo *> todo{net};
++    std::set<const NetInfo *> seen{net};
++    while (!todo.empty()) {
++        const NetInfo *n = todo.back();
++        todo.pop_back();
++        if (n->clkconstr != nullptr)
++            return false;
++        if (n->constant_value == id_GND || n->constant_value == id_VCC)
++            continue;
++        const CellInfo *d = n->driver.cell;
++        if (d == nullptr || clock_element(ctx, d) != "fabric")
++            return false;
++        int k = 0;
++        const TimingPortClass cls = ctx->getPortTimingClass(d, n->driver.port, k);
++        if (cls == TMG_REGISTER_OUTPUT)
++            continue;
++        if (cls != TMG_COMB_OUTPUT)
++            return false;
++        for (auto &p : d->ports) {
++            if (p.second.type != PORT_IN || p.second.net == nullptr)
++                continue;
++            DelayQuad dq;
++            if (!ctx->getCellDelay(d, p.first, n->driver.port, dq))
++                continue;
++            if (seen.insert(p.second.net).second) {
++                if (seen.size() > 20000)
++                    return false;
++                todo.push_back(p.second.net);
++            }
++        }
++    }
++    return true;
++}
++
++
++
++bool no_clock_net(const Context *ctx, const NetInfo *net, dict<IdString, bool> *memo = nullptr)
++{
++    if (net == nullptr || memo == nullptr)
++        return no_clock_walk(ctx, net);
++    auto it = memo->find(net->name);
++    if (it != memo->end())
++        return it->second;
++    const bool r = no_clock_walk(ctx, net);
++    memo->emplace(net->name, r);
++    return r;
++}
++
+ 
+ 
+ 
+ 
+ 
+ bool crossing_declared(const Context *ctx, const NetInfo *lclk, const NetInfo *cclk, const CellInfo *cap,
+-                       std::string &why)
++                       std::string &why, dict<IdString, bool> *nc_memo = nullptr)
+ {
+     const IdString id_fp_to = ctx->id("NEXTPNR_FALSE_PATH_TO"), id_async_reg = ctx->id("ASYNC_REG");
+     const ClockConstraint *lc = lclk->clkconstr.get(), *cc = cclk->clkconstr.get();
+@@ -307,6 +364,11 @@ bool crossing_declared(const Context *ctx, const NetInfo *lclk, const NetInfo *c
+             return true;
+         }
+     }
++    if (ctx->args.options.count("hold-noclock") &&
++        (no_clock_net(ctx, lclk, nc_memo) || no_clock_net(ctx, cclk, nc_memo))) {
++        why = "no clock reaches the launch or capture clock net (-o hold-noclock; Vivado: no_clock, not timed)";
++        return true;
++    }
+     return false;
+ }
+ 
+@@ -682,8 +744,10 @@ void XilinxImpl::install_hold_model(const std::string &file)
+         }
+         return memo.emplace(key, std::move(cone)).first->second;
+     };
++    const bool noclock = c->args.options.count("hold-noclock") != 0;
++    auto nc_memo = std::make_shared<dict<IdString, bool>>();
+     hold_model_hook.adjust = [c, shared, region, die_measured, unmodelled, walk, rows, flagged, modelled, exempt,
+-                              skipped, xclk_of](
++                              skipped, xclk_of, noclock, nc_memo](
+                                      const CellInfo *launch, const CellInfo *capture, IdString port,
+                                      delay_t arrival, int n_logic) -> delay_t {
+         if (capture->bel == BelId())
+@@ -701,6 +765,16 @@ void XilinxImpl::install_hold_model(const std::string &file)
+         if (launch == nullptr)
+             return unmodelled("a path from an input port or a clockless startpoint");
+         const NetInfo *cclk = clock_net(c, capture);
++        if (noclock) {
++
++
++
++            const NetInfo *tclk = clock_net(c, launch);
++            if (no_clock_net(c, cclk, nc_memo.get()) || (tclk != cclk && no_clock_net(c, tclk, nc_memo.get()))) {
++                exempt->insert(std::make_pair(capture->name, port));
++                return -hold_unmodelled;
++            }
++        }
+         const CellInfo *drv = cclk != nullptr ? cclk->driver.cell : nullptr;
+         const bool cap_bufg = drv != nullptr && drv->type.str(c).rfind("BUFG", 0) == 0;
+ 
+@@ -929,7 +1003,7 @@ void XilinxImpl::install_hold_model(const std::string &file)
+ 
+ 
+                 std::string why;
+-                if (lclk != nullptr && crossing_declared(c, lclk, cclk, capture, why)) {
++                if (lclk != nullptr && crossing_declared(c, lclk, cclk, capture, why, nc_memo.get())) {
+                     skipped->insert(std::make_pair(capture->name, port));
+                     continue;
+                 }
+@@ -961,7 +1035,7 @@ void XilinxImpl::install_hold_model(const std::string &file)
+ 
+             const NetInfo *tclk = clock_net(c, launch);
+             std::string twhy;
+-            if (tclk != cclk && tclk != nullptr && crossing_declared(c, tclk, cclk, capture, twhy)) {
++            if (tclk != cclk && tclk != nullptr && crossing_declared(c, tclk, cclk, capture, twhy, nc_memo.get())) {
+ 
+ 
+             } else if (tclk != cclk) {
+@@ -1091,14 +1165,20 @@ void XilinxImpl::check_clock_crossings()
+         std::string example;
+     };
+     std::map<std::string, Group> groups;
+-    int n_diff = 0, n_same = 0, n_diff_untimed = 0, n_same_untimed = 0, n_modelled = 0, n_async = 0;
++    int n_diff = 0, n_same = 0, n_diff_untimed = 0, n_same_untimed = 0, n_modelled = 0, n_async = 0, n_noclock = 0;
++
++
++
++    const bool noclock_opt = ctx->args.options.count("hold-noclock") != 0;
++    dict<IdString, bool> nc_memo;
++    std::map<std::string, int> noclock_caps;
+ 
+ 
+ 
+ 
+ 
+     auto declared = [&](const NetInfo *lclk, const NetInfo *cclk, const CellInfo *cap, std::string &why) {
+-        return crossing_declared(ctx, lclk, cclk, cap, why);
++        return crossing_declared(ctx, lclk, cclk, cap, why, &nc_memo);
+     };
+     for (auto &ci : ctx->cells) {
+         const CellInfo *cell = ci.second.get();
+@@ -1112,6 +1192,8 @@ void XilinxImpl::check_clock_crossings()
+             if (cclk == nullptr)
+                 continue;
+             const ClockPath &cpath = path_of(cclk);
++            if (noclock_opt && no_clock_net(ctx, cclk, &nc_memo))
++                noclock_caps[cclk->name.str(ctx)]++;
+ 
+ 
+             const NetInfo *other = nullptr, *async_other = nullptr;
+@@ -1137,11 +1219,16 @@ void XilinxImpl::check_clock_crossings()
+             if (other == nullptr && async_other != nullptr) {
+ 
+                 const ClockPath &apath = path_of(async_other);
+-                Group &g = groups["declared asynchronous (" + async_why + "): " + apath.buf + " -> " + cpath.buf];
++                const bool nc = async_why.rfind("no clock", 0) == 0;
++                Group &g = groups[std::string(nc ? "not timed (" : "declared asynchronous (") + async_why +
++                                  "): " + apath.buf + " -> " + cpath.buf];
+                 g.endpoints++;
+                 if (g.example.empty())
+                     g.example = async_other->name.str(ctx) + " -> " + cell->name.str(ctx) + "/" + p.first.str(ctx);
+-                n_async++;
++                if (nc)
++                    n_noclock++;
++                else
++                    n_async++;
+                 continue;
+             }
+             if (other == nullptr)
+@@ -1177,6 +1264,11 @@ void XilinxImpl::check_clock_crossings()
+             }
+         }
+     }
++    for (auto &e : noclock_caps)
++        log_warning("hold-model: -o hold-noclock: no clock reaches clock net '%s' (its fan-in ends at register "
++                    "outputs and constants): its %d register input(s) get no hold check, startpoints on that net "
++                    "included (Vivado: no_clock)\n",
++                    e.first.c_str(), e.second);
+     if (groups.empty()) {
+         log_info("hold-model: no register is captured on another clock net than one of its startpoints\n");
+         return;
+@@ -1198,6 +1290,10 @@ void XilinxImpl::check_clock_crossings()
+         log_info("hold-model: %d endpoint(s) between clocks the design declares asynchronous: not checked, as "
+                  "declared\n",
+                  n_async);
++    if (n_noclock > 0)
++        log_info("hold-model: -o hold-noclock: %d endpoint(s) whose other clock net no clock reaches (a register or "
++                 "latch clocked from logic: Vivado's no_clock): not timed\n",
++                 n_noclock);
+ 
+ 
+     const bool fail_mode = ctx->args.options.count("hold-fix") &&
+@@ -1235,6 +1331,7 @@ void XilinxImpl::find_derived_clock_crossings()
+     derived_crossings.clear();
+     buffer_crossings.clear();
+     crossing_kinds.clear();
++    dict<IdString, bool> nc_memo;
+     {
+ 
+ 
+@@ -1298,7 +1395,7 @@ void XilinxImpl::find_derived_clock_crossings()
+                 if (lpath.source == nullptr || lpath.source != cpath.source)
+                     continue;
+                 std::string why;
+-                if (crossing_declared(ctx, lclk, cclk, cell, why))
++                if (crossing_declared(ctx, lclk, cclk, cell, why, &nc_memo))
+                     continue;
+                 timing_unsigned_clock_pairs.insert(std::make_pair(lclk->name, cclk->name));
+                 crossing_kinds[std::make_pair(lclk->name, cclk->name)] = lpath.path + " -> " + cpath.path;
+diff --git a/himbaechel/uarch/xilinx/xilinx.cc b/himbaechel/uarch/xilinx/xilinx.cc
+index ee4f6e9..6cc7af4 100644
+--- a/himbaechel/uarch/xilinx/xilinx.cc
++++ b/himbaechel/uarch/xilinx/xilinx.cc
+@@ -219,6 +219,10 @@ po::options_description XilinxImpl::getUArchOptions()
+                            "with -o hold-fix: avoid a buffer net that could reach its sink only through a block RAM "
+                            "address cascade; such a buffer also takes the RAM address pins the net feeds through that "
+                            "cascade (up to 16), else the arc takes the ordinary buffer");
++    specific.add_options()("hold-noclock",
++                           "with -o hold-model: a clock net that no clock reaches (its combinational fan-in ends at "
++                           "register outputs and constants only, e.g. a latch gate decoded from flip-flops; Vivado's "
++                           "no_clock) times no hold check: paths from or to its registers are listed as not timed");
+     specific.add_options()("hold-shared-pin",
+                            "with -o hold-model -o hold-fix: sinks of one net that end on one physical pin (the write "
+                            "address pins of the LUT-RAMs of one slice) take one detour per pass, sized for the largest "

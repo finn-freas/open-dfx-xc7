@@ -41,10 +41,6 @@ CARRY_SPLIT = re.compile(r"\$split\$muxcy\d+\$PACKED_CARRY4\$$")
 
 
 def placement(routed, netlist_cells=None):
-    """nextpnr placement as (cell, BEL) rows for Vivado's place_cell. A CARRY4 loses nextpnr's packing suffix
-    ($split$muxcy<N>$PACKED_CARRY4$, any N; flow/qor_suite.py placement_rows); when nextpnr split one netlist CARRY4
-    over two sites, the part holding bit 0 (muxcy0) is kept and Vivado places the rest. With netlist_cells, cells
-    absent from the synthesized netlist (nextpnr-only feed-through LUTs, duplicates) are skipped too."""
     j = json.loads(Path(routed).read_text())
     m = j["modules"][next(iter(j["modules"]))]
     rows, skipped, seen = [], 0, {}

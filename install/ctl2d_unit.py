@@ -1,7 +1,3 @@
-"""ctl2d selection unit cases on hand-made netlists (no bench netlist has such flip-flops): a flip-flop whose enable
-comes late through a LUT chain is selected for the CE fold; the same flip-flop with async_reg (on the cell or on its
-Q wire), keep, dont_touch or IOB is not; an FDCE with the same late enable is not selected for the CE fold.
-Exit 0 when every case holds.   python3 install/ctl2d_unit.py [REPO]"""
 import json
 import sys
 import tempfile
@@ -13,7 +9,6 @@ from ofx import ctl2d
 
 
 def netlist(ff_type="FDRE", cell_attr=None, wire_attr=None):
-    """input port a (bit 2) -> 6 LUT1 in a chain -> CE of one flip-flop (Q = wire sync_q, bit 20); D from the port"""
     cells, bit = {}, 2
     for i in range(6):
         cells[f"lut{i}"] = {"type": "LUT1", "parameters": {"INIT": "10"}, "attributes": {},

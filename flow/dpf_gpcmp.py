@@ -1,7 +1,3 @@
-"""Compare two global placements of one nextpnr GP problem (flow/dpf_bridge.py import format, placer grid units)
-on the nets of the gp-dump: HPWL unweighted and with nextpnr's x weight 2, plus footprint (sd_x, sd_y).
-usage: python3 flow/dpf_gpcmp.py DUMP NAME=POSFILE...
-"""
 import statistics
 import sys
 

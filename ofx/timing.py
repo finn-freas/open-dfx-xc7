@@ -18,7 +18,8 @@ CONFIG = {
         ("generated_clocks", re.compile(r"create_generated_clock")),
         ("no_clock", re.compile(r"has no timing constraint and will be timed at the default")),
         ("ignored_constraints", re.compile(r"NOT applied|NOT created|NOT supported|isn't supported|ignoring|"
-                                           r"matches no|matched no|matched nothing|is not timed|none of this design")),
+                                           r"match(es)? no|matched no|no \w+ matched|matched nothing|is not timed|"
+                                           r"none of this design")),
     ),
     "loops_re": re.compile(r"Found (\d+) combinational loops"),
     "pad_types": ("PAD",),
@@ -192,7 +193,6 @@ def pad_cells(d):
 
 
 def endpoint_name(e, pads, nl=None):
-    """Port name for a pad endpoint, else Vivado's cell/pin name when the netlist is known, else nextpnr's."""
     return pads.get(e["cell"]) or (nl.vpin(e["cell"], e["port"]) if nl is not None else pin(e))
 
 
@@ -276,7 +276,6 @@ def xdc_clock_groups(d):
 
 
 def partial_io_delays(d):
-    """Ports with only -max or only -min set_input/output_delay (Vivado partial_input/output_delay)."""
     lines, _ = xdc_lines(d)
     ports, _ = ports_of(d)
     seen = {"input": defaultdict(set), "output": defaultdict(set)}
@@ -315,7 +314,6 @@ def log_warnings(text):
 
 
 class Netlist:
-    """Routed nextpnr JSON: original cell types and pins, nets by bit, drivers and sinks."""
 
     def __init__(self, mod):
         self.cells = mod.get("cells", {})
@@ -347,8 +345,6 @@ class Netlist:
         return self.cells.get(cell, {}).get("attributes", {}).get(f"X_ORIG_PORT_{port}", port)
 
     def vcell(self, cell):
-        """Vivado's name of a cell: nextpnr splits RAM32M/RAM64M into DPR<k>_<j> LUT cells; Vivado keeps the macro
-        and names the parts RAM<A-D>[_D1] after the LUT (5LUT: RAMx, 6LUT: RAMx_D1)."""
         c = self.cells.get(cell, {})
         a = c.get("attributes", {})
         m = re.match(r"^(.*)/DPR\d+_\d+$", cell)
@@ -394,7 +390,6 @@ def netlist(d):
 
 
 def clock_map(d, rep):
-    """Clock name per net bit and the clock table (name -> period, high, offset, master, source, derived)."""
     nl = netlist(str(d))
     if nl is None:
         return None, {}
@@ -472,7 +467,6 @@ def clock_map(d, rep):
 
 
 def pulse_width(d, rep):
-    """Vivado-style pulse width checks (min/max period, low/high pulse) for every clock pin with a table entry."""
     nl = netlist(str(d))
     by_bit, clocks = clock_map(d, rep)
     if nl is None:
@@ -593,7 +587,6 @@ def check_timing(d, rep, eps, names):
 
 
 def unsigned_pairs(d):
-    """The clock pairs (launch -> capture) whose setup or hold slack line says NOT SIGNED OFF, once each."""
     out = []
     for u in reports.crossings(d)[2]:
         pair = u.split(": NOT SIGNED OFF", 1)[0].split(" ", 1)[1]
@@ -619,7 +612,6 @@ def async_pins(d):
 
 
 def is_async_check(nl, e):
-    """Vivado puts recovery/removal checks (FDCE CLR, FDPE PRE) in the path group **async_default**."""
     return nl is not None and CONFIG["async_pins"].get(nl.otype(e["cell"])) == nl.oport(e["cell"], e["port"])
 
 
@@ -643,7 +635,6 @@ def untimed_sequential(d, rep, eps):
 
 
 def vivado_exception(x):
-    """Vivado's name for a nextpnr exception string such as 'set_max_delay -datapath_only (line 13)'."""
     for rx, name in CONFIG["exception_names"]:
         if re.search(rx, x or ""):
             return name
@@ -651,7 +642,6 @@ def vivado_exception(x):
 
 
 def live_ports(d):
-    """Top ports Vivado's check_timing looks at: inputs whose buffer drives logic, outputs not driven by a constant."""
     nl = netlist(str(d))
     if nl is None:
         return None
@@ -675,7 +665,6 @@ def live_ports(d):
 
 
 def cdc_class(d, e):
-    """Vivado report_cdc-like class of one asynchronous crossing endpoint."""
     nl = netlist(str(d))
     if nl is None:
         return "Unknown"
@@ -896,7 +885,6 @@ def clock_tree_rows(clocks, masters_used):
 
 
 def interaction(d, rep, eps, names):
-    """report_clock_interaction-like rows: one per launch/capture clock pair seen at an endpoint."""
     groups = xdc_clock_groups(d)
     _, clocks = clock_map(d, rep)
     pairs = defaultdict(list)

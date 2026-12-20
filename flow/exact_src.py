@@ -1,21 +1,3 @@
-"""Exact placement import for Vivado: a nextpnr run of flow/place_bench.py / flow/dpl_bench.py exported with
-flow/xroute.py (nextpnr-made cells kept in the netlist, LUTRAM macros placed sub-cell by sub-cell, LUT pin locks),
-routes left to Vivado. vivado/build_rte.tcl runs it in its "fixed" mode with an empty routes.txt, so Vivado places
-nothing itself except what place_cell refuses (place_log.txt). Compare with the qor_xtime.placement() "placed" mode,
-which imposes only cells of the yosys netlist.
-
-  exact_src.py DESIGN VARIANT SEED [--period 5] [--run]   ->  designs/exact/<design>_p<ns>_<variant>_s<seed>_exact
-then: RTE_OUT=.../build/exact RTE_ROUTE_DUMP=0 SRC=... flow/rte_dump_vivado.sh --run NAME
-
-Import mode, written into the source as flags that
-vivado/build_rte.tcl reads; --mode, else EXACT_MODE in the environment, else xr:
-  xr   (default) xf + the LUT-RAM macros of macros_lr.txt + verify_all.txt (= flow/exact_lr.py): xf.flag, lr.flag
-  xf   place-order fix only (= flow/exact_xf.sh): xf.flag
-  old  the exact import before 2026-11-11 (no flag); only for re-measuring against old-mode results
-A source that exists already is not rewritten; its mode is printed. Never pair results of different modes
-(flow/exact_mode.py guards the tables).
-  --name NAME   source name instead of the default; --from DIR   the nextpnr run dir (default: the place_bench one)
-"""
 import argparse
 import json
 import os

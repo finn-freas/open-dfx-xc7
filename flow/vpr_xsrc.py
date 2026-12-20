@@ -1,8 +1,3 @@
-"""Vivado "placed"-mode source (vivado/build_xtime.tcl, flow/vpr_vivado.sh) straight from VPR's placement, without
-nextpnr: VPR's bel for every yosys-netlist cell it placed (import_vpr.txt from flow/vpr_import.py, CARRY4 under its
-netlist name), Vivado places the rest (distributed RAM, I/O, BUFG, DSP48E1, ICAPE2) and routes. Same netlist.edf
-and constraints as flow/place_bench.py's xprep of the base run, so it compares with the base's placed-mode numbers.
-usage: vpr_xsrc.py DESIGN SEED [--tag hi]"""
 import argparse
 import json
 import sys

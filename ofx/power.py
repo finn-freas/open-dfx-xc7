@@ -123,7 +123,6 @@ ACT = {
 
 
 def _lut_eval(init, ins):
-    """ins: list of (p, d) for I0..I(k-1). Returns (p_out, d_out) of the LUT function INIT."""
     k = len(ins)
     n = 1 << k
     p_out = 0.0
@@ -158,7 +157,6 @@ def _xor(a, b):
 
 
 def activity(net):
-    """returns {bit: (p, d)} for every net bit of the netlist"""
     const = {}
     for b, ds in net.drivers.items():
         for c, _, _ in ds:
@@ -339,7 +337,6 @@ def features(netlist_path, xdc_paths):
     act = activity(net) if CONFIG["vectorless"] else {}
 
     def rate(b):
-        """toggles per microsecond (MHz) of a net bit: transition density x the frequency of its clock domain"""
         f = data_f(b)
         if not CONFIG["vectorless"]:
             return a * f

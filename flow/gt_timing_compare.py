@@ -43,7 +43,6 @@ def parse_sdf(path):
 
 
 def longest(net, arcs, clkq, setup, starts):
-    """worst datapath from the given launch pins to every setup endpoint"""
     succ = collections.defaultdict(list)
     for pin, sinks in net.items():
         for sink, d in sinks:

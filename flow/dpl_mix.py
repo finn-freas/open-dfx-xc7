@@ -1,15 +1,3 @@
-"""Mixed placements for Vivado's timer: one placement's slice packing at the other placement's global positions.
-
-  dpl_mix.py --free rv_soc_p5_free --ours rv_soc_p5_dp0_s1_placed [--out-prefix rv_soc_p5_dp0_s1]
-Reads both Vivado dumps (vivado/dpl_dump.tcl: cells.txt, and sites.txt of the dump root) and writes two sources for
-flow/dpl_vivado.sh into build/qor/dpl/xsrc:
-  <prefix>_mix_vpack_nglob : Vivado's slices (which cells share a slice, on which bels), each moved to the mean
-                             position its cells have in our placement, legalised to the nearest free slice;
-  <prefix>_mix_npack_vglob : our slices at Vivado's positions.
-Carry chains move as one column piece. Block RAMs and DSPs keep the global source's sites. I/O and clock buffers are
-left to Vivado. A third source, <prefix>_mix_vpack_vglob, runs Vivado's own slices through the same legaliser at
-their own positions (a check that the legaliser changes nothing when nothing overlaps).
-"""
 import argparse
 import json
 import os

@@ -1,7 +1,3 @@
-"""Routed worst paths (Vivado timer, exact import of our placement) classified against our netlist JSON.
-
-  python3 build/syn3/routed.py RUN_DIR NETLIST.json [-n 50]
-"""
 import argparse
 import re
 import statistics

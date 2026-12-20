@@ -1,0 +1,278 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Finn Freas <215077526+finn-freas@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 10:42:30 -0500
+Subject: [PATCH] xilinx XDC: Vivado register names through a buffer synthesis
+ inserted; report every query that matches nothing
+
+A flip-flop whose Q net has no user name because yosys moved the name to
+the output of a buffer it inserted behind the register (clkbufmap BUFG
+when the register clocks other cells, iopadmap OBUF for an output reg)
+now also answers to the Vivado name made from that output
+(div_reg, cnt_reg[3], u0/cnt_reg[3], sclk_reg). Before,
+create_generated_clock ... [get_pins div_reg/Q] matched nothing on such a
+register and the divided clock was timed at the --freq default.
+
+Queries: in a query of several patterns, a pattern that matches nothing
+is warned (once per line and pattern; -quiet silences it, as in Vivado);
+set_property on [get_nets]/[get_pins] that match nothing warns; the
+set_property [get_ports] targets that match no port (board pins, or a
+misspelt port) are named in one warning at the end instead of only under
+--verbose; a create_generated_clock -source that matches nothing says so.
+---
+ himbaechel/uarch/xilinx/xdc.cc | 139 +++++++++++++++++++++++++++------
+ 1 file changed, 116 insertions(+), 23 deletions(-)
+
+diff --git a/himbaechel/uarch/xilinx/xdc.cc b/himbaechel/uarch/xilinx/xdc.cc
+index 83b1335..2c5651d 100644
+--- a/himbaechel/uarch/xilinx/xdc.cc
++++ b/himbaechel/uarch/xilinx/xdc.cc
+@@ -100,6 +100,8 @@ void XilinxImpl::parse_xdc(const std::string &filename)
+     int lineno = 0;
+     unsigned num_errors = 0;
+     int missing_targets = 0;
++
++    std::vector<std::string> missing_ports;
+ 
+     auto isempty = [](const std::string &str) {
+         return std::all_of(str.begin(), str.end(), [](char c) { return std::isspace(c); });
+@@ -401,6 +403,31 @@ void XilinxImpl::parse_xdc(const std::string &filename)
+                 if (is_a_user_name && regs.insert(vivado_reg_name(s)).second)
+                     cell_names.emplace_back(vivado_reg_name(s), ci);
+             }
++            if (!regs.empty())
++                continue;
++
++
++
++
++
++            for (auto &usr : q->users) {
++                const CellInfo *buf = usr.cell;
++                const bool is_an_inserted_buffer = buf != nullptr && usr.port == id_I &&
++                                                   buf->name.str(ctx).front() == '$' &&
++                                                   buf->type.in(id_BUFG, id_BUFH, id_BUFHCE, id_OBUF, id_OBUFT);
++                const NetInfo *out = is_an_inserted_buffer ? buf->getPort(id_O) : nullptr;
++                if (out == nullptr)
++                    continue;
++                std::vector<IdString> out_names =
++                        net_names.count(out->name) ? net_names.at(out->name) : std::vector<IdString>{};
++                out_names.push_back(out->name);
++                for (IdString n : out_names) {
++                    const std::string &s = n.str(ctx);
++                    const bool is_a_user_name = !s.empty() && s.front() != '$';
++                    if (is_a_user_name && regs.insert(vivado_reg_name(s)).second)
++                        cell_names.emplace_back(vivado_reg_name(s), ci);
++                }
++            }
+         }
+     };
+ 
+@@ -473,7 +500,7 @@ void XilinxImpl::parse_xdc(const std::string &filename)
+         std::vector<std::pair<std::string, std::string>> attr_or;
+ 
+         std::string of;
+-        bool hier = false, include_generated = false, supported = true;
++        bool hier = false, include_generated = false, supported = true, quiet = false;
+     };
+     auto parse_query = [&](const std::string &sel, const char *what) {
+         XdcQuery q;
+@@ -499,8 +526,10 @@ void XilinxImpl::parse_xdc(const std::string &filename)
+                 q.hier = true;
+                 continue;
+             }
+-            if (w == "-quiet")
++            if (w == "-quiet") {
++                q.quiet = true;
+                 continue;
++            }
+             if (w == "-include_generated_clocks") {
+                 q.include_generated = true;
+                 continue;
+@@ -607,6 +636,19 @@ void XilinxImpl::parse_xdc(const std::string &filename)
+         }
+         return false;
+     };
++
++
++
++
++    pool<std::string> no_match_warned;
++    auto warn_no_match = [&](const XdcQuery &q, const std::string &pattern, const char *objects) {
++        const bool has_other_patterns = q.names.size() + q.filters.size() > 1;
++        if (q.quiet || !has_other_patterns)
++            return;
++        if (no_match_warned.insert(stringf("%d %s %s", lineno, q.kind.c_str(), pattern.c_str())).second)
++            log_warning("XDC: %s: no %s matched '%s'; the command takes the others only (on line %d)\n",
++                        q.kind.c_str(), objects, pattern.c_str(), lineno);
++    };
+     auto query_cells = [&](const XdcQuery &q) {
+         if (!q.attr_or.empty()) {
+             std::vector<CellInfo *> named, cells;
+@@ -628,10 +670,18 @@ void XilinxImpl::parse_xdc(const std::string &filename)
+             return cells;
+         }
+         std::vector<CellInfo *> named, filtered, cells;
+-        for (const std::string &name : q.names)
++        for (const std::string &name : q.names) {
++            const size_t before = named.size();
+             match_cells(name, false, q.hier, named);
+-        for (const auto &f : q.filters)
++            if (named.size() == before)
++                warn_no_match(q, name, "cells");
++        }
++        for (const auto &f : q.filters) {
++            const size_t before = filtered.size();
+             match_cells(f.first, f.second, q.hier, filtered);
++            if (filtered.size() == before)
++                warn_no_match(q, f.first, "cells");
++        }
+         if (!q.names.empty() && !q.filters.empty()) {
+             pool<IdString> passes_filter;
+             for (CellInfo *cell : filtered)
+@@ -654,17 +704,24 @@ void XilinxImpl::parse_xdc(const std::string &filename)
+             patterns.emplace_back(name, false);
+         for (const auto &pat : patterns) {
+             const bool is_glob = !pat.second && pat.first.find_first_of("*?") != std::string::npos;
++            bool hit = false;
+             if (!is_glob) {
+                 IdString id = ctx->id(pat.first);
+                 if (!ctx->ports.count(id) && !debus_zero(pat.first).empty())
+                     id = ctx->id(debus_zero(pat.first));
+-                if (ctx->ports.count(id) && seen.insert(id).second)
++                hit = ctx->ports.count(id) > 0;
++                if (hit && seen.insert(id).second)
+                     found.push_back(id);
+-                continue;
++            } else {
++                for (auto &port : ctx->ports)
++                    if (glob_match(port.first.str(ctx), pat.first)) {
++                        hit = true;
++                        if (seen.insert(port.first).second)
++                            found.push_back(port.first);
++                    }
+             }
+-            for (auto &port : ctx->ports)
+-                if (glob_match(port.first.str(ctx), pat.first) && seen.insert(port.first).second)
+-                    found.push_back(port.first);
++            if (!hit)
++                warn_no_match(q, pat.first, "ports");
+         }
+         return found;
+     };
+@@ -690,16 +747,19 @@ void XilinxImpl::parse_xdc(const std::string &filename)
+         for (const std::string &name : q.names)
+             patterns.emplace_back(name, false);
+         for (const auto &pat : patterns) {
++            const size_t before = pins.size();
+             size_t slash = pat.first.rfind('/');
+-            if (slash == std::string::npos)
+-                continue;
+-            std::string pin = pat.first.substr(slash + 1);
+-            std::vector<CellInfo *> cells;
+-            match_cells(pat.first.substr(0, slash), pat.second, q.hier, cells);
+-            for (CellInfo *ci : cells)
+-                for (auto &port : ci->ports)
+-                    if (pat.second ? port.first.str(ctx) == pin : glob_match(port.first.str(ctx), pin))
+-                        pins.emplace_back(ci, port.first);
++            if (slash != std::string::npos) {
++                std::string pin = pat.first.substr(slash + 1);
++                std::vector<CellInfo *> cells;
++                match_cells(pat.first.substr(0, slash), pat.second, q.hier, cells);
++                for (CellInfo *ci : cells)
++                    for (auto &port : ci->ports)
++                        if (pat.second ? port.first.str(ctx) == pin : glob_match(port.first.str(ctx), pin))
++                            pins.emplace_back(ci, port.first);
++            }
++            if (pins.size() == before)
++                warn_no_match(q, pat.first, "pins");
+         }
+         return pins;
+     };
+@@ -722,17 +782,23 @@ void XilinxImpl::parse_xdc(const std::string &filename)
+                 std::string dotted = name;
+                 std::replace(dotted.begin(), dotted.end(), '/', '.');
+                 const bool is_glob = name.find_first_of("*?") != std::string::npos;
++                bool hit = false;
+                 if (!is_glob) {
+                     for (const std::string &n : {name, dotted, debus_zero(name)})
+                         if (!n.empty() && ctx->getNetByAlias(ctx->id(n)) != nullptr) {
+                             add(ctx->getNetByAlias(ctx->id(n)));
++                            hit = true;
+                             break;
+                         }
+-                    continue;
++                } else {
++                    for (auto &alias : ctx->net_aliases)
++                        if (glob_match(alias.first.str(ctx), name) || glob_match(alias.first.str(ctx), dotted)) {
++                            add(ctx->nets.at(alias.second).get());
++                            hit = true;
++                        }
+                 }
+-                for (auto &alias : ctx->net_aliases)
+-                    if (glob_match(alias.first.str(ctx), name) || glob_match(alias.first.str(ctx), dotted))
+-                        add(ctx->nets.at(alias.second).get());
++                if (!hit)
++                    warn_no_match(q, name, "nets");
+             }
+         }
+         return nets;
+@@ -1048,6 +1114,8 @@ void XilinxImpl::parse_xdc(const std::string &filename)
+ 
+ 
+                         missing_targets++;
++                        if (!q.quiet)
++                            missing_ports.push_back(stringf("%s (line %d)", target.c_str(), lineno));
+                         if (ctx->verbose)
+                             log_info("get_ports: no port %s (on line %d) - this target is ignored\n", target.c_str(),
+                                      lineno);
+@@ -1060,10 +1128,17 @@ void XilinxImpl::parse_xdc(const std::string &filename)
+                     dest.insert(dest.end(), cells.begin(), cells.end());
+                 } else if (q.kind == "get_nets") {
+                     std::vector<NetInfo *> nets = query_nets(q);
++                    if (nets.empty() && !q.quiet)
++                        log_warning("set_property: %s matches no net, so it is NOT applied (on line %d)\n",
++                                    target.c_str(), lineno);
+                     dest_nets.insert(dest_nets.end(), nets.begin(), nets.end());
+                     unapplied_targets += int(nets.size());
+                 } else if (q.kind == "get_pins") {
+-                    unapplied_targets += int(query_pins(q).size());
++                    const int pins = int(query_pins(q).size());
++                    if (pins == 0 && !q.quiet)
++                        log_warning("set_property: %s matches no pin, so it is NOT applied (on line %d)\n",
++                                    target.c_str(), lineno);
++                    unapplied_targets += pins;
+                 } else {
+                     log_warning("set_property: %s is NOT applied to %s (on line %d)\n", arguments.at(1).c_str(),
+                                 q.kind.c_str(), lineno);
+@@ -1347,6 +1422,12 @@ void XilinxImpl::parse_xdc(const std::string &filename)
+                 }
+                 goto nextline;
+             }
++            if (master == nullptr && sources.empty() && source_query.supported) {
++                log_warning("create_generated_clock: the source %s matched nothing, so the clock is NOT created (on "
++                            "line %d)\n",
++                            source.c_str(), lineno);
++                goto nextline;
++            }
+             if (master == nullptr) {
+                 log_warning("create_generated_clock: the source %s is not one net with a clock (create_clock comes "
+                             "first), so the clock is NOT created (on line %d)\n",
+@@ -2052,6 +2133,18 @@ void XilinxImpl::parse_xdc(const std::string &filename)
+             if (ctx->cells.count(n))
+                 ctx->cells.at(n)->attrs[ctx->id("NEXTPNR_MCP_HOLD_UNSIGNED")] = std::string("from");
+     }
++
++
++    if (!missing_ports.empty()) {
++        std::string listed;
++        for (size_t k = 0; k < missing_ports.size() && k < 8; k++)
++            listed += (k ? ", " : "") + missing_ports.at(k);
++        if (missing_ports.size() > 8)
++            listed += stringf(" and %d more", int(missing_ports.size() - 8));
++        log_warning("XDC: set_property on %d port target(s) that match no port of this design, NOT applied (pins the "
++                    "design does not use, or misspelt ports): %s\n",
++                    int(missing_ports.size()), listed.c_str());
++    }
+     bool report_missing_targets = missing_targets > 0 && ctx->verbose;
+     if (report_missing_targets)
+         log_info("%d XDC constraint target(s) reference ports or nets that are not in this design and were "

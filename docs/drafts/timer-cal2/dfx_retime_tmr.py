@@ -1,6 +1,3 @@
-"""Timer agent (scratch): re-time DFX configuration builds of the release stack on their own placement and routing with
-the tmr binary and a chosen chipdb, through flow/dfx_retime.py's replay.
-usage: dfx_retime_tmr.py OUT CHIPDB.bin BUILD_DIR..."""
 import json, sys
 from pathlib import Path
 

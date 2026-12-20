@@ -330,17 +330,15 @@ endmodule""", "designs/xdc/x_neg_dsp without its keep attributes (IS_CLK_INVERTE
 
 
 def synth_script(dsp, plugins):
-    """(options, defaults.auto_scripts: the scripts `ofx build` chooses between)"""
     opts = dict(defaults.CONFIG["defaults"], dsp_pipeline=dsp)
     return opts, defaults.auto_scripts(opts, Path("/dev/null"), plugins)
 
 
 def synth_key(src, auto, plugins):
-    """what a netlist in an --out directory was made from: yosys, the scripts (and the timing gate), the source and the
-    sha256 of every plugin file (a netlist of other plugin bytes at the same path is synthesized again)"""
     plug = sorted(p for p in Path(plugins).glob("*.so"))
     return hashlib.sha256(json.dumps({"yosys": str(YOSYS), "script": auto["synth"], "fallback": auto["synth_fallback"],
                                       "timing": auto.get("synth_timing"), "gate": auto.get("synth_gate"),
+                                      "select": auto.get("synth_select"),
                                       "src": hashlib.sha256(Path(src).read_bytes()).hexdigest(),
                                       "plugins": {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in plug}},
                                      sort_keys=True).encode()).hexdigest()
@@ -409,7 +407,6 @@ def pipeline_log(out):
 
 
 def configured_init(src, dst):
-    """netlist as configured: a flip-flop with INIT x starts at its primitive's default (nextpnr fasm.cc)"""
     t = Path(src).read_text()
 
     def fix(m):
@@ -425,9 +422,6 @@ def ports(js, top):
 
 
 def testbench(top, plist, cycles, seed):
-    """inputs change 2 ns after each rising edge of clk (period 10 ns, rising at 5 + 10k); clk2 (if any) has a 13 ns
-    period starting at 1.7 ns, so no edge of clk2 meets an edge of clk, an input change or a sample. Every output is
-    printed 0.5 ns before every clock edge (both edges of clk, rising edge of clk2)."""
     rnd = random.Random(seed)
     ins = [(n, w) for n, d, w in plist if d == "input" and n not in ("clk", "clk2")]
     outs = [(n, w) for n, d, w in plist if d == "output"]
@@ -476,8 +470,6 @@ def testbench(top, plist, cycles, seed):
 
 
 def expected_samples(plist, cycles):
-    """samples testbench() prints until $finish at 7 + 10 * cycles ns: the power-up one, one 4.5 ns after each of the
-    2 * cycles edges of clk, and with clk2 one 6 ns after each of its rising edges (1.7 + 13 n ns)"""
     n = 1 + 2 * cycles
     if any(p[0] == "clk2" for p in plist):
         n += (100 * cycles - 7) // 130 + 1
@@ -499,7 +491,6 @@ def simulate(tb, dut, simlib, out, tag):
 
 
 def cmp_traces(ref, got, ref_x_ok):
-    """(number of samples, first mismatch or None); with ref_x_ok, ref bits that are x are not compared"""
     if ref is None or got is None:
         return 0, "no trace"
     if not ref or not got:
@@ -516,8 +507,6 @@ def cmp_traces(ref, got, ref_x_ok):
 
 
 def lower_mul(il):
-    """the DSP48E1 model's $mul (and the rest of its word-level cells) to gates: the AIGER writer has no $mul.
-    Written next to the prepared side under the same module name; eq.check_seq finds the side's hw.json by stem."""
     il = Path(il)
     if "$mul" not in il.read_text(errors="replace"):
         return il
@@ -534,7 +523,6 @@ def lower_mul(il):
 
 
 def seq_check(out, off_js, on_js):
-    """strict power-up equivalence off vs on with DSP48E1 modelled (cells_sim.v), eq.check_seq's miter"""
     hard, flat = list(eq.CONFIG["hard"]), list(eq.CONFIG["flat"])
     try:
         eq.CONFIG["hard"] = [t for t in hard if t != "DSP48E1"]
@@ -626,8 +614,6 @@ def verdict(r):
 
 
 def status(r):
-    """PASS, SIM-ONLY or FAIL (module docstring): without a problem, PASS needs identical off / on netlists or a strict
-    proof; an undecided proof (bounded<N> or not) or no seq check leaves the case simulation-only."""
     if r["problems"]:
         return "FAIL"
     sq = r.get("seq") or {}
@@ -635,7 +621,7 @@ def status(r):
 
 
 def main():
-    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0], epilog=defaults.SELECT_NOTE)
     ap.add_argument("--cases", nargs="*")
     ap.add_argument("--prefix", default=str(PREFIX), help="ofx install: yosys, cells_sim.v and (default) plugins")
     ap.add_argument("--plugins", help="plugin directory (default: <prefix>/share/ofx/yosys-plugins)")

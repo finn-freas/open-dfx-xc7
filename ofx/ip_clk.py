@@ -1,11 +1,3 @@
-"""ofx ip clk: Clocking Wizard equivalent for 7-series MMCME2_ADV / PLLE2_ADV.
-
-From an input frequency and the wanted outputs (frequency, phase, duty cycle) it searches the legal
-D (DIVCLK_DIVIDE), M (CLKFBOUT_MULT[_F]) and O (CLKOUTn_DIVIDE[_F]) for the part's speed grade, ranks the
-candidates by frequency error and then by a jitter proxy, and writes Verilog (clk_wiz-like ports) plus XDC.
-Limits are the Artix-7/Spartan-7/Zynq-7000 data sheet values (DS181/DS189/DS187, MMCM/PLL switching
-characteristics); Kintex-7 has the same counters with higher VCO limits for -2/-3 (DS182), not used here.
-"""
 import itertools
 import json
 import math
@@ -38,7 +30,6 @@ def speed_grade(part):
 
 
 def _phase(ph, o, frac):
-    """Achievable static phase: steps of 45/O degrees (1/8 VCO period) on an integer divider."""
     step = 45.0 / o
     k = round(ph / step)
     return k * step
@@ -59,7 +50,6 @@ def _divs(lo, hi, frac):
 
 
 def solve(fin, outs, primitive="MMCM", part="xc7a35tcsg324-1", jitter_opt="balanced"):
-    """outs: [{"freq": MHz, "phase": deg, "duty": 0..1}]. Returns the best configuration dict."""
     if primitive == "auto":
         best = None
         for p in ("PLL", "MMCM"):
@@ -135,8 +125,6 @@ def solve(fin, outs, primitive="MMCM", part="xc7a35tcsg324-1", jitter_opt="balan
 
 
 def rank(c, jitter_opt, primitive):
-    """Lower is better. Jitter proxy: the PFD frequency first (fewer reference divisions, more phase-detector
-    updates per VCO period), then the VCO frequency ("balanced"/"min_jitter": high VCO; "power": low VCO)."""
     d, m, vco, pfd, divs, errs = c
     frac_pen = sum(1 for x in [m] + divs if x != int(x))
     if jitter_opt == "power":
@@ -234,7 +222,6 @@ def table(res):
 
 
 def parse_outs(specs):
-    """'200' or '100@90' or '33.333@0/40' (freq[@phase][/duty%])."""
     out = []
     for s in specs:
         m = re.fullmatch(r"([\d.]+)(?:@(-?[\d.]+))?(?:/([\d.]+))?", s)

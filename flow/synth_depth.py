@@ -1,15 +1,3 @@
-"""Synthesis for Fmax (logic depth, retiming, register absorption, fanout).
-
-  synth_depth.py synth  --designs rv_soc bram rv_big rv_mul --recipes base syn2 ... [--run]   yosys, one at a time
-  synth_depth.py depth  --designs ... --recipes base syn2 [--vivado]      placement-free depth / carry tables
-  synth_depth.py vref   --designs ...                                     Vivado's own netlists (vivado/build_synref.tcl)
-  synth_depth.py absorb --designs ...                                     block RAM / DSP48E1 register use, ours vs Vivado
-  synth_depth.py table  --recipes dq dq_syn2 --seeds 1 2 3                exact-import Fmax against the current recipe
-
-Recipes are flow/synth_timing.py option sets (same cache, build/qor/synx/synth/<design>/<key>). The "current recipe"
-of a design is `base` (rv_mul: with the DSP pipeline draft, as the cb_all2_dq benches use). Placement + Vivado timer:
-the depth benchmark script (variants sd_<recipe>, cb_all2 arguments).
-"""
 import argparse
 import json
 import re
@@ -102,7 +90,6 @@ def recipe_opts(design, recipe):
 
 
 def synth(design, recipe, dry):
-    """One yosys run through synth_timing.synth (its cache); returns its meta record."""
     o = recipe_opts(design, recipe)
     cm = o.pop("sd_carry_min", None)
     ramdly = o.pop("sd_ramdly", None)
@@ -147,7 +134,6 @@ RAMDLY_UNSET = "32'd1717986918"
 
 
 def ramdly_files():
-    """Writes the techmap files from the RAMB port / parameter lists of yosys's cells_sim.v (once)."""
     mp, un, rs = (RAMDLY_DIR / n for n in ("sd_ramdly_map_v3.v", "sd_ramdly_unmap.v", "sd_ramdly_restore_v4.ys"))
     if mp.exists() and un.exists() and rs.exists():
         return
@@ -225,7 +211,6 @@ def top_module(js):
 
 
 def analyse(js):
-    """Arrival per net bit under CONFIG['model']: (ns, cells, luts, carry4s, start). Returns the endpoint list."""
     M = CONFIG["model"]
     m = top_module(js)
     cells = m["cells"]
@@ -362,7 +347,6 @@ def analyse(js):
 
 
 def carry_chains(m):
-    """CARRY4 chains (CO[3] -> CI) and what they are: sum outputs used (adder / counter) or carry only (compare)."""
     cells = m["cells"]
     c4 = {n: c for n, c in cells.items() if c["type"] == "CARRY4"}
     used = Counter()
@@ -497,9 +481,6 @@ def fmt_regs(rows):
 
 
 def fanout_split(js_in, js_out, min_fanout, max_copies):
-    """Each flip-flop whose Q has >= min_fanout load pins gets one copy per carry chain it feeds (through the chain's
-    S / DI LUTs or directly); the original keeps every other load. Copies have the original's D / C / CE / R nets
-    (same control set), the same INIT, and `keep`. Returns the statistics."""
     j = json.loads(Path(js_in).read_text())
     name = next(n for n, m in j["modules"].items() if pint(m.get("attributes", {}).get("top", 0)))
     m = j["modules"][name]
@@ -642,8 +623,6 @@ def cmd_table(a):
 
 
 def cmd_equiv(a):
-    """Sequential miter of a recipe netlist against the base netlist, proved by ABC dprove
-    (flow/synth_timing_equiv.py); for designs without a firmware testbench (bram, hft_tick)."""
     import synth_timing_equiv as eq
     reg = CONFIG["out"] / "netlists.json"
     extra = json.loads(reg.read_text()) if reg.exists() else {}
@@ -675,10 +654,6 @@ def cmd_equiv(a):
 
 
 def cmd_ofx_files(a):
-    """The data files of the `ofx` draft option synth_depth (docs/drafts/ofx-synth-depth.md), written to --out
-    (ofx/synth_depth in the draft) under fixed names: the LUT model and the ABC script of recipe syn2. With
-    --ram-delay N also the four files of the block RAM delay boxes (recipes syn2rc*; not used by the draft patch,
-    their ABC script is the one without "&scorr; &sweep")."""
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     names = ["lut_flat200.v", "abc_depth.abc"]
@@ -701,10 +676,6 @@ def cells_sig(js):
 
 
 def cmd_ofx_check(a):
-    """The draft option through ofx's own synthesis script: with synth_depth off the netlist has the cells of ofx's
-    default script, with it on the same multiset of cell type + parameters as the same script with this file's
-    --ref-recipe map_luts step (default syn2). --ofx = directory that holds the patched `ofx` package, --prefix = release install with the
-    yosys plugins (read only)."""
     sys.path.insert(0, str(Path(a.ofx).resolve()))
     from ofx import defaults
     if "synth_depth" not in defaults.CONFIG["defaults"]:

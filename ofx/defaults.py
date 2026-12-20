@@ -29,6 +29,10 @@ CONFIG = {
     "hold_fix_args": ["-o", "hold-model", "-o", "hold-fix"],
     "hold_fix_search_args": ["-o", "hold-fix-search"],
     "hold_fix_search_needle": b"hold-fix-search",
+    "hold_noclock_args": ["-o", "hold-noclock"],
+    "hold_noclock_needle": b"hold-noclock",
+    "hold_shared_pin_args": ["-o", "hold-shared-pin"],
+    "hold_shared_pin_needle": b"hold-shared-pin",
     "hold_strict_args": ["-o", "hold-strict"],
     "hold_warn_args": ["-o", "hold-warn"],
     "hold_budget_needle": b"hold-fix-budget",
@@ -41,6 +45,11 @@ CONFIG = {
                         "0072-timing-o5-exit-the-setup-only-charge", "0075-xilinx-o5-exit-strict-capacity-guard"),
     "o5_exit_needle": b"o5-exit",
     "o5_exit_guard_needle": b"o5-exit-guard",
+    "route_bundle_args": ["-o", "hold-undo-fallback=0", "--router2-opt", "postWork=1.2", "--router2-opt", "postIterK=0.8",
+                          "--router2-opt", "postFloor=450000", "--router2-opt", "pinRouteHold=20",
+                          "--router2-opt", "tdNeg=6", "--router2-opt", "pinRoute=12",
+                          "-o", "timer-fix=rcon", "-o", "timer-fix-parts=route", "-o", "hold-converge=1",
+                          "-o", "pin-exchange=1", "--router2-opt", "upSearch=1"],
     "static_max_cells": None,
     "defaults": {
         "hardblock_timing": True,
@@ -57,6 +66,7 @@ CONFIG = {
         "crit_bel_repair": True,
         "crit_reroute": True,
         "o5_exit": "strict",
+        "route_bundle": True,
         "synth_depth": "auto",
     },
     "all_off": {
@@ -75,9 +85,10 @@ CONFIG = {
         "crit_bel_repair": False,
         "crit_reroute": False,
         "o5_exit": "off",
+        "route_bundle": False,
     },
     "optin": ("hold_fix", "dsp_pipeline_cascade", "ctl2d", "hold_strict", "hold_fix_budget", "dsp_pipeline_deep_move",
-              "reset_fold", "reset_fold_ce"),
+              "reset_fold", "reset_fold_ce", "synth_select"),
     "dsp_pipeline_gate_needle": b"-pipeline-cascade",
     "dsp_pipeline_move_needle": b"-pipeline-deep-move",
     "choices": {"cell_timing": ("auto", "stub"), "placer": ("auto", "static", "heap"),
@@ -85,13 +96,13 @@ CONFIG = {
                 "o5_exit": ("off", "report", "soft", "hard", "strict")},
     "xadc_cell": "XADC",
     "synth_depth_dir": Path(__file__).resolve().parent / "synth_depth",
-    "synth_depth_cmds": ["opt_expr -mux_undef -noclkinv", "read_verilog -icells -lib -specify +/xilinx/abc9_model.v",
+    "synth_depth_cmds": ["opt_expr -mux_undef -noclkinv", "read_verilog -icells -lib -specify -DTIMING=1 +/xilinx/abc9_model.v",
                          "read_verilog -lib -specify -overwrite {sd}/lut_flat200.v",
                          "scratchpad -set abc9.script {sd}/abc_depth.abc", "abc9 -W 450", "clean",
                          "xilinx_srl -fixed -minlen 3",
                          "techmap -map +/xilinx/lut_map.v -map +/xilinx/cells_map.v -D LUT_WIDTH=6",
                          "xilinx_dffopt", "opt_lut_ins -tech xilinx"],
-    "synth_timing_cmds": ["opt_expr -mux_undef -noclkinv", "read_verilog -icells -lib -specify +/xilinx/abc9_model.v",
+    "synth_timing_cmds": ["opt_expr -mux_undef -noclkinv", "read_verilog -icells -lib -specify -DTIMING=1 +/xilinx/abc9_model.v",
                           "read_verilog -lib -specify -overwrite {sd}/lut_flat200.v",
                           "scratchpad -set abc9.script {sd}/abc_timing.abc",
                           "read_verilog -lib -specify {sd}/ramdly_lib.v",
@@ -104,6 +115,8 @@ CONFIG = {
                           "xilinx_dffopt", "opt_lut_ins -tech xilinx"],
     "synth_gate_ns": 0.05,
     "synth_gate_worst": 50,
+    "synth_select": {"carry_max": 0.15, "gain_min": 0.25, "luts_max": 1.25, "dual": "keepbest.rank, ties to P",
+                     "candidates": {"t_synch2": "abc_t_synch2.abc", "t_sopb": "abc_t_sopb.abc"}},
     "default_plugins": {"dsp_init": "xilinx_dsp_init.so", "clkbuf_keep_buffer_inputs": "clkbufmap_gapfix.stock-names"},
     "dsp_pipeline_marker": "xilinx_dsp_qor.default-safe",
     "dsp_init_marker": "xilinx_dsp_init.default-safe",
@@ -117,7 +130,10 @@ CONFIG = {
                                                   b"lut6-first", b"static-delay"),
                                 "crit_replace": b"crpwin",
                                 "crit_bel_repair": b"crit-bel-repair",
-                                "crit_reroute": b"critReroute"},
+                                "crit_reroute": b"critReroute",
+                                "route_bundle": (b"upSearch", b"tdNeg", b"pinRoute", b"pinRouteHold", b"postWork",
+                                                 b"postIterK", b"postFloor", b"timer-fix rcon", b"timer-fix-parts",
+                                                 b"hold-converge", b"pin-exchange", b"hold-undo-fallback")},
     "nextpnr_bin": "bin/nextpnr-himbaechel",
     "build_info": "share/ofx/openxc7-BUILD-INFO.json",
     "dfx_release_patches": ("0039-placer_static-place-clusters-pinned-in-part",
@@ -147,9 +163,6 @@ def file_sha256(p):
 
 
 def slang_plugin(env=None):
-    """The yosys-slang plugin file flow/build_openxc7.py loads (its slang_plugin): OFX_SLANG_PLUGIN when it is a path
-    (build_openxc7.py runs in ROOT), else <name>.so in the plugin directory of the yosys it runs (toolchain/openxc7,
-    else toolchain/oss-cad-suite)."""
     p = (env if env is not None else os.environ).get("OFX_SLANG_PLUGIN") or "slang"
     if "/" in p:
         return (ROOT / p).resolve()
@@ -161,7 +174,6 @@ def slang_plugin(env=None):
 
 
 def slang_sha256(env=None):
-    """sha256 of the yosys-slang plugin a build would load, or None without a readable one."""
     try:
         so = slang_plugin(env)
         return file_sha256(so) if so else None
@@ -170,10 +182,6 @@ def slang_sha256(env=None):
 
 
 def plugin_marker(plugins, so, marker):
-    """Whether <plugins>/<marker> vouches for <plugins>/<so>: "ok" when its first word is the sha256 of the plugin file
-    (install.sh plugin_markers), "missing" without the marker (an install before it), "stale" when it names another
-    sha256 (the plugin was replaced after the install, or the marker predates the sha256) or when the marker or the
-    plugin cannot be read (a directory, no permission)."""
     m = Path(plugins) / marker
     if not m.exists():
         return "missing"
@@ -302,8 +310,6 @@ def rfold_cmds(n, ce=False):
 
 
 def rfold_split(script, cmds):
-    """The synthesis script with cmds run right before synth_xilinx's map_ffs step: the one `synth_xilinx ... -run A:B`
-    call whose range holds map_ffs is split there."""
     hits = []
     for mm in re.finditer(r"(synth_xilinx -flatten -abc9 -arch xc7 -top \S+) -run (\w*):(\w*)", script):
         a, b = mm.group(2) or "begin", mm.group(3)
@@ -331,8 +337,6 @@ def nextpnr_args(opts):
 
 
 def nextpnr_has(binary, needle):
-    """Whether this nextpnr knows an option: its name is in the binary. A gate wrapper script
-    (OFX_NEXTPNR_BIN=<path> ... exec npwait.sh) is followed to the binary it runs."""
     p = Path(binary)
     for _ in range(3):
         if not p.is_file():
@@ -417,6 +421,12 @@ def plan(proj, xdc, toolchain=None):
         if opts[k] and k not in (proj.build_opts or {}) and not all(nextpnr_has(npnr, n) for n in needles):
             opts[k] = False
             out["notes"].append(f"{k}: default off, {npnr} predates the option (rerun install/install.sh)")
+    if opts["route_bundle"] and "route_bundle" in (proj.build_opts or {}):
+        lack = [n.decode() for n in CONFIG["default_nextpnr_options"]["route_bundle"] if not nextpnr_has(npnr, n)]
+        if lack:
+            raise DefaultsError(f"[build] route_bundle = true needs a nextpnr with {', '.join(lack)} (nextpnr patches "
+                                f"0066, 0076, 0077 and 0082; {npnr} predates them; rerun install/install.sh), or set "
+                                f"route_bundle = false")
     if opts["o5_exit"] != "off":
         has_opt = nextpnr_has(npnr, CONFIG["o5_exit_needle"])
         if "o5_exit" not in (proj.build_opts or {}):
@@ -466,6 +476,12 @@ def plan(proj, xdc, toolchain=None):
             out["notes"].append("o5_exit: not applied, it is passed with placer_tuning only (static placer on a "
                                 "calibrated part)")
         opts["o5_exit"] = "off"
+    if opts["route_bundle"] and not (opts["placer_tuning"] and opts.get("hold_fix")):
+        opts["route_bundle"] = False
+        if opts["placer_tuning"] or "route_bundle" in (proj.build_opts or {}):
+            out["notes"].append("route_bundle: not applied, it runs with placer_tuning (static placer on a calibrated "
+                                "part) and the hold fix only (hold_fix unset or \"warn\" on xc7a35t-1 / xc7a50t-1, or "
+                                "true)")
     if not opts["dsp_init"] and not opts["dsp_pipeline"]:
         out["notes"].append(CONFIG["stock_dsp_warning"].format(
             why="dsp_init = false" if "dsp_init" in (proj.build_opts or {}) else
@@ -480,12 +496,16 @@ def plan(proj, xdc, toolchain=None):
     except OSError as e:
         raise DefaultsError(f"yosys plugin unreadable: {e}")
     a = auto_scripts(opts, xdc, plugins)
-    out.update({k: a[k] for k in ("synth_fallback", "synth_timing", "synth_gate") if k in a})
+    out.update({k: a[k] for k in ("synth_fallback", "synth_timing", "synth_gate", "synth_select") if k in a})
     if opts.get("ctl2d"):
         out["ctl2d"] = {"rule": ctl2d.RULE, "model": ctl2d.MODEL}
     out["nextpnr_args"] = nextpnr_args(opts)
     if opts.get("hold_fix") and nextpnr_has(npnr, CONFIG["hold_fix_search_needle"]):
         out["nextpnr_args"] += CONFIG["hold_fix_search_args"]
+    if opts.get("hold_fix") and nextpnr_has(npnr, CONFIG["hold_noclock_needle"]):
+        out["nextpnr_args"] += CONFIG["hold_noclock_args"]
+    if opts.get("hold_fix") and nextpnr_has(npnr, CONFIG["hold_shared_pin_needle"]):
+        out["nextpnr_args"] += CONFIG["hold_shared_pin_args"]
     if opts.get("hold_strict") and opts.get("hold_fix") is not True:
         raise DefaultsError("[build] hold_strict = true needs hold_fix = true (it sets the failing verdict of the hold "
                             "fix)")
@@ -516,11 +536,6 @@ def plan(proj, xdc, toolchain=None):
 
 
 def auto_scripts(opts, xdc, plugins):
-    """The scripts synth_depth = "auto" chooses between, as plan() puts them in the plan (and so in the build key) and as
-    the helpers that mirror `ofx build` (flow/ofx_netlist.py, dsp_pipeline_check.py, dsp_mul_lockstep.py) use them:
-    synth (the first synthesis: depth mapping), synth_fallback (synth_redo's stock mapping), synth_timing and
-    synth_gate (the gate that may replace the kept depth netlist: model, its delay constants, count, threshold).
-    Without "auto" only synth (synth_fallback None)."""
     out = {"options": opts, "synth": synth_script(opts, xdc, plugins)[0], "synth_fallback": None}
     if opts["synth_depth"] == "auto":
         from . import depth_model
@@ -528,23 +543,110 @@ def auto_scripts(opts, xdc, plugins):
         out["synth_timing"] = synth_script(dict(opts, synth_depth="timing"), xdc, plugins)[0]
         out["synth_gate"] = {"model": "depth_model.worst_mean", "constants": dict(depth_model.MODEL),
                              "worst": CONFIG["synth_gate_worst"], "ns": CONFIG["synth_gate_ns"]}
+        if opts.get("synth_select") is not False and not opts.get("ctl2d"):
+            sel = CONFIG["synth_select"]
+            sd = CONFIG["synth_depth_dir"]
+            out["synth_select"] = {
+                "rule": "S1", "carry_max": sel["carry_max"], "gain_min": sel["gain_min"], "luts_max": sel["luts_max"],
+                "dual": sel["dual"],
+                "features": "depth_model.select_features", "constants": dict(depth_model.MODEL),
+                "step": CONFIG["synth_timing_cmds"],
+                "candidates": {c: (sd / f).read_text() for c, f in sel["candidates"].items()}}
     return out
 
 
-def auto_mapping(p, types, top, first_json, run, recorded=None):
-    """synth_depth = "auto" after the first synthesis (p["synth"], netlist first_json with cell types `types`): the
-    ONE decision of the final netlist, used by cli.py and the helpers that mirror `ofx build`. Order: synth_redo (the
-    stock mapping where there is no block RAM, or DSP48E1 while dsp_pipeline is off), then the gate (the timing
-    mapping where the depth mapping is kept, if the depth model gains more than synth_gate_ns).
-    run(script, mapping) synthesizes with script into a new JSON (first_json stays) and returns its path.
-    recorded: the mapping a record of the caller vouches first_json for (an unchanged build): nothing runs.
-    Returns (JSON path of the netlist kept, its script, its mapping or None without "auto", why lines)."""
+SELECT_NOTE = ("synth_depth \"auto\": where selector S1 picks a candidate mapping this returns the candidate's "
+               "netlist; ofx build places and routes it and the two-stage netlist and may keep the latter "
+               "(synth_select.json in its build directory); [build] synth_select = false gives the two-stage one")
+
+
+def select_script(base, cand):
+    if not base:
+        return None
+    sd = CONFIG["synth_depth_dir"]
+    abc = f"scratchpad -set abc9.script {sd}/{CONFIG['synth_select']['candidates'][cand]}"
+    step = "; ".join(abc if c.startswith("scratchpad -set abc9.script ") else c.replace("{sd}", str(sd))
+                     for c in CONFIG["synth_timing_cmds"])
+    m = re.search(r"-run \w+:map_luts; (.*?); synth_xilinx [^;]*-run finalize:", base)
+    if m:
+        return base[:m.start(1)] + step + base[m.end(1):]
+    at = RFOLD_LABELS.index("map_luts")
+    for m in re.finditer(r"(synth_xilinx [^;]*-run )(\w+):(\w*)", base):
+        a, b = m.group(2), m.group(3)
+        if a in RFOLD_LABELS and RFOLD_LABELS.index(a) <= at and \
+                (b == "" or (b in RFOLD_LABELS and RFOLD_LABELS.index(b) > at)):
+            rest = "" if b == "finalize" else f"; {m.group(1)}finalize:{b}"
+            return base[:m.start()] + f"{m.group(1)}{a}:map_luts; {step}{rest}" + base[m.end():]
+    return None
+
+
+def select_stage(p, top, js, script, mapping, whys, run, info=None):
+    from . import depth_model
+    sel = p["synth_select"]
+    rec = {"P": {"mapping": mapping}, "candidates": {}, "pick": mapping}
+    if info is not None:
+        info["select"] = rec
+    try:
+        fp = depth_model.select_features(js, top)
+    except Exception as e:
+        rec["error"] = str(e)
+        return js, script, mapping, whys + [f"synth_depth: auto, select: features of the {mapping} netlist failed "
+                                            f"({e}): it is kept"]
+    rec["P"].update(fp)
+    head = (f"synth_depth: auto, select: {mapping} netlist carry share {fp['carry']:.3f}, LUT+MUXF levels "
+            f"{fp['levF']}, LUTs {fp['luts']}")
+    if fp["carry"] > sel["carry_max"]:
+        return js, script, mapping, whys + [f"{head}: carry share > {sel['carry_max']}, the {mapping} netlist is kept"]
+    best, notes = None, []
+    for c in sel["candidates"]:
+        s = select_script(script, c)
+        r = rec["candidates"][c] = {}
+        if s is None:
+            r["error"] = "no map_luts step"
+            notes.append(f"{c} not applicable (no map_luts step)")
+            continue
+        try:
+            cjs = run(s, f"{mapping}+{c}")
+            fc = depth_model.select_features(cjs, top)
+        except (Exception, SystemExit) as e:
+            r["error"] = str(e)[:300]
+            notes.append(f"{c} failed (ineligible)")
+            continue
+        g = 1 - fc["levF"] / fp["levF"] if fp["levF"] else 0.0
+        lr = fc["luts"] / fp["luts"] if fp["luts"] else 9.0
+        ok = g >= sel["gain_min"] and lr <= sel["luts_max"]
+        r.update(fc, gain=round(g, 3), luts_ratio=round(lr, 3), eligible=ok)
+        notes.append(f"{c} levels {fc['levF']} (gain {g:.3f}) LUTs {fc['luts']} (x{lr:.3f})" + (" eligible" if ok else ""))
+        if ok and (best is None or (g, -fc["luts"]) > best[0]):
+            best = ((g, -fc["luts"]), c, cjs, s)
+    if best is None:
+        return js, script, mapping, whys + [f"{head}; " + "; ".join(notes) + f": the {mapping} netlist is kept"]
+    rec["pick"] = f"{mapping}+{best[1]}"
+    if info is not None:
+        info["p_arm"] = {"json": js, "script": script, "mapping": mapping}
+    return best[2], best[3], rec["pick"], whys + [f"{head}; " + "; ".join(notes) + f": {best[1]} is kept"]
+
+
+def auto_mapping(p, types, top, first_json, run, recorded=None, info=None):
     if p.get("synth_fallback") is None:
         return first_json, p["synth"], None, []
     scripts = {"stock": p["synth_fallback"], "depth": p["synth"], "timing": p.get("synth_timing")}
-    if recorded is not None and scripts.get(recorded) is not None:
-        return first_json, scripts[recorded], recorded, [f"synth_depth: auto, the {recorded} mapping (kept before "
-                                                         f"in this build directory)"]
+    if recorded is not None:
+        base, _, cand = recorded.partition("+")
+        s = scripts.get(base)
+        if cand:
+            s = select_script(s, cand) if s is not None and "synth_select" in p and \
+                cand in CONFIG["synth_select"]["candidates"] else None
+        if s is not None:
+            return first_json, s, recorded, [f"synth_depth: auto, the {recorded} mapping (kept before in this build "
+                                              f"directory)"]
+    js, script, mapping, whys = auto_two(p, types, top, first_json, run)
+    if "synth_select" not in p:
+        return js, script, mapping, whys
+    return select_stage(p, top, js, script, mapping, whys, run, info)
+
+
+def auto_two(p, types, top, first_json, run):
     redo, why = synth_redo(p, types)
     if redo is not None:
         return run(redo, "stock"), redo, "stock", [why]
@@ -556,9 +658,6 @@ def auto_mapping(p, types, top, first_json, run, recorded=None):
 
 
 def tuning_args(opts):
-    """placer_tuning_args, with the crit_replace key appended to the sa-refine argument when crit_replace is on,
-    crit_bel_repair_args appended when crit_bel_repair is on too (never without crit_replace), and crit_reroute_args
-    appended when crit_reroute is on."""
     args = list(CONFIG["placer_tuning_args"])
     if opts.get("crit_replace"):
         args = [a + ":" + CONFIG["crit_replace_key"] if a.startswith("sa-refine=") else a for a in args]
@@ -568,11 +667,12 @@ def tuning_args(opts):
         args += CONFIG["crit_reroute_args"]
     if opts.get("o5_exit", "off") not in ("off", False, None):
         args += ["-o", CONFIG["o5_exit_arg"].format(mode=opts["o5_exit"])]
+    if opts.get("route_bundle"):
+        args += CONFIG["route_bundle_args"]
     return args
 
 
 def install_patches(tc):
-    """The nextpnr patch file names the install's BUILD-INFO lists (empty without one)."""
     info = Path(tc) / CONFIG["build_info"]
     try:
         return json.loads(info.read_text()).get("nextpnr-patches", "").split() if info.exists() else []
@@ -585,12 +685,6 @@ def needs_netlist(p):
 
 
 def synth_redo(p, types):
-    """synth_depth = "auto" after the yosys stage: (script to synthesize again with, or None; why). The script ""
-    is the plain synth_xilinx (build_openxc7.py's default). Kept when the netlist has block RAM (the gain is the LUT
-    cone behind the RAM outputs: rv_soc +16.3 %, rv_mul +9.0 %, bram +0.7 %) and no DSP48E1, or DSP48E1 with
-    dsp_pipeline (rv_big +7.7 % over dsp_pipeline alone; without it -4.7 %: the unpipelined multiplier stays the
-    critical path). Without block RAM nothing measured gains (hft_tick: wide compares on carry chains, the logic
-    depth of the worst paths does not change, Fmax -1.8 %), so those netlists keep the stock mapping."""
     if p.get("synth_fallback") is None:
         return None, None
     ram = any(t in types for t in ("RAMB36E1", "RAMB18E1"))
@@ -604,17 +698,11 @@ def synth_redo(p, types):
 
 
 def gate_applies(p, types):
-    """synth_depth = "auto": whether the timing mapping competes with the netlist synth_redo kept, i.e. part (1) of the
-    gate: "auto" keeps the depth mapping (block RAM, and no DSP48E1 or dsp_pipeline on). Never with an explicit
-    synth_depth (no synth_timing in the plan)."""
     return bool(p.get("synth_timing")) and synth_redo(p, types)[0] is None and \
         any(t in types for t in ("RAMB36E1", "RAMB18E1"))
 
 
 def synth_gate(timing_json, depth_json, top):
-    """Part (2) of the gate: (keep the timing netlist, why). Kept when the depth model (depth_model.py) puts the mean
-    arrival of the 50 worst endpoints of the timing netlist more than synth_gate_ns earlier than the depth netlist's;
-    otherwise the depth netlist (today's) stays, byte for byte."""
     from . import depth_model
     n = CONFIG["synth_gate_worst"]
     try:
@@ -635,14 +723,11 @@ def netlist_info(json_file, top):
 
 
 def dfx_dsp_init(toolchain=None):
-    """The xilinx_dsp_init plugin flow/build_pr_native.py synthesizes DFX builds with (its CONFIG["dsp_init_plugin"]),
-    or None when the toolchain has none: the DFX build then maps multipliers with the stock xilinx_dsp."""
     so = Path(toolchain or CONFIG["toolchain"]) / CONFIG["plugins"] / CONFIG["default_plugins"]["dsp_init"]
     return so if so.exists() else None
 
 
 def dfx_notes(toolchain=None):
-    """Lines `ofx dfx build` prints about its DSP mapping."""
     so = dfx_dsp_init(toolchain)
     if so is None:
         return [CONFIG["stock_dsp_warning"].format(why=f"DFX build without {CONFIG['default_plugins']['dsp_init']}")]
@@ -651,7 +736,6 @@ def dfx_notes(toolchain=None):
 
 
 def dfx_ignored(proj):
-    """Lines `ofx dfx build` prints about [build] keys it does not apply."""
     b = proj.build_opts or {}
     return ([CONFIG["dfx_hold_fix_warning"]] if b.get("hold_fix") else
             ["note: the default hold fix (warnings only) is not applied to ofx dfx builds"] if "hold_fix" not in b else
@@ -659,12 +743,12 @@ def dfx_ignored(proj):
         ([CONFIG["dfx_dsp_pipeline_note"]] if b.get("dsp_pipeline") is True else []) + \
         (["WARNING: [build] ctl2d = true is NOT applied to ofx dfx builds (ofx build only)"] if b.get("ctl2d") else []) + \
         ([f"note: [build] o5_exit = {b['o5_exit']!r} is not applied to ofx dfx builds (ofx build only)"]
-         if b.get("o5_exit", "off") != "off" else [])
+         if b.get("o5_exit", "off") != "off" else []) + \
+        (["note: [build] route_bundle = true is not applied to ofx dfx builds (ofx build only)"]
+         if b.get("route_bundle") is True else [])
 
 
 def dfx_release(proj, toolchain=None):
-    """The build_pr_native variant for `ofx dfx` on the release placer stack: (variant, chipdb, None), or
-    (None, None, why) when this install or project cannot use it."""
     tc = Path(toolchain or CONFIG["toolchain"])
     if release(tc) is None:
         return None, None, f"{tc} is not an ofx release install ({CONFIG['release_file']} missing)"
@@ -694,12 +778,11 @@ def dfx_release(proj, toolchain=None):
     if opts["crit_reroute"] and "crit_reroute" not in (proj.build_opts or {}) and crr_old:
         opts["crit_reroute"] = False
     args = CONFIG["dfx_release_args"] + ["--placer", "static"] + nextpnr_args(dict(opts, hold_fix=False)) + \
-        tuning_args(dict(opts, o5_exit="off"))
+        tuning_args(dict(opts, o5_exit="off", route_bundle=False))
     return {"nextpnr": str(npnr), "contain_routing": True, "args": args}, str(tuned), None
 
 
 def dfx_auto(proj, mode, toolchain=None):
-    """[dfx] stack = "auto": (True, why) when this project builds on the release stack, (False, why) otherwise."""
     if mode not in CONFIG["dfx_auto_modes"]:
         return False, f"partpins = {mode!r} is not measured on the release stack"
     try:

@@ -1,6 +1,4 @@
 #!/usr/bin/env python3
-"""Compare two run tags of build/xdc5/run: FASM (comment lines aside), final timing lines, warnings.
-usage: compare.py [A B] (default base new); prints one line per design and the differing lines of those that differ."""
 import re
 import sys
 from pathlib import Path
@@ -20,7 +18,6 @@ def strip(ln):
 
 
 def timing(log):
-    """the timing lines of the last analysis in the log"""
     lines = log.read_text(errors="replace").splitlines()
     idx = [i for i, ln in enumerate(lines) if TIMING.search(ln)]
     if not idx:

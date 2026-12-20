@@ -1,13 +1,3 @@
-"""DREAMPlaceFPGA as an external global placer for nextpnr (docs/dreamplace-eval.md).
-
-Per design and seed:
-  1. nextpnr (build dpf) --placer-static-gp-dump: the static placer's global-placement problem (once per design).
-  2. flow/dpf_bridge.py export -> Bookshelf; DREAMPlaceFPGA (toolchain/dreamplacefpga, CPU) global placement only.
-  3. flow/dpf_bridge.py import -> nextpnr --placer-static-gp-import: nextpnr legalises, refines and routes.
-  4. --xprep: flow/exact_src.py (exact import of the nextpnr implementation), then
-     RTE_OUT=.../build/exact RTE_ROUTE_DUMP=0 SRC=.../designs/exact flow/rte_dump_vivado.sh --run NAME: Vivado routes, times.
-usage: python3 flow/dpf_bench.py [--run] [--designs ...] [--seeds ...] [--variant pl_dpf_wl] [--xprep] [--report]
-"""
 import argparse
 import json
 import os

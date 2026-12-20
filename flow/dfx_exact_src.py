@@ -1,10 +1,3 @@
-"""Exact placement import of DFX configuration builds for Vivado's timer (flow/exact_src.py for build_pr_native
-outputs): each build's own placement (every nextpnr cell, LUT pin locks, LUTRAM sub-cells) is imposed by
-vivado/build_rte.tcl in "fixed" mode with no routes, so Vivado routes and times our placement.
-
-  dfx_exact_src.py PREFIX BUILD_DIR... [--period 5] [--top rv_soc] [--xdc designs/rv_soc/arty_a7_35t.xdc] [--run]
-names: <PREFIX>_<build dir name>_p<period>; then flow/dfx_exact_vivado.sh --run NAME...
-"""
 import argparse
 import json
 import re

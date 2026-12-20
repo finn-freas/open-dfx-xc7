@@ -1,0 +1,112 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Finn Freas <215077526+finn-freas@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 12:00:00 +0000
+Subject: [PATCH] xilinx_dsp: only take a pre-adder whose result cannot wrap
+
+= install/patches/yosys 0010, for xilinx_dsp_init (stock xilinx_dsp + yosys-dsp-init 0001-0003).
+
+An $add or $sub in front of a multiplier was moved into the DSP48E1
+pre-adder whenever its widths fit the A and D ports. The pre-adder
+computes the full sum or difference, so when the cell's result wraps
+in its own width the DSP multiplies a different value, and the netlist
+gives a wrong product without any warning:
+
+    wire [7:0] s = x + y;
+    assign p = s * z;
+
+x = 192, y = 234, z = 253 gives 43010 in the RTL and 42242 after
+synth_xilinx. A 9-bit unsigned x - y goes wrong the same way, as does
+an unsigned 9-bit sum that the multiplier reads as signed.
+
+Take the cell only when every value it can produce, from its operand
+widths and signedness, fits its output as the multiplier sees it:
+sign- or zero-extended into the DSP port. The DSP48A1 pre-adder on B
+had the same problem and gets the same check.
+---
+ techlibs/xilinx/xilinx_dsp.pmg    | 31 +++++++++++++++++++++++++++++++
+ techlibs/xilinx/xilinx_dsp48a.pmg | 30 ++++++++++++++++++++++++++++++
+ 2 files changed, 61 insertions(+)
+
+diff --git a/techlibs/xilinx/xilinx_dsp.pmg b/techlibs/xilinx/xilinx_dsp.pmg
+index 1beb109..b399274 100644
+--- a/techlibs/xilinx/xilinx_dsp.pmg
++++ b/techlibs/xilinx/xilinx_dsp.pmg
+@@ -202,6 +202,37 @@ code sigA sigD
+ 	}
+ endcode
+ 
++
++
++code
++	if (preAdd || preSub) {
++		Cell *preAdder = preAdd ? preAdd : preSub;
++		auto range = [](int size, bool is_signed) -> std::pair<int64_t, int64_t> {
++			if (size == 0)
++				return {0, 0};
++			if (is_signed)
++				return {-(int64_t(1) << (size-1)), (int64_t(1) << (size-1)) - 1};
++			return {0, (int64_t(1) << size) - 1};
++		};
++		bool is_signed = param(preAdder, \A_SIGNED).as_bool();
++		if (param(preAdder, \B_SIGNED).as_bool() != is_signed)
++			reject;
++		auto a = range(GetSize(port(preAdder, \A)), is_signed);
++		auto b = range(GetSize(port(preAdder, \B)), is_signed);
++		int64_t lo = a.first + (preAdder->type == $add ? b.first : -b.second);
++		int64_t hi = a.second + (preAdder->type == $add ? b.second : -b.first);
++
++		SigSpec A = port(dsp, \A);
++		int n = GetSize(port(preAdder, \Y));
++		bool y_signed = n >= 25 || A[n] == A[n-1];
++		if (!y_signed && A[n] != State::S0)
++			reject;
++		auto y = range(n, y_signed);
++		if (lo < y.first || hi > y.second)
++			reject;
++	}
++endcode
++
+ // (4) If pre-adder was present, find match 'A' input for A2REG
+ //     If pre-adder was not present, move ADREG to A2REG
+ //     Then match 'A' input for A1REG
+diff --git a/techlibs/xilinx/xilinx_dsp48a.pmg b/techlibs/xilinx/xilinx_dsp48a.pmg
+index f3bd9bc..a08d977 100644
+--- a/techlibs/xilinx/xilinx_dsp48a.pmg
++++ b/techlibs/xilinx/xilinx_dsp48a.pmg
+@@ -131,6 +131,36 @@ code sigB sigD
+ 	}
+ endcode
+ 
++
++
++code
++	if (preAdd) {
++		auto range = [](int size, bool is_signed) -> std::pair<int64_t, int64_t> {
++			if (size == 0)
++				return {0, 0};
++			if (is_signed)
++				return {-(int64_t(1) << (size-1)), (int64_t(1) << (size-1)) - 1};
++			return {0, (int64_t(1) << size) - 1};
++		};
++		bool is_signed = param(preAdd, \A_SIGNED).as_bool();
++		if (param(preAdd, \B_SIGNED).as_bool() != is_signed)
++			reject;
++		auto a = range(GetSize(port(preAdd, \A)), is_signed);
++		auto b = range(GetSize(port(preAdd, \B)), is_signed);
++		int64_t lo = a.first + (preAdd->type == $add ? b.first : -b.second);
++		int64_t hi = a.second + (preAdd->type == $add ? b.second : -b.first);
++
++		SigSpec B = port(dsp, \B);
++		int n = GetSize(port(preAdd, \Y));
++		bool y_signed = n >= 18 || B[n] == B[n-1];
++		if (!y_signed && B[n] != State::S0)
++			reject;
++		auto y = range(n, y_signed);
++		if (lo < y.first || hi > y.second)
++			reject;
++	}
++endcode
++
+ // (4) Match 'B' input for B0REG
+ code argQ ffB0 sigB clock
+ 	if (param(dsp, \B0REG).as_int() == 0) {

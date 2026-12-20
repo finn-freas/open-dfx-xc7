@@ -1,10 +1,3 @@
-"""Packing / detailed-placement experiments (docs/drafts/nextpnr-carry-di-bypass.md and the dpl Finding in
-docs/qor-vivado.md). nextpnr runs go through flow/place_bench.py (ofx/npwait.sh), Vivado's timer through
-vivado/dpl_dump.tcl (flow/dpl_vivado.sh, Vivado lock), metrics through flow/dpl_metrics.py.
-
-  dpl_bench.py --designs rv_soc bram --variants dp0 dp1 [--seeds 1 2 3] [--run] [--xprep] [--vivado] [--report]
-Dry run unless --run. --xprep also writes one 'free' source per design (Vivado places the same netlist itself).
-"""
 import argparse
 import json
 import re

@@ -130,7 +130,6 @@ def nets(m):
 
 
 def srl_shape(name, c, loads):
-    """(length, stage init bits LSB = stage 0, uses Q31) of an SRL with a constant address, else Refuse"""
     cc, p = c["connections"], c.get("parameters", {})
     if any(k.startswith("IS_") and str(v).strip("0") for k, v in p.items()):
         raise Refuse(f"{name}: inverted pin {p}")
@@ -151,7 +150,6 @@ def srl_shape(name, c, loads):
 
 
 def other_chain(mo, name, gone, drv, loads, length):
-    """the flip-flop chain (head first) on the other side that an SRL named `name` replaced"""
     cells = mo["cells"]
     ff = ("FDRE", "FDSE")
     if name not in cells or cells[name]["type"] not in ff:
@@ -181,7 +179,6 @@ def other_chain(mo, name, gone, drv, loads, length):
 
 
 def expand_side(m, plan, start, mutant_first=None):
-    """replace every SRL of side m by flip-flops; plan: SRL name -> list of stage names"""
     loads = nets(m)[1]
     nb, out = start, 0
     for name in sorted(plan):
@@ -213,7 +210,6 @@ def expand_side(m, plan, start, mutant_first=None):
 
 
 def expand_srls(g, h, mutant=None):
-    """the shift-register pre-pass (docstring); returns a record, raises Refuse"""
     mg, mh = top(g), top(h)
     sg = {n: c["type"] for n, c in mg["cells"].items() if c["type"] in SRL_TYPES}
     sh = {n: c["type"] for n, c in mh["cells"].items() if c["type"] in SRL_TYPES}
@@ -270,10 +266,6 @@ def _sel_name(n):
 
 
 def regcorr_chunked(out, gold_js, gate_js, chunks):
-    """check_regcorr with the combinational miter split by output port (same register cut, same checks): every
-    output port of the prepared sides (next states rcn_*, clocks rcc_*, design outputs, exposed hard-cell inputs) is
-    compared in exactly one chunk; each chunk keeps only the logic in the cone of its outputs (delete -port +
-    opt_clean on both sides). All chunks proven <=> the whole miter proven; the memory of one chunk is bounded."""
     import re
     out = Path(out).resolve()
     res = {"mode": "regcorr", "proven": False, "failed": False, "chunks": chunks}

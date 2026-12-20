@@ -224,8 +224,6 @@ class Netlist:
         self.warn_srl_split()
 
     def warn_srl_split(self):
-        """Log only: a yosys SRL that maps onto more than one nextpnr cell (e.g. a cascade split over two LUTs) is
-        exported as one cell, and place.txt then lists it once per nextpnr cell, so the import keeps the last bel."""
         by_y = defaultdict(list)
         for nname, (yc, kind) in self.cmap.items():
             if kind in ("cell", "retyped", "macro") and yc in self.ycells and self.ycells[yc]["type"].startswith("SRL"):
@@ -343,11 +341,6 @@ class Netlist:
     SRL_ADDR = {"SRLC32E": [("A", i) for i in range(5)], "SRL16E": [(f"A{i}", 0) for i in range(4)]}
 
     def srl_address_from_bitstream(self, cells):
-        """A constant SRL address bit takes the constant nextpnr routed to its LUT pin. rewire() keeps the yosys constant
-        wherever both sides are constant; for an SRL that can be a different shift length: fir's SRLC32E has A = 3 and its
-        Q31 feeding an SRL16E, nextpnr dropped the cascade, drives that SRL16E from O6 and ties A2..A6 to VCC (the 32nd
-        tap), and the export, which rewires the SRL16E to Q, then had a 4 + 4 chain where the bitstream has 32 + 4.
-        Only constant-to-constant bits change, so the cell's function becomes the bitstream's."""
         for nname, c in self.ncells.items():
             yc, kind = self.cmap[nname]
             if kind != "cell" or yc not in cells or cells[yc]["type"] not in self.SRL_ADDR:
@@ -473,10 +466,6 @@ def write_lutram_full(d, nl, macros_lr, io_lr, unmapped_lr):
 
 
 def drop_unloaded_q31(mod):
-    """Q31 (the cascade output) of an SRLC32E whose net nothing reads is disconnected: with a net on it Vivado treats the
-    cell as the head of a cascade and allows it in the A LUT only, so a shift register nextpnr put in another letter
-    cannot be placed there (fir with dsp_pipeline: 14 cells refused). The pin drives nothing, so the netlist's function
-    is unchanged. Returns the number of pins disconnected."""
     readers = Counter()
     for c in mod["cells"].values():
         dirs = c.get("port_directions", {})
@@ -496,11 +485,6 @@ def drop_unloaded_q31(mod):
 
 
 def keep_short_srl(mod):
-    """DONT_TOUCH on an SRLC32E whose A[4] is tied to 0 and whose Q31 is not connected: place_design turns such a cell
-    into an SRL16E and moves it to another LUT of its slice although the import fixed its bel; its data input then takes
-    the X pin nextpnr gave to a flip-flop of that letter (fir: DRC 18-608 "SLICE_..A5LUT cannot be used as a
-    route-through for net .. because a RAM or shift register is placed there"). DONT_TOUCH keeps the cell as it is; the
-    netlist's function is unchanged. Returns the number of cells marked."""
     n = 0
     for c in mod["cells"].values():
         conns = c.get("connections", {})
@@ -520,10 +504,6 @@ def _init_int(v):
 
 
 def keep_latch_g_inverters(mod):
-    """DONT_TOUCH on a LUT1 inverter whose every load is a latch G pin: link_design pushes it into the latch
-    (IS_G_INVERTED; "Pushed 4 inverter(s) to 4 load pin(s)"), so the LUT1 the import places is gone (boundtop:
-    verify_all missing 4). With DONT_TOUCH Vivado keeps it; the netlist's function is unchanged. Returns the number of
-    cells marked."""
     loads = defaultdict(list)
     for c in mod["cells"].values():
         dirs = c.get("port_directions", {})
@@ -550,13 +530,6 @@ def keep_latch_g_inverters(mod):
 
 
 def xdc_attribute_properties(mod, xdc_text):
-    """The design attributes an XDC selects cells by (the KEY of every KEY == / != / =~ / !~ term in a -filter, other
-    than the reference tool's own cell properties) are written onto the cells as properties, which write_edif keeps
-    (it drops attributes): a cell's own attribute or, for a flip-flop / latch, the attribute of the net on its Q (the
-    reference tool's synthesis carries an attribute written on a reg to the reg's flip-flops; yosys keeps it on the net).
-    "true" / "false" are written as TRUE / FALSE. A cell that already has a parameter of that name keeps it. Without
-    this such a selector (LiteX: mr_ff, ars_ff1, ars_ff2) matches nothing in the import, so the two tools would read
-    one XDC as two constraint sets. Returns {key: cells marked}; an XDC without such a filter changes nothing."""
     text = "\n".join(line.split("#", 1)[0] for line in xdc_text.splitlines())
     keys = set()
     for m in re.finditer(r"-filter\s+(\{[^}]*\}|\"[^\"]*\")", text):

@@ -1,5 +1,3 @@
-"""Critical-path traces under synth_depth's placement-free model (same figures as sd.analyse), with the
-predecessor kept per bit, for our netlist and Vivado's, matched by register name (synth_gap's keys)."""
 import sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -151,7 +149,6 @@ def analyse(js):
 
 
 def path_of(m, driver, pred, bit):
-    """[(cell, type, out-port, in-pin taken, src)] from the start cell to the last cell before the endpoint."""
     out = []
     b = bit
     seen = set()
@@ -211,7 +208,6 @@ def lut_before_carry(path):
 
 
 def carry_used_as(m, path):
-    """For each chain on the path: 'sum' if the chain's O outputs are used, else 'cmp' (carry only)."""
     out = []
     loads = set()
     for c in m["cells"].values():

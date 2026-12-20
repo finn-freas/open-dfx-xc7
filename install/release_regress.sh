@@ -407,7 +407,7 @@ st_ofx() {
     in_ofx() { env -i HOME="$HOME" LANG=C.UTF-8 PATH="$CLEAN_PATH" bash -c "cd '$w' && $1"; }
     in_ofx "python3 bin/ofx new $OFX_BOARD proj/blinky" > "$LOGS/ofx_new.log" 2>&1 || rc=1
     cp -a "$w/proj/blinky" "$w/proj/blinky_off"
-    printf '\n[build]\nhardblock_timing = false\ndsp_cascade = false\ndsp_pipeline = false\nasync_reg = false\nclkbuf_keep_buffer_inputs = false\ndsp_init = false\ncarry_di_bypass = false\ncell_timing = "stub"\nplacer = "heap"\nplacer_tuning = false\nsynth_depth = false\ncrit_replace = false\ncrit_bel_repair = false\ncrit_reroute = false\no5_exit = "off"\nhold_fix = false\n' >> "$w/proj/blinky_off/ofx.toml"
+    printf '\n[build]\nhardblock_timing = false\ndsp_cascade = false\ndsp_pipeline = false\nasync_reg = false\nclkbuf_keep_buffer_inputs = false\ndsp_init = false\ncarry_di_bypass = false\ncell_timing = "stub"\nplacer = "heap"\nplacer_tuning = false\nsynth_depth = false\ncrit_replace = false\ncrit_bel_repair = false\ncrit_reroute = false\nroute_bundle = false\no5_exit = "off"\nhold_fix = false\n' >> "$w/proj/blinky_off/ofx.toml"
     cp -a "$w/proj/blinky" "$w/proj/blinky_seeds"
     sed -i 's/^seed = 1$/seed = 1\nseeds = 2/' "$w/proj/blinky_seeds/ofx.toml"
     cp -a "$w/proj/blinky" "$w/proj/blinky_miss"

@@ -34,7 +34,6 @@ YOSYS = BIN = CELLS_SIM = None
 
 
 def use_prefix(prefix):
-    """the yosys, Icarus and cells_sim.v of the install's oss-cad-suite"""
     global YOSYS, BIN, CELLS_SIM
     ocs = Path(prefix) / "opt" / "oss-cad-suite"
     YOSYS = ocs / "bin" / "yosys"
@@ -87,7 +86,6 @@ def products(a, b):
 
 
 def body():
-    """the four products of a0, a1 written nibble by nibble to the LED register (s0 = 0x10000000)"""
     w = []
     for f3 in (0, 1, 2, 3):
         w.append(r_type(1, REG["a1"], REG["a0"], f3, REG["t1"]))
@@ -104,7 +102,6 @@ def xorshift(rd):
 
 
 def firmware():
-    """word 0: lui s0; word 1: jump over the subroutine; subroutine `body; ret`; main: corner pairs, then the loop"""
     sub = body() + [i_type(0, 1, 0, 0, op=0x67)]
     w = [lui(REG["s0"], 0x10000), jal(0, (2 + len(sub) - 1) * 4)] + sub
     call = lambda: jal(1, (2 - len(w)) * 4)
@@ -122,7 +119,6 @@ def firmware():
 
 
 def expected_leds(n):
-    """the LED nibble sequence the firmware writes (first n values)"""
     out = []
 
     def emit(a, b):
@@ -213,7 +209,7 @@ endmodule
 
 
 def main():
-    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0], epilog=defaults.SELECT_NOTE)
     ap.add_argument("--designs", nargs="*", default=["rv_mul", "rv_big"])
     ap.add_argument("--cycles", type=int, default=300000)
     ap.add_argument("--prefix", default=str(PREFIX), help="the ofx install whose yosys, plugins and Icarus are used")

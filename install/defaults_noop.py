@@ -42,6 +42,7 @@ CONFIG = {
     "crit_bel_repair": {"unchanged": ["blinky", "fir", "rv_soc"], "changed": []},
     "crit_reroute": {"unchanged": ["blinky"], "changed": ["fir", "rv_soc"]},
     "o5_exit": {"changed": ["blinky", "fir", "rv_soc"]},
+    "route_bundle": {"changed": ["fir", "rv_soc"]},
     "dsp_cases": ["preadd_shared", "xneg_inv", "clkpol_inv", "clkpol_neg_inv", "clkpol_rise", "inv_dsp", "init1_slice"],
     "dsp_pipeline": {"unchanged": ["blinky", "rv_soc", "fir"], "changed": []},
 }
@@ -119,8 +120,6 @@ def built(f):
 
 
 def kept_cells(js, top):
-    """Cells synth_depth must leave alone: everything but LUTs, MUXF7/8 and CARRY4 (flip-flops, memories, DSPs, I/O,
-    clock buffers), as a multiset of type + parameters."""
     j = json.loads(Path(js).read_text())
     m = j["modules"][top]
     out = {}
@@ -133,8 +132,6 @@ def kept_cells(js, top):
 
 
 def equiv_selftest(out):
-    """flow/equiv_seq_check.py: the sequential equivalence checks themselves fail known non-equivalent pairs (a flipped
-    INIT, a LUT bit only reachable when a register is 0, block RAM contents) and prove the equivalent ones"""
     r = subprocess.run([sys.executable, str(ROOT / "flow" / "equiv_seq_check.py"), "--run", "--out", str(out)],
                        capture_output=True, text=True)
     last = (r.stdout.strip().splitlines() or ["no output"])[-1]
@@ -142,10 +139,6 @@ def equiv_selftest(out):
 
 
 def dsp_check(prefix, p, out):
-    """flow/dsp_pipeline_check.py on the cases of the DSP fixes (install/patches/yosys-dsp-init 0002-0003 in the
-    default path, install/patches/yosys 0004-0007 under dsp_pipeline; docs/wip/synth-release.md): RTL, default netlist
-    and dsp_pipeline netlist simulated from power-up, strict off-vs-on check with the DSP48E1 modelled. Every case
-    failed with the plugins of release 0047"""
     cmd = [sys.executable, str(ROOT / "flow" / "dsp_pipeline_check.py"), "--prefix", str(prefix), "--plugins",
            str(p["plugins"]), "--out", str(out), "--cases"] + CONFIG["dsp_cases"]
     import shutil
@@ -163,10 +156,6 @@ def dsp_check(prefix, p, out):
 
 
 def check_dsp_pipeline_gate(p, out):
-    """[build] dsp_pipeline = true: ofx refuses it without the marker of the fixed xilinx_dsp_qor plugin, and with a
-    marker that names another sha256 than the plugin's, and accepts it with the install's marker; the option stays off
-    by default. xilinx_dsp_init.so (default path): a WARNING note without its marker or with a wrong one, none with the
-    install's marker. The prefix's own markers must match its plugins."""
     import shutil
     from types import SimpleNamespace
     marker, imarker = defaults.CONFIG["dsp_pipeline_marker"], defaults.CONFIG["dsp_init_marker"]
@@ -253,8 +242,6 @@ def check_dsp_pipeline_gate(p, out):
 
 
 def check_dfx_dsp_script(p):
-    """DFX builds (flow/build_pr_native.py) map multipliers with xilinx_dsp_init as `ofx build` does with dsp_init:
-    its synth_xilinx script with the plugin present equals ofx/defaults.py synth_script with only dsp_init on"""
     sys.path.insert(0, str(ROOT / "flow"))
     import build_pr_native as bpn
     so = p["plugins"] / defaults.CONFIG["default_plugins"]["dsp_init"]
@@ -268,9 +255,6 @@ def check_dfx_dsp_script(p):
 
 
 def depth_equiv(j0, j1, out):
-    """The synth_depth netlist against plain synth_xilinx's, from power-up, every output and every cycle:
-    flow/synth_timing_equiv.py check_regcorr (same flip-flops by name: next-state functions, unbounded), else the
-    strict sequential miter check_seq (ABC dprove). (ok, how)"""
     sys.path.insert(0, str(ROOT / "flow"))
     import shutil
     import synth_timing_equiv as eq
@@ -297,9 +281,6 @@ def depth_equiv(j0, j1, out):
 
 
 def check_dsp_pipeline(name, d, j_off, script_on, out, p, src):
-    """dsp_pipeline on vs off with the rest of the default synthesis (synth_depth off): identical yosys JSON on the
-    "unchanged" designs; on the "changed" ones a different netlist proven equivalent from power-up, every output every
-    cycle (flow/synth_timing_equiv.py check_pcorr, DSP48E1 modelled)"""
     spec = CONFIG["dsp_pipeline"]
     j_on = synth(name, d, script_on, out / "synth_dsp_pipeline", p, False, src=src)
     if not (built(j_off) and built(j_on)):
@@ -326,12 +307,6 @@ def check_dsp_pipeline(name, d, j_off, script_on, out, p, src):
 
 
 def check_synth_gate(prefix, p, out, dry):
-    """synth_depth = "auto" with the two-part timing gate (ofx/cli.py run_gate, defaults.gate_applies / synth_gate):
-    - plan: an explicit synth_depth (true / false / "timing") has no timing gate; a netlist without block RAM, or with
-      DSP48E1 while dsp_pipeline = false, never gets it (synth_redo's stock mapping stays, as before the gate);
-    - bram: the gate keeps the depth netlist (today's, byte for byte: cli.py renames the files, nothing is rewritten);
-    - hft_tick: no block RAM, so the gate never runs and the stock netlist stays;
-    - [build] ctl2d absent: no ctl2d step in the plan (the netlist is the one without the key)."""
     from types import SimpleNamespace
     xdc = Path("x.xdc")
 
@@ -392,7 +367,6 @@ def crp_moves(out):
 
 
 def cbr_counts(out):
-    """(critical cells, positions breaking a rule, positions repaired) from the crit-bel-repair log lines, or None."""
     for log in [out / "nextpnr.log", out.parent / f"{out.name}.log"] + sorted(out.glob("*.log")):
         if log.exists():
             t = log.read_text(errors="replace")
@@ -405,7 +379,7 @@ def cbr_counts(out):
 
 
 def check_crit_replace(p, out, dry, names=None):
-    on = dict(defaults.CONFIG["defaults"], crit_bel_repair=False, crit_reroute=False, o5_exit="off")
+    on = dict(defaults.CONFIG["defaults"], crit_bel_repair=False, crit_reroute=False, o5_exit="off", route_bundle=False)
     off = dict(on, crit_replace=False)
     t_on, t_off = defaults.tuning_args(on), defaults.tuning_args(off)
     key = defaults.CONFIG["crit_replace_key"]
@@ -438,7 +412,7 @@ def check_crit_replace(p, out, dry, names=None):
 
 
 def check_crit_bel_repair(p, out, dry, names=None):
-    on = dict(defaults.CONFIG["defaults"], crit_reroute=False, o5_exit="off")
+    on = dict(defaults.CONFIG["defaults"], crit_reroute=False, o5_exit="off", route_bundle=False)
     off = dict(on, crit_bel_repair=False)
     t_on, t_off = defaults.tuning_args(on), defaults.tuning_args(off)
     extra = defaults.CONFIG["crit_bel_repair_args"]
@@ -474,7 +448,6 @@ def check_crit_bel_repair(p, out, dry, names=None):
 
 
 def crr_counts(out):
-    """(connections searched, re-routes kept, pass reverted) from the critical re-route log lines, or None."""
     for log in [out / "nextpnr.log", out.parent / f"{out.name}.log"] + sorted(out.glob("*.log")):
         if log.exists():
             t = log.read_text(errors="replace")
@@ -486,7 +459,7 @@ def crr_counts(out):
 
 
 def check_crit_reroute(p, out, dry, names=None):
-    on = dict(defaults.CONFIG["defaults"], o5_exit="off")
+    on = dict(defaults.CONFIG["defaults"], o5_exit="off", route_bundle=False)
     off = dict(on, crit_reroute=False)
     t_on, t_off = defaults.tuning_args(on), defaults.tuning_args(off)
     extra = defaults.CONFIG["crit_reroute_args"]
@@ -522,7 +495,6 @@ def check_crit_reroute(p, out, dry, names=None):
 
 
 def o5x_counts(out):
-    """(LUTs marked, LUT candidates, flip-flops marked, FF candidates) from the o5-exit mark line, or None."""
     for log in [out / "nextpnr.log", out.parent / f"{out.name}.log"] + sorted(out.glob("*.log")):
         if log.exists():
             m = re.findall(r"o5-exit: (\d+) of (\d+) LUTs and (\d+) of (\d+) flip-flops that drive a LUT input",
@@ -533,7 +505,7 @@ def o5x_counts(out):
 
 
 def check_o5_exit(p, out, dry, names=None):
-    on = dict(defaults.CONFIG["defaults"])
+    on = dict(defaults.CONFIG["defaults"], route_bundle=False)
     off = dict(on, o5_exit="off")
     t_on, t_off = defaults.tuning_args(on), defaults.tuning_args(off)
     extra = ["-o", defaults.CONFIG["o5_exit_arg"].format(mode=on["o5_exit"])]
@@ -565,10 +537,6 @@ def check_o5_exit(p, out, dry, names=None):
 
 
 def check_o5_exit_plan(p, out):
-    """o5_exit through plan() / dfx_release() on fake toolchains built from this prefix: the default is strict only
-    with patches 0069, 0071, 0072, 0075 in BUILD-INFO and -o o5-exit-guard in the binary (else off with a note);
-    an explicit mode on a nextpnr without -o o5-exit is refused; o5_exit = "off" passes nothing; with placer_tuning
-    off the plan records "off"; ofx dfx builds never get the option."""
     import shutil
     from types import SimpleNamespace
     info0 = p["nextpnr"].parent.parent / defaults.CONFIG["build_info"]
@@ -631,6 +599,255 @@ def check_o5_exit_plan(p, out):
            f"{got['guard', 'notune_strict']} (with a note)")
     result(got["guard", "dfx"][0] == "dfx" and got["guard", "dfx"][1] == [] and got["guard", "dfx"][2],
            f"o5_exit plan: ofx dfx (release stack, explicit strict) passes no -o o5-exit: {got['guard', 'dfx']}")
+
+
+def check_route_bundle(p, out, dry, names=None):
+    on = dict(defaults.CONFIG["defaults"])
+    off = dict(on, route_bundle=False)
+    t_on, t_off = defaults.tuning_args(on), defaults.tuning_args(off)
+    extra = defaults.CONFIG["route_bundle_args"]
+    result(on["route_bundle"] is True and t_on == t_off + extra and
+           t_off == defaults.tuning_args(dict(on, route_bundle=False)) and
+           defaults.tuning_args(dict(off, o5_exit="off")) == defaults.tuning_args(dict(on, o5_exit="off"))[:-len(extra)],
+           f"route_bundle = false gives the crp + repair + re-route + o5-exit stack unchanged; the default appends "
+           f"{' '.join(extra)}")
+    result(defaults.CONFIG["all_off"]["route_bundle"] is False, "route_bundle is off with every option off")
+    spec = CONFIG["route_bundle"]
+    hold = (defaults.CONFIG["hold_fix_args"] + defaults.CONFIG["hold_fix_search_args"] +
+            defaults.CONFIG["hold_noclock_args"] + defaults.CONFIG["hold_shared_pin_args"] +
+            defaults.CONFIG["hold_warn_args"])
+    for name in spec["changed"]:
+        if names and name not in names:
+            continue
+        d = CONFIG["designs"][name]
+        src = ROOT / d.get("dir", f"designs/{name}")
+        pxdc = next(src.glob("*.xdc")) if d.get("dir") else None
+        stack = d.get("base_args", []) + ["--placer", "static", "--timing-allow-fail"] + defaults.nextpnr_args(on) + hold
+        f0 = pnr(name, d, stack + t_off, out / name / "stack_hold", p, dry, xdc=pxdc, chipdb=p["tuned_chipdb"])
+        f1 = pnr(name, d, stack + t_on, out / name / "stack_bundle", p, dry, xdc=pxdc, chipdb=p["tuned_chipdb"])
+        if dry:
+            continue
+        logs = []
+        for o in (out / name / "stack_hold", out / name / "stack_bundle"):
+            lg = [f for f in [o / "nextpnr.log", o.parent / f"{o.name}.log"] + sorted(o.glob("*.log")) if f.exists()]
+            logs.append(lg[0].read_text(errors="replace") if lg else "")
+        same = built(f0) and built(f1) and filecmp.cmp(f0, f1, shallow=False)
+        result(built(f0) and built(f1) and "timer-fix rcon" not in logs[0] and "timer-fix rcon" in logs[1],
+               f"route_bundle {name}: release placer stack with crp + repair + re-route + o5-exit and the hold fix "
+               f"builds with and without the bundle; the bundle side runs timer-fix rcon, .frames "
+               f"{'identical' if same else 'differ'}")
+
+
+def check_route_bundle_plan(p, out):
+    import shutil
+    from types import SimpleNamespace
+    info0 = p["nextpnr"].parent.parent / defaults.CONFIG["build_info"]
+    base_info = json.loads(info0.read_text()) if info0.exists() else {}
+    real = p["nextpnr"].read_bytes()
+    needles = defaults.CONFIG["default_nextpnr_options"]["route_bundle"]
+    if not all(n in real for n in needles):
+        result(False, f"route_bundle plan: {p['nextpnr']} lacks {[n.decode() for n in needles if n not in real]} "
+                      f"(run this check on a prefix with nextpnr patch 0082)")
+        return
+    bins = {"full": real, "noup": real.replace(b"upSearch", b"x" * 8),
+            "norcon": real.replace(b"timer-fix rcon", b"x" * 14)}
+    extra = defaults.CONFIG["route_bundle_args"]
+    got = {}
+    for tag in bins:
+        tc = out / f"tc_{tag}"
+        shutil.rmtree(tc, ignore_errors=True)
+        (tc / defaults.CONFIG["plugins"]).parent.mkdir(parents=True)
+        (tc / defaults.CONFIG["plugins"]).symlink_to(p["plugins"])
+        (tc / defaults.CONFIG["release_file"]).write_text("route-bundle plan test\n")
+        nb = tc / defaults.CONFIG["nextpnr_bin"]
+        nb.parent.mkdir(parents=True)
+        nb.write_bytes(bins[tag])
+        nb.chmod(0o755)
+        tuned = tc / defaults.CONFIG["tuned_chipdb"].format(fabric="xc7a50t")
+        tuned.parent.mkdir(parents=True, exist_ok=True)
+        tuned.symlink_to(p["tuned_chipdb"])
+        (tc / defaults.CONFIG["build_info"]).write_text(json.dumps(base_info))
+        for side, opts, part in (("default", None, CONFIG["part"]), ("off", {"route_bundle": False}, CONFIG["part"]),
+                                 ("explicit", {"route_bundle": True}, CONFIG["part"]),
+                                 ("nohold", {"hold_fix": False}, CONFIG["part"]),
+                                 ("hold_true", {"hold_fix": True}, CONFIG["part"]),
+                                 ("notune", {"placer_tuning": False}, CONFIG["part"]),
+                                 ("notune_explicit", {"placer_tuning": False, "route_bundle": True}, CONFIG["part"]),
+                                 ("a100t", None, "xc7a100tcsg324-1"), ("speed2", None, "xc7a35tcsg324-2")):
+            fabric = "xc7a100t" if part.startswith("xc7a100t") else "xc7a50t"
+            proj = SimpleNamespace(build_opts=opts, part=part, device={"fabric": fabric})
+            try:
+                pl = defaults.plan(proj, Path("x.xdc"), toolchain=tc)
+                args = pl["tuning_args"] + pl["nextpnr_args"]
+                n = sum(1 for i in range(len(args)) if args[i:i + len(extra)] == extra)
+                rest = [a for a in args if a in extra and a not in ("-o", "--router2-opt")]
+                note = [x for x in pl["notes"] if x.startswith("route_bundle")]
+                got[tag, side] = (pl["options"]["route_bundle"], n, len(rest) == len(extra) // 2 * n, bool(note),
+                                  pl["tuning_args"][-len(extra):] == extra)
+            except defaults.DefaultsError as e:
+                got[tag, side] = ("refused", str(e)[:60])
+        try:
+            v, _, why = defaults.dfx_release(SimpleNamespace(build_opts={"route_bundle": True}, part=CONFIG["part"],
+                                                             device={"fabric": "xc7a50t"}), toolchain=tc)
+            got[tag, "dfx"] = ("dfx", sum(1 for a in (v or {}).get("args", []) if a in extra and a not in
+                                          ("-o", "--router2-opt")), v is not None)
+        except defaults.DefaultsError as e:
+            got[tag, "dfx"] = ("refused", str(e)[:60], False)
+        shutil.rmtree(tc, ignore_errors=True)
+    result(got["full", "default"] == (True, 1, True, False, True) and
+           got["full", "hold_true"] == (True, 1, True, False, True),
+           f"route_bundle plan: default with every needle: {got['full', 'default']} (on, the bundle once, last in the "
+           f"tuning arguments); hold_fix = true: {got['full', 'hold_true']}")
+    result(got["noup", "default"][:4] == (False, 0, True, True) and got["norcon", "default"][:4] == (False, 0, True, True),
+           f"route_bundle plan: default without upSearch: {got['noup', 'default']}; without timer-fix rcon: "
+           f"{got['norcon', 'default']} (off with a note)")
+    result(got["noup", "explicit"][0] == "refused" and got["norcon", "explicit"][0] == "refused" and
+           got["full", "explicit"] == (True, 1, True, False, True),
+           f"route_bundle plan: explicit true without upSearch: {got['noup', 'explicit']}; without timer-fix rcon: "
+           f"{got['norcon', 'explicit']}; with both: {got['full', 'explicit']}")
+    result(got["full", "off"][:4] == (False, 0, True, False),
+           f"route_bundle plan: route_bundle = false passes nothing: {got['full', 'off']}")
+    result(got["full", "nohold"][:4] == (False, 0, True, True),
+           f"route_bundle plan: hold_fix = false: off with a note: {got['full', 'nohold']}")
+    result(got["full", "notune"][:4] == (False, 0, True, False) and got["full", "notune_explicit"][:4] == (False, 0, True, True),
+           f"route_bundle plan: placer_tuning = false: default {got['full', 'notune']}, explicit true "
+           f"{got['full', 'notune_explicit']} (with a note)")
+    result(got["full", "a100t"][:3] == (False, 0, True) and got["full", "speed2"][:3] == (False, 0, True),
+           f"route_bundle plan: other parts get no bundle (no timer-fix=rcon outside xc7a35t-1 / xc7a50t-1): xc7a100t "
+           f"{got['full', 'a100t']}, xc7a35t-2 {got['full', 'speed2']}")
+    result(got["full", "dfx"] == ("dfx", 0, True),
+           f"route_bundle plan: ofx dfx (release stack, explicit true) passes none of the bundle: {got['full', 'dfx']}")
+
+
+def check_hold_noclock_plan(p, out):
+    import shutil
+    from types import SimpleNamespace
+    info0 = p["nextpnr"].parent.parent / defaults.CONFIG["build_info"]
+    base_info = json.loads(info0.read_text()) if info0.exists() else {}
+    real = p["nextpnr"].read_bytes()
+    needle = defaults.CONFIG["hold_noclock_needle"]
+    if needle not in real:
+        result(False, f"hold_noclock plan: {p['nextpnr']} lacks {needle.decode()} (run this check on a prefix with "
+                      f"nextpnr patch 0084)")
+        return
+    bins = {"full": real, "nonc": real.replace(needle, b"x" * len(needle))}
+    got = {}
+    for tag in bins:
+        tc = out / f"tc_{tag}"
+        shutil.rmtree(tc, ignore_errors=True)
+        (tc / defaults.CONFIG["plugins"]).parent.mkdir(parents=True)
+        (tc / defaults.CONFIG["plugins"]).symlink_to(p["plugins"])
+        (tc / defaults.CONFIG["release_file"]).write_text("hold-noclock plan test\n")
+        nb = tc / defaults.CONFIG["nextpnr_bin"]
+        nb.parent.mkdir(parents=True)
+        nb.write_bytes(bins[tag])
+        nb.chmod(0o755)
+        tuned = tc / defaults.CONFIG["tuned_chipdb"].format(fabric="xc7a50t")
+        tuned.parent.mkdir(parents=True, exist_ok=True)
+        tuned.symlink_to(p["tuned_chipdb"])
+        (tc / defaults.CONFIG["build_info"]).write_text(json.dumps(base_info))
+        for side, opts, part in (("default", None, CONFIG["part"]), ("warn", {"hold_fix": "warn"}, CONFIG["part"]),
+                                 ("hold_true", {"hold_fix": True}, CONFIG["part"]),
+                                 ("nohold", {"hold_fix": False}, CONFIG["part"]),
+                                 ("a100t", None, "xc7a100tcsg324-1")):
+            fabric = "xc7a100t" if part.startswith("xc7a100t") else "xc7a50t"
+            proj = SimpleNamespace(build_opts=opts, part=part, device={"fabric": fabric})
+            try:
+                args = defaults.plan(proj, Path("x.xdc"), toolchain=tc)["nextpnr_args"]
+                n = args.count("hold-noclock")
+                after = n == 1 and args.index("hold-noclock") >= 3 and \
+                    args[args.index("hold-noclock") - 3:args.index("hold-noclock") + 1] == \
+                    defaults.CONFIG["hold_fix_search_args"] + defaults.CONFIG["hold_noclock_args"]
+                got[tag, side] = (n, after, "hold-model" in args)
+            except defaults.DefaultsError as e:
+                got[tag, side] = ("refused", str(e)[:60])
+        try:
+            v, _, why = defaults.dfx_release(SimpleNamespace(build_opts=None, part=CONFIG["part"],
+                                                             device={"fabric": "xc7a50t"}), toolchain=tc)
+            got[tag, "dfx"] = ("dfx", (v or {}).get("args", []).count("hold-noclock"), v is not None)
+        except defaults.DefaultsError as e:
+            got[tag, "dfx"] = ("refused", str(e)[:60], False)
+        shutil.rmtree(tc, ignore_errors=True)
+    result(got["full", "default"] == (1, True, True) and got["full", "warn"] == (1, True, True) and
+           got["full", "hold_true"] == (1, True, True),
+           f"hold_noclock plan: with the option in nextpnr, hold fix default {got['full', 'default']}, \"warn\" "
+           f"{got['full', 'warn']}, true {got['full', 'hold_true']} (once, right after -o hold-fix-search)")
+    result(got["nonc", "default"] == (0, False, True) and got["nonc", "hold_true"] == (0, False, True),
+           f"hold_noclock plan: nextpnr without the option: default {got['nonc', 'default']}, hold_fix = true "
+           f"{got['nonc', 'hold_true']} (not passed, not refused)")
+    result(got["full", "nohold"] == (0, False, False) and got["full", "a100t"][0] == 0,
+           f"hold_noclock plan: hold_fix = false {got['full', 'nohold']}, xc7a100t {got['full', 'a100t']}: not passed")
+    result(got["full", "dfx"] == ("dfx", 0, True),
+           f"hold_noclock plan: ofx dfx (release stack) passes no -o hold-noclock: {got['full', 'dfx']}")
+
+
+def check_hold_shared_pin_plan(p, out):
+    import shutil
+    from types import SimpleNamespace
+    info0 = p["nextpnr"].parent.parent / defaults.CONFIG["build_info"]
+    base_info = json.loads(info0.read_text()) if info0.exists() else {}
+    real = p["nextpnr"].read_bytes()
+    needle = defaults.CONFIG["hold_shared_pin_needle"]
+    nc = defaults.CONFIG["hold_noclock_needle"]
+    if needle not in real or nc not in real:
+        result(False, f"hold_shared_pin plan: {p['nextpnr']} lacks {needle.decode()} or {nc.decode()} (run this check "
+                      f"on a prefix with nextpnr patches 0067 and 0084)")
+        return
+    bins = {"full": real, "nosp": real.replace(needle, b"x" * len(needle)),
+            "nonc": real.replace(nc, b"x" * len(nc))}
+    sp = defaults.CONFIG["hold_shared_pin_args"]
+    before = {"full": defaults.CONFIG["hold_noclock_args"], "nonc": defaults.CONFIG["hold_fix_search_args"]}
+    got = {}
+    for tag in bins:
+        tc = out / f"tc_{tag}"
+        shutil.rmtree(tc, ignore_errors=True)
+        (tc / defaults.CONFIG["plugins"]).parent.mkdir(parents=True)
+        (tc / defaults.CONFIG["plugins"]).symlink_to(p["plugins"])
+        (tc / defaults.CONFIG["release_file"]).write_text("hold-shared-pin plan test\n")
+        nb = tc / defaults.CONFIG["nextpnr_bin"]
+        nb.parent.mkdir(parents=True)
+        nb.write_bytes(bins[tag])
+        nb.chmod(0o755)
+        tuned = tc / defaults.CONFIG["tuned_chipdb"].format(fabric="xc7a50t")
+        tuned.parent.mkdir(parents=True, exist_ok=True)
+        tuned.symlink_to(p["tuned_chipdb"])
+        (tc / defaults.CONFIG["build_info"]).write_text(json.dumps(base_info))
+        for side, opts, part in (("default", None, CONFIG["part"]), ("warn", {"hold_fix": "warn"}, CONFIG["part"]),
+                                 ("hold_true", {"hold_fix": True}, CONFIG["part"]),
+                                 ("nohold", {"hold_fix": False}, CONFIG["part"]),
+                                 ("a100t", None, "xc7a100tcsg324-1")):
+            fabric = "xc7a100t" if part.startswith("xc7a100t") else "xc7a50t"
+            proj = SimpleNamespace(build_opts=opts, part=part, device={"fabric": fabric})
+            try:
+                args = defaults.plan(proj, Path("x.xdc"), toolchain=tc)["nextpnr_args"]
+                n = args.count(sp[1])
+                i = args.index(sp[1]) if n else -1
+                pre = before.get(tag, [])
+                after = n == 1 and i >= len(pre) + 1 and args[i - len(pre) - 1:i + 1] == pre + sp
+                got[tag, side] = (n, after, "hold-model" in args)
+            except defaults.DefaultsError as e:
+                got[tag, side] = ("refused", str(e)[:60])
+        try:
+            v, _, why = defaults.dfx_release(SimpleNamespace(build_opts=None, part=CONFIG["part"],
+                                                             device={"fabric": "xc7a50t"}), toolchain=tc)
+            got[tag, "dfx"] = ("dfx", (v or {}).get("args", []).count(sp[1]), v is not None)
+        except defaults.DefaultsError as e:
+            got[tag, "dfx"] = ("refused", str(e)[:60], False)
+        shutil.rmtree(tc, ignore_errors=True)
+    result(all(got["full", s] == (1, True, True) for s in ("default", "warn", "hold_true")),
+           f"hold_shared_pin plan: with the option in nextpnr, hold fix default {got['full', 'default']}, \"warn\" "
+           f"{got['full', 'warn']}, true {got['full', 'hold_true']} (once, right after -o hold-noclock)")
+    result(got["nonc", "default"] == (1, True, True) and got["nonc", "hold_true"] == (1, True, True),
+           f"hold_shared_pin plan: nextpnr without hold-noclock: default {got['nonc', 'default']}, hold_fix = true "
+           f"{got['nonc', 'hold_true']} (once, right after -o hold-fix-search)")
+    result(got["nosp", "default"] == (0, False, True) and got["nosp", "hold_true"] == (0, False, True),
+           f"hold_shared_pin plan: nextpnr without the option: default {got['nosp', 'default']}, hold_fix = true "
+           f"{got['nosp', 'hold_true']} (not passed, not refused)")
+    result(got["full", "nohold"] == (0, False, False) and got["full", "a100t"][0] == 0,
+           f"hold_shared_pin plan: hold_fix = false {got['full', 'nohold']}, xc7a100t {got['full', 'a100t']}: not "
+           f"passed")
+    result(got["full", "dfx"] == ("dfx", 0, True),
+           f"hold_shared_pin plan: ofx dfx (release stack) passes no -o hold-shared-pin: {got['full', 'dfx']}")
 
 
 def check_candidates(names, p, out, dry):
@@ -732,6 +949,10 @@ def main():
     check_crit_reroute(p, out / "crit_replace", dry, a.designs)
     check_o5_exit(p, out / "crit_replace", dry, a.designs)
     check_o5_exit_plan(p, out / "o5_exit_plan")
+    check_route_bundle(p, out / "crit_replace", dry, a.designs)
+    check_route_bundle_plan(p, out / "route_bundle_plan")
+    check_hold_noclock_plan(p, out / "hold_noclock_plan")
+    check_hold_shared_pin_plan(p, out / "hold_shared_pin_plan")
     for name in a.designs:
         d = CONFIG["designs"][name]
         on_args = defaults.nextpnr_args(dict(on, **{k: False for k in d.get("changed_by", [])}))

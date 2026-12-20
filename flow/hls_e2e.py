@@ -1,6 +1,4 @@
 #!/usr/bin/env python3
-"""End-to-end check of `ofx hls` (scratch projects in build/hls_e2e; docs/hls.md "Checks"): isqrt example, and a two-kernel project (fir with a
-ROM + dotprod) through ofx hls --sim and ofx build to a bitstream; ROM contents checked in yosys."""
 import json
 import os
 import re

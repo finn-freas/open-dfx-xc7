@@ -47,7 +47,6 @@ PARTPIN_RE = re.compile(r"^\s*set_property\s+(?:-dict\s+\{\s*)?(HD\.PARTPIN_(?:L
 
 
 def xdc_partpins(path):
-    """HD.PARTPIN_LOCS / HD.PARTPIN_RANGE lines of a Vivado XDC: [(line, prop, value tokens, pin patterns)]."""
     out = []
     for k, line in enumerate(Path(path).read_text().splitlines(), 1):
         line = line.split("#", 1)[0].strip() if not line.lstrip().startswith("#") else ""
@@ -67,7 +66,6 @@ def xdc_partpins(path):
 
 
 def tile_rect(grid, spec):
-    """INT tiles of a Vivado range: SLICE_/RAMB/DSP site ranges (region.region_tiles) or INT_L/INT_R tile ranges."""
     tiles = set()
     for part in spec:
         if part.startswith("INT_"):
@@ -85,7 +83,6 @@ def tile_rect(grid, spec):
 
 
 def apply_xdc(nets, grid, path):
-    """Restrict each constrained net's candidate tiles; returns the record written to the .json."""
     inst = CONFIG["rm_inst"]
     names = {f"{inst}/{n['port']}[{n['bit']}]": n for n in nets}
     names |= {f"{inst}/{n['port']}": n for n in nets if n["width"] == 1}
@@ -114,7 +111,6 @@ def apply_xdc(nets, grid, path):
 
 
 def glob_escape(q):
-    """Vivado get_pins pattern -> fnmatch: '*' and '?' are wildcards, brackets are literal."""
     return "".join("[[]" if ch == "[" else "[]]" if ch == "]" else ch for ch in q)
 
 

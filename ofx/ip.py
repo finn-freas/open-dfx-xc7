@@ -1,4 +1,3 @@
-"""`[[ip.clk]]`, `[[ip.fifo]]`, `[[ip.bram]]` in ofx.toml: generated into <build>/ip/ and added to the sources."""
 import json
 from pathlib import Path
 
@@ -12,7 +11,6 @@ class IpError(Exception):
 
 
 def fifo_props(t):
-    """ofx.toml keys -> fifo_generator property names (Vivado's names are accepted as they are)."""
     m = {"impl": "Fifo_Implementation", "width": "Input_Data_Width", "depth": "Input_Depth",
          "almost_full": "Almost_Full_Flag", "almost_empty": "Almost_Empty_Flag", "valid": "Valid_Flag",
          "overflow": "Overflow_Flag", "underflow": "Underflow_Flag", "data_count": "Data_Count",
@@ -55,7 +53,6 @@ def gen_bram(t, base):
 
 
 def gen_all(proj, out, dry):
-    """Returns (verilog files, inputs) for every [[ip.*]] entry."""
     ip = proj.raw.get("ip", {})
     files, inputs = [], []
     for kind in ("clk", "fifo", "bram"):

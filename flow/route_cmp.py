@@ -49,7 +49,6 @@ def path_net_delay(pins, nd):
 
 
 def compare(a, b):
-    """Paths of run a; their net delay under a's routing and under b's routing (same pins)."""
     pa, na, nb = paths(a), net_delays(a), net_delays(b)
     if not pa or na is None or nb is None:
         return None

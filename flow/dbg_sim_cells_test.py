@@ -156,7 +156,6 @@ CONFIG = {
 
 
 def run_sim(tag, top, files, own, lib, out, timeout=600):
-    """iverilog + vvp; returns (output text, compiled, {RESULT name: (checks, errors)})."""
     vvp = out / f"{tag}.vvp"
     r = subprocess.run([str(debug.CONFIG["iverilog"]), "-g2012", "-o", str(vvp), "-s", top] + [str(f) for f in files]
                        + [str(f) for f in own] + ["-l", str(lib)], capture_output=True, text=True)
@@ -168,7 +167,6 @@ def run_sim(tag, top, files, own, lib, out, timeout=600):
 
 
 def judge(name, text, compiled, res):
-    """(ok, failed check: True when a check failed / an expected line is missing, message)."""
     if not compiled:
         return False, False, "no result (compile error)"
     bad = {n: v for n, v in res.items() if v[1] or v[0] < 2}
@@ -186,7 +184,6 @@ def judge(name, text, compiled, res):
 
 
 def binding(own, lib, out):
-    """n_cells through synthesis and the JSON netlist round trip of `ofx debug`, against its RTL."""
     b = CONFIG["bind"]
     top = b["top"]
     m = re.search(rf"^module {top}\b.*?^endmodule\n", CONFIG["src"].read_text(), re.M | re.S)

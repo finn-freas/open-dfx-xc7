@@ -51,7 +51,6 @@ CONFIG = {
 
 
 def vref(*parts):
-    """First existing Vivado reference path among the batch work dirs (vivado/ip_fb_ref.tcl runs in batches)."""
     for d in CONFIG["vivado_fb"]:
         if d.joinpath(*parts).exists():
             return d.joinpath(*parts)
@@ -153,8 +152,6 @@ def measure(edges_file, n, fin):
 
 
 def phase_dev(x, o, fin):
-    """Signed deviation of (rising edge after the input edge) from phase/360 * output period, modulo the common
-    period of the input and output clocks."""
     import math
     tin = round(1e6 / fin)
     g = math.gcd(tin, round(x["period_ps"])) or 1
@@ -164,8 +161,6 @@ def phase_dev(x, o, fin):
 
 
 def phase_ok(m, outs, fin, rel_tol=60, abs_tol=400):
-    """Relative phase of every output to CLKOUT0 within rel_tol ps; the common offset to the input clock (the
-    unisim model's compensation) within abs_tol ps and recorded."""
     devs = [phase_dev(x, o, fin) for x, o in zip(m, outs)]
     for x, d in zip(m, devs):
         x["phase_dev_ps"] = round(d, 1)
@@ -463,7 +458,6 @@ reg_b = {str(reg_b).lower()}
 
 
 def fasm_brams(fasm):
-    """{tile: {feature: int}} for the BRAM INIT/INITP features (decoded bitstream)."""
     out = {}
     for ln in Path(fasm).read_text().splitlines():
         m = re.match(r"(BRAM_[LR]_X\d+Y\d+)\.(RAMB18_Y[01]\.INITP?_[0-9A-F]{2})\[(\d+):(\d+)\]\s*=\s*\d+'b([01]+)", ln)

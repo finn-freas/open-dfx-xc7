@@ -135,7 +135,6 @@ def noop(name, d):
 
 
 def noop_fix(name, d):
-    """tmrfix without -o vivado-timing against timrep: the same FASM and the same report."""
     top = d["top"]
     a, b = CONFIG["out"] / name / "timrep_paths", CONFIG["out"] / name / "tmrfix_paths"
     if not ((a / f"{top}.fasm").exists() and (b / f"{top}.fasm").exists()):

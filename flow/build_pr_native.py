@@ -152,10 +152,6 @@ def run(name, out, cmd, dry, ok=(0,)):
 
 
 def run_pnr(name, d, top, cmd, dry):
-    """run() for the build_openxc7 build cmd in d, skipped on its bitstream. A bitstream made before build_openxc7
-    kept nextpnr's exit code (no nextpnr.rc) after a nextpnr run that failed timing (an ERROR timing line in its log:
-    a re-run then skipped that nextpnr on its fasm) is removed first, so build_openxc7 runs nextpnr again. Only that
-    evidence counts here: an error count alone can come from an error nextpnr caught before it went on to exit 0."""
     bit = d / f"{top}.bit"
     if not dry and bit.exists() and not (d / build_openxc7.CONFIG["rc_file"]).exists() and failed_timing(d):
         print(f"[redo] {name}: {bit.name} was made from a nextpnr run that failed timing")
@@ -164,7 +160,6 @@ def run_pnr(name, d, top, cmd, dry):
 
 
 def failed_timing(d):
-    """Whether nextpnr.log in d has a timing miss reported as an error (a run without --timing-allow-fail: exit 1)."""
     try:
         text = (d / "nextpnr.log").read_text(errors="replace")
     except OSError:
@@ -178,9 +173,6 @@ HOLD_LEFT = re.compile(r"(Warning|ERROR): Hold/min time violation: \d+ remain af
 
 
 def post_fix_lines(text):
-    """The lines of a nextpnr log that carry its timing verdict: all of them, except that after a hold-fix verdict
-    line the hold / min time violation lines are replaced by that verdict (one line when violations remain: a Warning
-    when nextpnr logged it as one, --timing-allow-fail, otherwise an ERROR)."""
     lines = text.splitlines()
     verdicts = [HOLD_VERDICT.match(l) for l in lines]
     last = [m for m in verdicts if m]
@@ -195,10 +187,6 @@ def post_fix_lines(text):
 
 
 def timing_misses(d):
-    """Why nextpnr would have failed the build in d without --timing-allow-fail ([] = it meets timing): the timing
-    lines that option turns from errors into warnings (common/kernel/timing_log.cc: a clock or clock pair below its
-    target, a max delay over its requirement, a hold / min time violation), anywhere in its nextpnr.log as nextpnr's
-    own verdict counts every timing report of the run."""
     log = d / "nextpnr.log"
     if not log.exists():
         return [f"no {log.name}"]
@@ -216,8 +204,6 @@ def fmax_of(d):
 
 
 def pick(label, cands, allow_fail=False):
-    """(the candidate build with the highest Fmax among those that meet timing, Fmax of each, timing misses of each);
-    exits when none meets timing, unless allow_fail (then the fastest)."""
     scores = {c.name: fmax_of(c) for c in cands}
     misses = {c.name: timing_misses(c) for c in cands}
     if all(misses.values()) and not allow_fail:
@@ -228,10 +214,6 @@ def pick(label, cands, allow_fail=False):
 
 
 def select_build(label, cands, dst, top, dry, allow_fail=False):
-    """Copy the candidate build with the highest Fmax (nextpnr timer) among those that meet timing to dst; record
-    the choice. Candidates are built with --timing-allow-fail, so one that misses timing does not end the flow
-    before the next is built; the timing verdict is taken here, on the candidates: none meets timing -> stop
-    (with allow_fail: the fastest one is taken). flow/dfx_select_test.py tests it."""
     if (dst / f"{top}.bit").exists():
         return dst
     print(f"[{'dry' if dry else 'run'}] select {label}: best of {[c.name for c in cands]} -> {dst.name}")
@@ -268,13 +250,6 @@ FRONTEND = {"mode": "auto", "cache": {}, "dir": None, "slang_args": [], "incdir"
 
 
 def read_srcs(files, top=None, plain=(), slang_top=True):
-    """The yosys commands that read one set of design sources (the static design, or the shell and an RM file). With
-    --frontend auto: the `read_verilog -sv` the flow always used when the built-in parser reads and elaborates the set;
-    only when it fails in the front end (build_openxc7.failed_in_frontend) is the set read by yosys-slang with the
-    options `ofx build` uses. One choice per file set, recorded in frontend_dfx.json next to the outputs. plain: files
-    of the set that are always read by the built-in parser (the generated shell and the stub of the RM: they instantiate
-    Xilinx primitives with parameters, which yosys-slang has no cell library for) and before the others, so that the
-    design read by yosys-slang instantiates their modules."""
     files = files.split() if isinstance(files, str) else files
     files = [str(f) for f in files]
     key = (tuple(files), top)
@@ -330,8 +305,6 @@ def read_srcs(files, top=None, plain=(), slang_top=True):
 
 
 def check_sources(a):
-    """Every source file of the static design and of the RMs this run builds exists, before any synthesis starts: a
-    missing file fails at once, not after other modules were synthesized (and never next to an old netlist)."""
     src = ROOT / "designs" / CONFIG["src"]
     rmsrc = ROOT / "designs" / CONFIG["rm_dir"]
     names = [src / f for f in CONFIG["static_rtl"]]
@@ -346,8 +319,6 @@ def check_sources(a):
 
 
 def synth_xilinx(top, flags=""):
-    """synth_xilinx for the static design or an RM: with the release plugin xilinx_dsp_init in the toolchain its
-    map_dsp step runs xilinx_dsp_init (CONFIG["map_dsp"]), otherwise the plain command."""
     base = f"synth_xilinx -flatten -abc9 -arch xc7{' ' + flags if flags else ''} -top {top}"
     so = ROOT / CONFIG["dsp_init_plugin"]
     if not so.exists():

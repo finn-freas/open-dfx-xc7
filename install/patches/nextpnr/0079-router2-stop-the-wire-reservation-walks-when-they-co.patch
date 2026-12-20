@@ -1,0 +1,51 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Finn Freas <215077526+finn-freas@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 14:57:50 -0500
+Subject: [PATCH] router2: stop the wire reservation walks when they come back
+ to a wire (no endless loop on a cycle of the routing graph)
+
+A hold-fix re-route (bram, seed 233) hung in find_all_reserved_wires: the sink walk of a hold buffer net into a
+RAMB36 address pin went round the BRAM address cascade of the column (4 wires) forever, the other ways in being bound
+to GND or to the old net. A walk that does not come back to a wire is unchanged.
+---
+ common/route/router2.cc | 18 ++++++++++++++++++
+ 1 file changed, 18 insertions(+)
+
+diff --git a/common/route/router2.cc b/common/route/router2.cc
+index 198eb09..812033a 100644
+--- a/common/route/router2.cc
++++ b/common/route/router2.cc
+@@ -1142,7 +1142,14 @@ struct Router2
+                 log("   with driver wire %s\n", ctx->nameOfWire(src));
+             }
+ 
++            pool<WireId> walked;
+             while (!done) {
++                if (!walked.insert(cursor).second) {
++                    log_warning("router2: the reservation walk of net %s's driver path comes back to wire %s; it "
++                                "stops there.\n",
++                                ctx->nameOf(net), ctx->nameOfWire(cursor));
++                    break;
++                }
+                 auto &wd = wire_data(cursor);
+                 if (ctx->debug)
+                     log("      %s (driver output)\n", ctx->nameOfWire(cursor));
+@@ -1189,7 +1196,18 @@ struct Router2
+                     ctx->nameOf(usr.port), ctx->nameOf(net));
+                 log("   with sink wire %s\n", ctx->nameOfWire(ad.sink_wire));
+             }
++
++
++
++            pool<WireId> walked;
+             while (!done) {
++                if (!walked.insert(cursor).second) {
++                    log_warning("router2: the reservation walk of arc %d (%s.%s) of net %s comes back to wire %s; it "
++                                "stops there.\n",
++                                i.idx(), ctx->nameOf(usr.cell), ctx->nameOf(usr.port), ctx->nameOf(net),
++                                ctx->nameOfWire(cursor));
++                    break;
++                }
+                 auto &wd = wire_data(cursor);
+                 if (ctx->debug)
+                     log("      %s (sink input)\n", ctx->nameOfWire(cursor));

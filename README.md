@@ -50,6 +50,13 @@ computer so far. There are presets for more boards now (other Artys, Basys 3, Cm
 `bin/ofx boards` lists them), same deal: install the chipdb for the part with `--devices`, and none of them have
 been on real hardware either. Everything `ofx` can do is in `docs/ofx.md`.
 
+`ofx build` has a bunch of defaults on top of the plain open flow, each one measured (the "Release defaults" table in
+`docs/ofx.md` has the numbers and which timer they're from): DSP pipelining and a depth-aware LUT mapping in yosys
+(where another mapping looks faster it places and routes both and keeps the faster one), the static placer with
+timing I fitted against Vivado, a few critical-path passes, a routing bundle that routes on computed timing, a hold
+fix, and a second and third seed when the first one misses timing. Most of that only applies on the xc7a35t / xc7a50t
+die for now, and with all of it off you get the plain flow.
+
 The install gets a bunch of stuff: nextpnr (openXC7, with my patches on top), the Project X-Ray tools and
 database, the chipdbs, byteman, openFPGALoader with `--partial`, and a pinned yosys (oss-cad-suite) with my
 plugins, all from pinned versions. If it breaks,

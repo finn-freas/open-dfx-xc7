@@ -1,9 +1,3 @@
-"""
-Writes a copy of yosys's techlibs/xilinx/cells_sim.v whose DSP48E1 model honours IS_CLK_INVERTED (the stock model
-stops with $fatal on it): every register of the model is clocked by CLK ^ IS_CLK_INVERTED. Only the DSP48E1 module
-is changed; the RTL and the synthesized netlists of the test are both simulated against this one library.
-usage: mk_sim_lib.py <yosys share dir>/xilinx/cells_sim.v <out.v>
-"""
 import sys
 
 

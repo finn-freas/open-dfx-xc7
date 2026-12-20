@@ -1,4 +1,3 @@
-"""`ofx ip ...` and `ofx debug ...` subcommands."""
 import json
 import subprocess
 import sys

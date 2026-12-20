@@ -1,11 +1,3 @@
-"""Prototype "ctl2d" (control signal back into D where it is the binding late pin), two passes + a per-wire keep check.
-
-  python3 build/syn3/proto.py DESIGN BASE_RECIPE [--margin 1.0]
-
-pass 1 = BASE_RECIPE; selection = sel.select(margin); pass 2 = BASE + s3.unmap(selection); per Q wire, the pin-aware
-worst figure (sel.PEN) before / after; wires that got worse by > 0.05 ns are dropped and pass 3 runs with the rest.
-Prints the recipe name of the final netlist (or BASE when nothing is kept).
-"""
 import argparse
 import sys
 from collections import defaultdict
@@ -30,8 +22,6 @@ def per_wire(js):
 
 
 def hw_inits(js, names):
-    """wire -> power-up bits (MSB first) of the flip-flops driving it in netlist js: INIT if 0 / 1, else the
-    primitive default (FDSE / FDPE 1, FDRE / FDCE 0); x where a bit has no flip-flop driver."""
     m = sd.top_module(js)
     ff = {}
     for c in m["cells"].values():

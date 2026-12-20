@@ -1,12 +1,3 @@
-"""Synthesis gap against Vivado's own netlist on the same RTL.
-
-  synth_gap.py stats --designs rv_soc rv_mul rv_big bram hft_tick [--recipes base syn2]   netlist features
-  synth_gap.py paths --designs ... [--recipe syn2] [-n 50]                                per-endpoint depth, matched
-
-Netlists: Vivado = synth_design + opt_design of the RTL (build/syndepth/<design>/netlist.v, read through
-synth_depth.vref_json); ours = flow/synth_depth.py recipes (synth_timing cache). Depth figures use
-synth_depth.analyse (placement-free model: one figure per cell arc, 0.5 ns per net).
-"""
 import argparse
 import re
 import statistics
@@ -44,8 +35,6 @@ _script = st.script
 
 
 def _script_sg(top, o, period_ps, clkbuf_pass=None):
-    """st.script with the sg hooks, keyed on scratchpad markers so that the recipe's script (and cache key) says so:
-    sg.share 1 = `share -aggressive; opt` between synth_xilinx's coarse and map_memory steps."""
     s = _script(top, o, period_ps, clkbuf_pass)
     if "scratchpad -set sg.share 1" in s:
         sx = f"synth_xilinx -flatten -abc9 -arch xc7 -top {top}"
@@ -63,7 +52,6 @@ _sd_synth = sd.synth
 
 
 def _synth_sg(design, recipe, dry):
-    """synth_depth.synth with the black-box delay box for recipes with sg_bb (the box library file is swapped)."""
     if not sd.RECIPES.get(recipe, {}).get("sg_bb"):
         return _sd_synth(design, recipe, dry)
     orig = sd.ramdly_pre
@@ -126,7 +114,6 @@ def lut_inputs(c):
 
 
 def pairable(m):
-    """Greedy upper bound of LUT pairs that fit one LUT6_2 (union of inputs <= 5, both <= 5 inputs)."""
     luts = {n: frozenset(lut_inputs(c)) for n, c in m["cells"].items() if sd.LUT_RE.match(c["type"]) and c["type"] != "INV"}
     small = {n: s for n, s in luts.items() if len(s) <= 5}
     by_in = defaultdict(list)
@@ -229,7 +216,6 @@ def stats(js):
 
 
 def norm_viv(name):
-    """Vivado cell name -> RTL register bit key: u_cpu/reg_out_reg[26] -> u_cpu.reg_out[26]."""
     n = name.replace("/", ".")
     n = re.sub(r"_rep(__\d+)?$", "", n)
     n = re.sub(r"_reg((\[\d+\])*)$", r"\1", n)
@@ -243,7 +229,6 @@ def norm_ours_net(name, idx, width):
 
 
 def ours_ff_keys(m):
-    """FF cell -> key from the public name of its Q net."""
     bitname = {}
     for nm, nn in m["netnames"].items():
         if nm.startswith("$") or nn.get("hide_name"):
@@ -282,8 +267,6 @@ def per_cell(js):
 
 
 def read_paths(path, n):
-    """The first n distinct endpoint cells of a paths_noicap.txt (slack, route, logic, pin list) or a
-    worst_paths.txt (slack, start pin, end pin), ICAP paths left out."""
     rows = []
     seen = set()
     if not path.exists():

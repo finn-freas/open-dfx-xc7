@@ -1,11 +1,3 @@
-"""
-LUT-RAM / SRL timing arcs: place and route a benchmark again from its netlist with the
-options of a finished build (its status.json command), a chosen binary and chipdb and seeds, to see what the new
-arcs do to the build itself (timing-driven placement and routing see them), not only to the timer.
-
-  lram_fullbuild.py TAG CHIPDB_DIR BUILD_DIR... --bin BINARY [--seeds 1,2,3] [--run]
-  output: build/lram/full/TAG/<design>_s<seed>/{nextpnr.log,report.json,<design>.fasm,done.json}; restartable
-"""
 import argparse
 import json
 import os

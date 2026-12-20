@@ -1,8 +1,3 @@
-"""Table for docs/dreamplace-eval.md: per design and variant, Vivado Fmax on the exact nextpnr implementation
-(flow/exact_src.py, Vivado routes; Vivado timer), nextpnr Fmax (nextpnr timer), nextpnr HPWL after legalisation,
-routed wires, and runtimes (DREAMPlaceFPGA GP, nextpnr total). Vivado's own placement (vref) as reference.
-usage: python3 flow/dpf_summary.py [--variants ...] [--designs ...]
-"""
 import argparse
 import json
 import re

@@ -46,8 +46,6 @@ def run(cmd, log, cwd=ROOT):
 
 
 def hw_init(js, dst, public=()):
-    """INIT of every flip-flop without one = the device power-up value; cells of the types in `public` get public
-    names (expose -evert leaves cells with internal $-names alone): "$x" -> "pub$x", the same on both sides"""
     j = json.loads(Path(js).read_text())
     n = 0
     for m in j["modules"].values():
@@ -68,8 +66,6 @@ def hw_init(js, dst, public=()):
 
 
 def prep_side(js, side, out, cut_extra=()):
-    """yosys JSON -> RTLIL module named `side`: hard cells (and the cell types in cut_extra) cut at their ports,
-    the rest mapped to its cells_sim model, every flip-flop with its INIT or the device power-up value"""
     il = out / f"{side}.il"
     if il.exists():
         return il
@@ -92,9 +88,6 @@ def prep_side(js, side, out, cut_extra=()):
 
 
 def check_struct(out, gold, gate):
-    """yosys equiv_make / equiv_simple / equiv_induct on name-matched signals. Not a power-up proof: equiv_induct
-    has no base case (it shows the sides cannot diverge after agreeing for `seq` cycles; the initial values are
-    not compared), so a flipped INIT passes. For a proof from power-up use check_seq or check_regcorr."""
     log = out / "struct.log"
     if not log.exists() or "Equivalence" not in log.read_text(errors="replace"):
         ys = (f"read_rtlil {gold}; read_rtlil {gate}; async2sync; equiv_make gold gate equiv; hierarchy -top equiv; "
@@ -128,15 +121,11 @@ def _top(j):
 
 
 def _hw_json(il):
-    """prep_side's {side}.hw.json next to its {side}.il (the netlist after hw_init, before the hard cells are cut)"""
     p = Path(il)
     return p.with_name(p.name[:-3] + ".hw.json") if p.name.endswith(".il") else None
 
 
 def netlist_facts(js, cut_extra=()):
-    """What the AIGER miter cannot see in one prepared side: the cut cells (type + parameters, by name), every bit
-    the miter ties to 0 (setundef -zero: x / z on connections of modelled cells, of cut cells and on outputs; x in the
-    INIT of a modelled cell), and the flip-flop clocks (the miter has one implicit clock)."""
     j = json.loads(Path(js).read_text())
     m = _top(j)
     flat = set(CONFIG["flat"]) - set(cut_extra)
@@ -190,8 +179,6 @@ def netlist_facts(js, cut_extra=()):
 
 
 def compare_cut(fg, fh):
-    """Cut cells must be the same cells on both sides: same names (the miter matches their ports by name), same type,
-    same parameters (block RAM contents, INIT_A / SRVAL, output registers, widths: none of that reaches the miter)."""
     diff = []
     for n in sorted(set(fg) | set(fh)):
         a, b = fg.get(n), fh.get(n)
@@ -212,8 +199,6 @@ def compare_cut(fg, fh):
 
 
 def miter_aig(out, gold, gate, tag, unsound_ignore_gold_zero=False):
-    """The sequential miter as AIGER, every output compared in every cycle from the power-up state. Returns (aig,
-    error). The command is stored next to the AIGER; a cached AIGER is used only when it was made by this command."""
     out, gold, gate = Path(out).resolve(), Path(gold).resolve(), Path(gate).resolve()
     aig, cmdf = out / f"miter_{tag}.aig", out / f"miter_{tag}.cmd"
     flag = " -ignore_gold_x" if unsound_ignore_gold_zero else ""
@@ -236,8 +221,6 @@ def miter_aig(out, gold, gate, tag, unsound_ignore_gold_zero=False):
 
 
 def abc_verdict(t):
-    """(proven, failed, cex frame) from ABC's dprove / bmc3 / sim3 output; dprove prints UNSATISFIABLE /
-    SATISFIABLE instead of "Networks are ..." when the miter is combinational after its first reductions"""
     ok = bool(re.search(r"Networks are equivalent|Property proved|^UNSATISFIABLE", t, re.M))
     bad = bool(re.search(r"Networks are not equivalent|NOT EQUIVALENT|was asserted in frame|^SATISFIABLE", t,
                          re.I | re.M)) and not ok
@@ -246,19 +229,6 @@ def abc_verdict(t):
 
 
 def check_seq(out, gold, gate, UNSOUND_ignore_gold_zero=False):
-    """Sequential equivalence from power-up, for every cycle (ABC dprove on the miter of the two prepared sides).
-
-    Strict (default): every flip-flop starts at a defined value on both sides (the netlist INIT, else hw_init's device
-    power-up value: on a 7-series FPGA every flip-flop is loaded from INIT by the configuration's GSR, so there is no
-    unknown register state to leave free), and every output plus every input pin of a cut hard cell is compared in
-    every cycle, with no exception for x. Hard-cell outputs are free inputs shared by both sides (an
-    over-approximation: equal inputs in every cycle + equal parameters = equal behaviour), so the cut cells must match
-    by name, type and parameters (checked here; the AIGER does not carry them). Bits that are still x after hw_init
-    (x / z on cell inputs or outputs) are tied to 0 on both sides; they are counted in the result.
-
-    UNSOUND_ignore_gold_zero=True is the pre-2026-11-11 check (`miter -ignore_gold_x` + `setundef -zero`): it ignores
-    every cycle in which a gold output is 0, so it misses each mismatch with gold 0 / gate 1. For comparisons only.
-    """
     out = Path(out).resolve()
     tag = "UNSOUND_ignore_gold_zero" if UNSOUND_ignore_gold_zero else "strict"
     res = {"mode": tag, "proven": False, "failed": False}
@@ -307,10 +277,6 @@ FF_PINS = {"FDRE": ("R", 0), "FDSE": ("S", 1), "FDCE": ("CLR", 0), "FDPE": ("PRE
 
 
 def nextstate_json(js, dst):
-    """Every FDRE / FDSE / FDCE / FDPE of the top module replaced by its next-state function: the Q net driven by a new
-    input port rcq_<cell>, a LUT4 computing reset ? value : CE ? D : Q (with the cell's IS_*_INVERTED) on a new output
-    port rcn_<cell>, and the clock net on a new output port rcc_<cell>. The asynchronous CLR / PRE are taken as
-    synchronous, as async2sync does in check_seq. Returns the number of flip-flops replaced."""
     j = json.loads(Path(js).read_text())
     m = _top(j)
     nxt = 1 + max([b for c in m.get("cells", {}).values() for bb in c.get("connections", {}).values() for b in bb
@@ -347,15 +313,6 @@ def nextstate_json(js, dst):
 
 
 def check_regcorr(out, gold_js, gate_js):
-    """Unbounded sequential equivalence for two netlists with the same flip-flops (synthesis variants that only remap
-    the logic between them, e.g. synth_depth). Each flip-flop is replaced by its next-state function (nextstate_json:
-    its Q a free input shared by name, reset ? value : CE ? D : Q and its clock net compared outputs); SRLs and hard
-    cells are cut at their pins. The flip-flops must be the same cells by name, type and parameters (INIT incl.
-    hw_init's power-up value, pin inversions). The combinational miter then shows: for every state and input, equal
-    outputs, equal next states, equal clocks and equal SRL / hard-cell inputs; with equal initial states that gives
-    equal outputs in every cycle from power-up, by induction over the cycles. A flip-flop set that differs (retiming,
-    merged or duplicated flip-flops) is reported as not applicable; a mismatch for some state is inconclusive (the
-    state may be unreachable); use check_seq for both."""
     out = Path(out).resolve()
     res = {"mode": "regcorr", "proven": False, "failed": False}
     srl = [t for t in REG_TYPES if t not in FF_PINS]
@@ -421,8 +378,6 @@ def _public_bit_names(m):
 
 
 def pair_by_q_name(mg, mh, types):
-    """Cells of `types` paired across two modules by the public name of their Q net: 1-to-1 only, same type and same
-    parameters (so the same INIT). Returns [(gold cell, gate cell, shared name)]."""
     ng, nh = _public_bit_names(mg), _public_bit_names(mh)
 
     def index(m, names):
@@ -453,8 +408,6 @@ def pair_by_q_name(mg, mh, types):
 
 
 def _cut_ff_pairs(m, cells):
-    """the flip-flops `cells` (name -> key) replaced by nextstate_json's LUT4 next-state function, with the ports
-    rcq_<key> (Q, input), rcn_<key> (next state, output) and rcc_<key> (clock net, output)"""
     nxt = 1 + max([b for c in m["cells"].values() for bb in c.get("connections", {}).values() for b in bb
                    if not isinstance(b, str)] + [b for p in m["ports"].values() for b in p.get("bits", [])
                                                  if not isinstance(b, str)] + [1])
@@ -483,8 +436,6 @@ def _cut_ff_pairs(m, cells):
 
 
 def clock_roots(m):
-    """({clock net name: users}, [cells with an inverted clock]) over every flip-flop and every DSP48E1 that has a
-    register, the clock net followed back through BUFG / IBUF"""
     drv = {}
     for c in m["cells"].values():
         for p, bb in c.get("connections", {}).items():
@@ -514,8 +465,6 @@ def clock_roots(m):
 
 
 def lower_words(il):
-    """the word-level cells of a prepared side (the DSP48E1 model's $mul) lowered to gates, written to lowered/<name>
-    next to it with its hw files (the AIGER writer has no $mul)"""
     il = Path(il)
     if "$mul" not in il.read_text(errors="replace"):
         return il
@@ -531,23 +480,6 @@ def lower_words(il):
 
 
 def check_pcorr(out, gold_js, gate_js, model=("DSP48E1",)):
-    """Unbounded sequential equivalence from power-up for two netlists that share most but not all flip-flops (a
-    synthesis option that moves registers into DSP48E1 stages: dsp_pipeline): partial register correspondence on the
-    strict miter of check_seq.
-
-    Flip-flops are paired by the public name of their Q net (pair_by_q_name: 1-to-1, same type and parameters after
-    hw_init, so equal power-up values); each pair is replaced on BOTH sides by its next-state function (Q a free input
-    shared by name, next state and clock net compared outputs, as in check_regcorr). Every other flip-flop and the
-    registers of the cell types in `model` (cells_sim.v models, power-up 0, word-level cells lowered) stay state.
-    Latches (cut cells) are paired by Q name the same way and get one name on both sides. check_seq then compares every
-    output, every cut-cell input, every paired next state and clock in every cycle from power-up (ABC dprove, pdr).
-
-    Sound: the miter over-approximates the paired registers (any value in any cycle, the same on both sides); a proof
-    gives equal outputs and equal paired next states for every input sequence, and since the paired registers start
-    equal they stay equal in the real circuits, by induction over the cycles. A mismatch may be spurious (a paired-value
-    sequence the circuits never make): "failed" is not a counterexample of the designs. One implicit clock: "proven"
-    also needs a single, non-inverted clock on both sides (clock_roots). Synchronous flip-flops only: a netlist with
-    FDCE / FDPE is refused ("refused", never proven)."""
     out = Path(out).resolve()
     shutil.rmtree(out, ignore_errors=True)
     out.mkdir(parents=True)
@@ -607,9 +539,6 @@ def check_pcorr(out, gold_js, gate_js, model=("DSP48E1",)):
 
 
 def check_seq_bounded(out, gold, gate, frames, timeout_s=None, sim_frames=0, sim_words=64, sim_rounds=200):
-    """Bounded form of the strict check for miters dprove cannot close: ABC bmc3 over `frames` cycles from power-up
-    (every output, every cycle, all input sequences) and, with sim_frames, random simulation of the same miter
-    (sim3: sim_words * 32 random input sequences of sim_frames cycles per round, sim_rounds rounds)."""
     out = Path(out).resolve()
     res = {"mode": "strict_bounded"}
     aig, err = miter_aig(out, gold, gate, "strict")
@@ -639,8 +568,6 @@ def check_seq_bounded(out, gold, gate, frames, timeout_s=None, sim_frames=0, sim
 
 
 def diagnose(out, gold, gate, frame, timeout=900):
-    """The first differing output of a failed strict miter: yosys sat over frame + 1 cycles from the same power-up
-    state, both sides' outputs shown (miter -make_outputs). Returns {cycle, signal, gold, gate, driver cells}."""
     if frame is None:
         return None
     out, gold, gate = Path(out).resolve(), Path(gold).resolve(), Path(gate).resolve()

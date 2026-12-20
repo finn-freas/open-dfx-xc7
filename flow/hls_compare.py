@@ -1,16 +1,4 @@
 #!/usr/bin/env python3
-"""Bambu vs Vitis HLS on equal terms (docs/hls.md).
-
-Each tool's kernel RTL (<eval>/<tool>/<kernel>/rtl/*.v) is put in the same wrapper: every kernel input bit comes
-from a shift register fed by one pin, every output bit is XORed into a second shift register that drives one pin.
-All kernel ports are then register to register, and the design fits the pins of any package. The wrapper is
-implemented with ofx (our flow) and with Vivado; the kernel's own resources come from yosys synth_xilinx of the
-kernel alone (our flow) and from Vivado's hierarchical utilization of the kernel instance.
-
-  hls_compare.py ours TOOL KERNEL...     wrap and build with `ofx build --run`, write <eval>/impl/TOOL_KERNEL/result.json
-  hls_compare.py vivado-prep DIR         copy every wrapped design into DIR (for flow/hls_vivado.sh)
-  hls_compare.py table                   collate the results into a markdown table
-"""
 import argparse
 import json
 import os
@@ -218,7 +206,6 @@ def cmd_vivado_prep(a):
 
 
 def hier_util(rpt):
-    """Rows of Vivado's report_utilization -hierarchical as {instance: {column: value}}."""
     if not rpt.exists():
         return {}
     head, rows = None, {}

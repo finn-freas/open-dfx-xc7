@@ -1,10 +1,3 @@
-r"""Stage any openXC7 build for Vivado's timer (vivado/build_xtime.tcl, the qor_xtime method):
-'placed' imposes nextpnr's placement on the yosys netlist, 'free' lets Vivado place and route the same netlist.
-
-  xtime_prep.py --run-dir DIR --top TOP --xdc FILE --name NAME [--part PART] [--out DIR] [--modes placed free] [--extra-xdc F]
-DIR holds TOP.json, TOP_routed.json and report.json (a build_openxc7.py / ofx output directory).
-Then: vivado\run_ddr3.ps1 -Script build_xtime.tcl -SrcSub <out relative to the repo> -Tag <tag> -Names <names> -Run
-"""
 import argparse
 import json
 import sys

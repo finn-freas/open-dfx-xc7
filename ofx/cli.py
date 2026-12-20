@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from . import BOARDS, FLOW, ROOT, VERSION
@@ -37,6 +38,11 @@ CONFIG = {
     "greybox_builds": ("grey_s", "greybuf_p"),
     "equiv_dir": "equiv",
     "auto_done": "synth_auto.txt",
+    "select_done": "synth_select.json",
+    "select_dir": "synth_select",
+    "select_nextpnr_kb": 2 * 1024 * 1024,
+    "select_kb_per_json_kb": 100,
+    "select_reserve_kb": 2 * 1024 * 1024,
     "ctl2d_dir": "ctl2d",
     "ctl2d_done": "ctl2d.json",
     "region_tiles_re": r"^(\d+) tiles, (\d+) frames",
@@ -200,8 +206,6 @@ def cmd_build(a):
 
 
 def build_project(a, proj, synth_only=False):
-    """One build of proj into impl_dir(proj). synth_only: stop once the netlist is decided and return its sha256
-    (None when there is no such point, e.g. without release defaults)."""
     dry = is_dry(a)
     st = staged(proj, dry)
     out = impl_dir(proj)
@@ -231,6 +235,8 @@ def build_project(a, proj, synth_only=False):
         dp = defaults.plan(proj, st["xdc"])
     except defaults.DefaultsError as e:
         sys.exit(f"ofx: {e}")
+    if getattr(a, "incremental", None):
+        dp.pop("synth_select", None)
     if dp["release"]:
         extra["defaults"] = dp
     ref = None
@@ -248,6 +254,7 @@ def build_project(a, proj, synth_only=False):
         cmd += ["--keep-best-seeds", ",".join(str(x) for x in proj.keep_best["seeds"])]
     elif proj.seeds > 1:
         cmd += ["--seeds", str(proj.seeds)] + (["--seeds-auto"] if proj.seeds_auto else [])
+        cmd += ["--seeds-parallel"] if proj.seeds_parallel else []
     if proj.device.get("db_extra"):
         cmd += ["--chipdb", proj.device["chipdb"], "--db-root", proj.device["db_root"]]
     cmd += defaults_args(dp)
@@ -256,7 +263,7 @@ def build_project(a, proj, synth_only=False):
         print(f"ofx: {n}")
     if dp["release"]:
         print(f"ofx {dp['release']} defaults: {json.dumps(dp['options'], sort_keys=True)}")
-        net = None
+        net, parm = None, None
         if defaults.needs_netlist(dp):
             js = out / f"{proj.top}.json"
             c2rec = ctl2d_kept(out, proj.top) if "ctl2d" in dp and not dry else None
@@ -266,23 +273,36 @@ def build_project(a, proj, synth_only=False):
             runner.run(cmd + ["--stop-after", "yosys"] + ([] if dry else ["--run"]) + rtl, env={**env_for(proj), **npe})
             net = None if dry else defaults.netlist_info(js, proj.top)
             if dry and dp.get("synth_fallback") is not None:
+                sel = ("; then, where the carry share is low and selector S1 finds a LUT mapping with at least 25 % "
+                       "fewer LUT levels, both netlists are placed and routed and the faster is kept") \
+                    if "synth_select" in dp else ""
                 print("ofx: synth_depth: auto (depth mapping kept on netlists with block RAM and, with DSP48E1, only "
                       "with dsp_pipeline, else the stock one; where it is kept, the timing mapping replaces it when the "
-                      "depth-model gate says so; decided after synthesis)")
+                      f"depth-model gate says so{sel}; decided after synthesis)")
             if not dry and dp.get("synth_fallback") is not None and c2rec is None:
-                script, mapping, whys = auto_choose(proj, out, cmd, rtl, dp, net["types"], rec,
-                                                    {**env_for(proj), **npe})
+                script, mapping, whys, parm = auto_choose(proj, out, cmd, rtl, dp, net["types"], rec,
+                                                          {**env_for(proj), **npe})
+                if ref is not None:
+                    script, mapping, whys = incremental_mapping(ref, proj.top, script, mapping, whys)
                 for w in whys:
                     print(f"ofx: {w}")
                 if script != dp["synth"]:
                     cmd = with_synth(cmd, script)
                     dp = {**dp, "synth": script or None}
                 dp = {**dp, "synth_auto": {"mapping": mapping, "why": whys}}
+                sel = out / CONFIG["select_done"]
+                if "synth_select" in dp and sel.exists():
+                    try:
+                        dp["synth_auto"]["select"] = json.loads(sel.read_text())
+                    except ValueError:
+                        pass
                 net = defaults.netlist_info(js, proj.top)
             if "ctl2d" in dp:
                 cmd, dp = run_ctl2d(proj, out, cmd, rtl, dp, c2rec, dry, {**env_for(proj), **npe})
                 net = None if dry else defaults.netlist_info(js, proj.top)
         dec = defaults.decide(dp, net)
+        if parm is not None and not synth_only:
+            return select_dual(proj, out, cmd, rtl, dp, dec, parm, {**env_for(proj), **npe})
         for w in dec["why"]:
             print(f"ofx: {w}")
         cmd += [f"--nextpnr-arg={x}" for x in dec["nextpnr_args"]]
@@ -298,15 +318,16 @@ def build_project(a, proj, synth_only=False):
                               getattr(a, "incremental_routes", False))
     if not dry:
         cmd.append("--run")
-    runner.run(cmd + ([] if ref is not None else rtl), env={**env_for(proj), **npe})
+    full = cmd + ([] if ref is not None else rtl)
+    rc = runner.run(full, env={**env_for(proj), **npe}, check=False)
+    if rc != 0:
+        reports.print_xdc_warnings(out, indent="")
+        sys.exit(f"ofx: command failed (exit {rc}): {runner.show(full)}")
     if not dry:
         reports.print_report([out])
 
 
 def keep_best_synth(a, proj):
-    """[build] keep_best with keep_best_synth: one build per synthesis mapping (keep_best/<mapping>/ under the impl
-    directory, each placing and routing the keep_best seeds), the best variant by flow/keepbest.py installed in the
-    impl directory with keep_best.json."""
     dry = is_dry(a)
     out = impl_dir(proj)
     setting = proj.build_opts.get("synth_depth", defaults.CONFIG["defaults"]["synth_depth"])
@@ -421,8 +442,6 @@ def cmd_hls(a):
 
 
 def incremental_ref(proj, ref, dry):
-    """The reference build of `ofx build --incremental`: a build directory with <top>.json and <top>_routed.json.
-    The project's own impl directory is copied aside first, since this build replaces it."""
     ref = ref.resolve()
     need = [ref / f"{proj.top}.json", ref / f"{proj.top}_routed.json"]
     if not all(f.exists() for f in need):
@@ -436,14 +455,35 @@ def incremental_ref(proj, ref, dry):
             keep.mkdir(parents=True, exist_ok=True)
             for f in need:
                 shutil.copy(f, keep / f.name)
+            rec = ref / CONFIG["auto_done"]
+            if rec.exists():
+                shutil.copy(rec, keep / rec.name)
+            else:
+                (keep / rec.name).unlink(missing_ok=True)
         ref = keep
     return ref
 
 
+def incremental_mapping(ref, top, script, mapping, whys):
+    try:
+        rec = (ref / CONFIG["auto_done"]).read_text().split()
+        if len(rec) < 2 or rec[0] != defaults.file_sha256(ref / f"{top}.json"):
+            return script, mapping, whys
+    except OSError:
+        return script, mapping, whys
+    base, _, cand = rec[1].partition("+")
+    if not cand:
+        return script, mapping, whys
+    s = defaults.select_script(script, cand) if base == mapping and \
+        cand in defaults.CONFIG["synth_select"]["candidates"] else None
+    if s is None:
+        return script, mapping, whys + [f"synth_depth: auto, --incremental: the reference kept the {rec[1]} netlist, "
+                                        f"not applicable here: the {mapping} mapping is used"]
+    return s, rec[1], whys + [f"synth_depth: auto, --incremental: the reference kept the {rec[1]} netlist (selector "
+                              f"S1): the design is synthesized with that mapping"]
+
+
 def incremental_cmd(proj, cmd, rtl, ref, out, xdc, dry, env, routes=False):
-    """Synthesize into <impl>/synth, match it to the reference (flow/incremental.py), and return the build
-    command that places and routes the matched netlist with the reference's placement replayed (whole tiles),
-    and with routes=True its routing too (faster, but worse timing on rv_soc: docs/incremental.md)"""
     syn, inc = out / "synth", out / "incremental"
     i = cmd.index("--out")
     scmd = cmd[:i + 1] + [syn] + cmd[i + 2:]
@@ -457,15 +497,11 @@ def incremental_cmd(proj, cmd, rtl, ref, out, xdc, dry, env, routes=False):
 
 
 def with_synth(cmd, script):
-    """The build command with its --synth script replaced ("" = build_openxc7.py's plain synth_xilinx)."""
     i = cmd.index("--synth")
     return cmd[:i] + (["--synth", script] if script else []) + cmd[i + 2:]
 
 
 def auto_record(out, top):
-    """synth_depth "auto": the mapping ("stock" / "depth" / "timing") recorded for <top>.json when it is still that
-    netlist and its implementation exists (an unchanged build), else None. Such a build keeps its netlist without
-    synthesizing again, so a project never changes mapping between runs without a change of its sources or plan."""
     try:
         rec = (out / CONFIG["auto_done"]).read_text().split()
         if len(rec) >= 2 and (out / f"{top}.fasm").exists() and rec[0] == defaults.file_sha256(out / f"{top}.json"):
@@ -476,8 +512,6 @@ def auto_record(out, top):
 
 
 def ctl2d_kept(out, top):
-    """[build] ctl2d: the record of an earlier ctl2d run in this build directory when <top>.json is still the netlist
-    it chose and the implementation of it exists (an unchanged build), else None."""
     try:
         rec = json.loads((out / CONFIG["ctl2d_dir"] / CONFIG["ctl2d_done"]).read_text())
         if (out / f"{top}.fasm").exists() and rec["sha256"] == defaults.file_sha256(out / f"{top}.json"):
@@ -488,18 +522,14 @@ def ctl2d_kept(out, top):
 
 
 def auto_choose(proj, out, cmd, rtl, dp, types, rec, env):
-    """synth_depth "auto" after the first synthesis: defaults.auto_mapping decides (synth_redo, then the timing gate);
-    each further synthesis runs through build_openxc7.py's yosys stage into <top>.<mapping>.json / yosys.<mapping>.log,
-    the first one waits as <top>.first.json; the kept netlist and its log end as <top>.json / yosys.log, the others
-    stay next to them. CONFIG["auto_done"] records "sha256 mapping seconds" (seconds of the further syntheses and the
-    model). rec: the mapping an earlier build recorded for <top>.json (auto_record). Returns (script, mapping, why)."""
     top = proj.top
     js, log = out / f"{top}.json", out / "yosys.log"
     if rec is not None:
         print(f"[skip] yosys: {js.name} is the {rec} synthesis kept before ({CONFIG['auto_done']})")
         _, script, mapping, whys = defaults.auto_mapping(dp, types, top, js, None, rec)
-        return script, mapping, whys
+        return script, mapping, whys, None
     t0 = time.time()
+    (out / CONFIG["select_done"]).unlink(missing_ok=True)
     first, flog = out / f"{top}.first.json", out / "yosys.first.log"
     js.replace(first)
     if log.exists():
@@ -515,7 +545,13 @@ def auto_choose(proj, out, cmd, rtl, dp, types, rec, env):
             log.replace(dlog)
         logs[dst] = dlog
         return dst
-    chosen, script, mapping, whys = defaults.auto_mapping(dp, types, top, first, run)
+    info = {}
+    chosen, script, mapping, whys = defaults.auto_mapping(dp, types, top, first, run, info=info)
+    if "select" in info:
+        (out / CONFIG["select_done"]).write_text(json.dumps(info["select"], indent=1) + "\n")
+    parm = info.get("p_arm")
+    if parm is not None:
+        parm = {**parm, "log": logs.get(parm["json"])}
     chosen.replace(js)
     if logs[chosen].exists():
         logs[chosen].replace(log)
@@ -523,14 +559,170 @@ def auto_choose(proj, out, cmd, rtl, dp, types, rec, env):
     (out / CONFIG["auto_done"]).write_text(f"{defaults.file_sha256(js)} {mapping} {secs:.1f}\n")
     if len(logs) > 1:
         whys = whys + [f"synth_depth: auto, further synthesis and model {secs:.1f} s"]
-    return script, mapping, whys
+    return script, mapping, whys, parm
+
+
+def mem_available_kb():
+    try:
+        for ln in Path("/proc/meminfo").read_text().splitlines():
+            if ln.startswith("MemAvailable:"):
+                return int(ln.split()[1])
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+def select_jobs(proj, env, jsons):
+    sj = int(env.get("OFX_SEED_JOBS") or os.environ.get("OFX_SEED_JOBS") or 4)
+    n = len(proj.keep_best["seeds"]) if proj.keep_best else getattr(proj, "seeds", 1)
+    n = max(1, min(sj, n))
+    size = max((Path(j).stat().st_size for j in jsons if Path(j).exists()), default=0)
+    per = max(CONFIG["select_nextpnr_kb"], CONFIG["select_kb_per_json_kb"] * size // 1024)
+    need = 2 * n * per + CONFIG["select_reserve_kb"]
+    ma = mem_available_kb()
+    if ma is not None and ma >= need:
+        return 2, "side by side"
+    return 1, (f"one after the other (memory: {2 * n} nextpnr at once need ~{need / 1048576:.1f} GB, available "
+               + ("unknown" if ma is None else f"{ma / 1048576:.1f} GB") + ")")
+
+
+def arm_result(d, seed):
+    def kept():
+        for name, get in (("seeds.json", lambda j: j.get("kept")),
+                          ("keep_best.json", lambda j: (j.get("winner") or {}).get("seed"))):
+            try:
+                s = get(json.loads((d / name).read_text()))
+            except (OSError, ValueError, AttributeError):
+                continue
+            if isinstance(s, int) and not isinstance(s, bool):
+                return s
+        return seed
+    try:
+        return d / "nextpnr.log", int((d / "nextpnr.rc").read_text().strip()), kept(), True
+    except (OSError, ValueError):
+        pass
+    try:
+        runs = [r for r in json.loads((d / "seeds.json").read_text())["runs"]
+                if isinstance(r.get("score"), (int, float)) and isinstance(r.get("rc"), int)]
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        runs = []
+    if not runs:
+        return d / "nextpnr.log", None, seed, False
+    b = max(runs, key=lambda r: (r["score"], -r["seed"]))
+    return d / "seeds" / f"s{b['seed']}" / "nextpnr.log", b["rc"], b["seed"], False
+
+
+def select_dual(proj, out, cmd, rtl, dp, dec, parm, env):
+    top = proj.top
+    work = out / CONFIG["select_dir"]
+    shutil.rmtree(work, ignore_errors=True)
+    t0 = time.time()
+    pdp = {**dp, "synth": parm["script"] or None, "synth_auto": {**dp["synth_auto"], "mapping": parm["mapping"]}}
+    arms = [{"name": parm["mapping"], "role": "P", "json": parm["json"], "log": parm["log"], "script": parm["script"],
+             "dp": pdp, "dec": defaults.decide(pdp, defaults.netlist_info(parm["json"], top))},
+            {"name": dp["synth_auto"]["mapping"], "role": "S1", "json": out / f"{top}.json", "log": out / "yosys.log",
+             "script": dp["synth"] or "", "dp": dp, "dec": dec}]
+
+    def run(arm):
+        d = work / arm["name"]
+        try:
+            d.mkdir(parents=True)
+            shutil.copyfile(arm["json"], d / f"{top}.json")
+            for src, name in ((arm["log"], "yosys.log"), (out / "yosys.cwd", "yosys.cwd")):
+                if src is not None and Path(src).exists():
+                    shutil.copyfile(src, d / name)
+            c = with_synth(cmd, arm["script"])
+            i = c.index("--out")
+            c = c[:i + 1] + [d] + c[i + 2:] + [f"--nextpnr-arg={x}" for x in arm["dec"]["nextpnr_args"]]
+            if arm["dec"]["chipdb"]:
+                c += ["--chipdb", arm["dec"]["chipdb"]]
+            return runner.run(c + ["--run"] + rtl, env=env, log=d / "build.log", check=False)
+        except OSError as e:
+            print(f"ofx: synth_select: arm {arm['name']} could not start: {e}")
+            return None
+    jobs, why = select_jobs(proj, env, [arms[0]["json"], arms[1]["json"]])
+    print(f"ofx: synth_select: placing and routing both netlists ({arms[0]['name']}, the two-stage auto's, and "
+          f"{arms[1]['name']}, selector S1's) {why}; "
+          f"the faster is kept (logs {work}/<mapping>/build.log)", flush=True)
+    with ThreadPoolExecutor(max_workers=jobs) as ex:
+        rcs = list(ex.map(run, arms))
+    entries, seeds, unset = [], [], []
+    for arm, rc in zip(arms, rcs):
+        d = work / arm["name"]
+        lg, nrc, seed, installed = arm_result(d, proj.seed)
+        text = lg.read_text(errors="ignore") if lg.exists() else ""
+        sc, fm, met, hold = keepbest.parse_log(text)
+        ran = nrc is not None and (lg.parent / f"{top}.fasm").exists() and keepbest.log_finished(lg) and \
+            (sc is not None or nrc == 0)
+        built = rc == 0 and (d / f"{top}.bit").exists()
+        entries.append({"name": arm["name"], "role": arm["role"], "seed": proj.seed, "ok": ran and (built or nrc != 0),
+                        "met": met or (sc is None and nrc == 0), "score": sc, "fmax_mhz": fm or None,
+                        "hold_violations": hold, "rc": nrc, "build_rc": rc,
+                        "status": keepbest.status(text, 1 if nrc is None else nrc),
+                        "dir": f"{CONFIG['select_dir']}/{arm['name']}"})
+        seeds.append(seed)
+        unset.append(not installed)
+    order = [r for r in keepbest.rank(entries) if r["ok"]]
+    for r, s, u in zip(entries, seeds, unset):
+        r["seed"] = s
+        if u and r["ok"]:
+            r["installed"] = False
+    selp = out / CONFIG["select_done"]
+    try:
+        rec = json.loads(selp.read_text())
+    except (OSError, ValueError):
+        rec = {}
+    rec.update(arms=entries, kept=order[0]["name"] if order else None, dual_seconds=round(time.time() - t0, 1),
+               selected_by="own post-route timer (flow/keepbest.py rank; tie keeps the two-stage auto's netlist)")
+    selp.write_text(json.dumps(rec, indent=1) + "\n")
+    for r in entries:
+        print(f"ofx: synth_select: {r['name']} ({r['role']}): "
+              + (", ".join(f"{c} {x:.2f} MHz" for c, x in (r["fmax_mhz"] or {}).items()) or "no clock report")
+              + f", seed {r['seed']}, nextpnr rc {r['rc']}, hold {r['hold_violations']}"
+              + ("" if r["ok"] else ", failed") + (", no seed installed" if r.get("installed") is False else "")
+              + ("  (disqualified: hold)" if r["dq"] else "") + ("  <- kept" if order and r is order[0] else ""))
+    if not order:
+        sys.exit(f"ofx: synth_select: neither netlist was placed, routed and built, see {work}/*/build.log")
+    w = order[0]
+    arm = next(x for x in arms if x["name"] == w["name"])
+    src = work / w["name"]
+    for n in (f"{top}_routed.json", f"{top}.fasm", f"{top}.frames", f"{top}.bit", f"{top}.gtclk.xdc", "nextpnr.log",
+              "nextpnr.rc", "report.json", "keep_best.json", "seeds.json", "versions.json"):
+        (out / n).unlink(missing_ok=True)
+    for f in list(src.iterdir()):
+        if f.name == "build.log":
+            continue
+        if f.is_dir():
+            shutil.rmtree(out / f.name, ignore_errors=True)
+        f.replace(out / f.name)
+    for r in entries:
+        if r is not w:
+            for f in (work / r["name"]).rglob("*"):
+                if f.is_file() and f.name.endswith(("_routed.json", ".fasm", ".frames", ".bit")):
+                    f.unlink()
+    try:
+        secs = (out / CONFIG["auto_done"]).read_text().split()[2]
+    except (OSError, IndexError):
+        secs = "0"
+    (out / CONFIG["auto_done"]).write_text(f"{defaults.file_sha256(out / f'{top}.json')} {w['name']} {secs}\n")
+    wdp = {**arm["dp"], "synth_auto": {**arm["dp"]["synth_auto"], "select": rec}}
+    (out / "ofx_defaults.json").write_text(json.dumps({**wdp, "decision": arm["dec"]}, indent=1) + "\n")
+    for x in arm["dec"]["why"]:
+        print(f"ofx: {x}")
+    if w.get("installed") is False:
+        reports.print_xdc_warnings(out, indent="")
+        sys.exit(f"ofx: synth_select: nextpnr failed for every seed of the kept netlist {w['name']} (best seed "
+                 f"{w['seed']}; a missed clock target, hold violations or an error), see {out / 'seeds'}/s*/nextpnr.log "
+                 f"and {out / 'seeds.json'}")
+    if w["rc"] != 0:
+        reports.print_xdc_warnings(out, indent="")
+        sys.exit(f"ofx: synth_select: nextpnr exit {w['rc']} on the kept netlist {w['name']} (a missed clock target, "
+                 f"hold violations or an error), see {out / 'nextpnr.log'} and {src / 'build.log'}")
+    print(f"bitstream: {out / f'{top}.bit'}")
+    reports.print_report([out])
 
 
 def run_ctl2d(proj, out, cmd, rtl, dp, rec, dry, env):
-    """[build] ctl2d after the synthesis (and the synth_depth redo): select the flip-flops (ofx/ctl2d.py), synthesize
-    again with their set / reset / enable unmapped before map_ffs, keep check (a third synthesis when only some of
-    them improved), accept check; <top>.json ends as the chosen netlist, the others stay in <impl>/ctl2d.
-    Returns (build command, plan) with the chosen synthesis script."""
     if dry:
         print("ofx: ctl2d: on (flip-flops selected and synthesized again after the synthesis)")
         return cmd, dp
@@ -614,10 +806,6 @@ def defaults_args(dp):
 
 
 def slang_stale(out, dry):
-    """frontend = "auto": a build directory whose netlist yosys-slang read (build_openxc7.py frontend.json, with the
-    plugin's sha256) is cleaned when the plugin a build would load now has other bytes. Not in the build key: auto
-    learns which front end reads the design only while it builds, and a design the built-in parser reads does not
-    depend on the plugin."""
     try:
         rec = json.loads((out / "frontend.json").read_text())
     except (OSError, ValueError):
@@ -631,9 +819,6 @@ def slang_stale(out, dry):
 
 
 def dfx_slang_stale(root, dry):
-    """`ofx dfx build` with frontend = "auto": a DFX build directory in which a file set was read by yosys-slang
-    (build_pr_native.py frontend_dfx.json, with the plugin's sha256) is cleaned as for changed inputs when the plugin
-    now has other bytes. A directory without such a set does not depend on the plugin."""
     for f in sorted(Path(root).glob("*/frontend_dfx.json")):
         try:
             rec = json.loads(f.read_text())
@@ -650,13 +835,6 @@ def dfx_slang_stale(root, dry):
 
 
 def rtl_root_args(sources):
-    """yosys runs in the deepest directory holding every source and reads the sources by their path relative to it.
-    yosys names cells after the source path and ABC's LUT mapping follows those names, so with absolute paths the
-    netlist was another draw than the benches' (read in the source directory; Vivado timer up to 13 % apart on one
-    seed). With it the netlist is the one the benches measured (flow/ofx_netlist.py)
-    and does not depend on the project's absolute path. yosys looks up an `include or $readmemh file in its working
-    directory first, so build_openxc7.py keeps the rtl root only when the frontend elaborates the same design there as
-    with the absolute paths in the repository (the way before); otherwise it reads them that way, with a line saying so."""
     if not sources:
         return []
     return ["--rtl-root", os.path.commonpath([str(Path(s).resolve().parent) for s in sources])]
@@ -671,21 +849,11 @@ DEP_SKIP_DIRS = (Path("/proc"), Path("/sys"), Path("/dev"))
 
 
 def dep_literals(text):
-    """the string literals of text, without those that name a file a simulation writes ($dumpfile, $writememh,
-    $writememb, $fopen); a name also used elsewhere (a parameter, $readmemh) stays"""
     return {m.group(1) for m in DEP_STR_RE.finditer(text)
             if not DEP_WRITE_RE.search(text[max(0, m.start() - DEP_WRITE_LOOKBACK):m.start()])}
 
 
 def dep_files(sources, include_dirs):
-    """{path: sha256} of every file a string literal in the sources (and in the files they include) names, at every
-    place yosys may find it: the including file's directory, the rtl root (rtl_root_args), the include dirs and the
-    repository (build_openxc7.py's working directory when it keeps the old resolution). Every literal, not only the
-    argument of `include / $readmemh / $readmemb: a memory file is often named through a parameter
-    (`parameter MEM_INIT = "main.hex"` ... `$readmemh(MEM_INIT, ram)`); a literal that names some other existing file
-    only costs a rebuild when that file changes. Included files and HDL files found this way are read in turn. Not
-    counted: the files a simulation writes (dep_literals) and anything under /proc, /sys, /dev. For the `ofx build`
-    and `ofx dfx build` keys: an edited include or memory file synthesizes again."""
     roots = [Path(p) for p in rtl_root_args(sources)[1:]] + [ROOT] + [Path(d) for d in include_dirs]
     todo, seen, out = [Path(s) for s in sources], set(), {}
     while todo:
@@ -872,8 +1040,6 @@ RM_OUTPUTS = ("{rm}_n", "{rm}_n_taf", "{rm}_p", "rm_{rm}_synth.*", "cfg_{rm}_lin
 
 
 def static_rms(proj, a, dd):
-    """RMs whose content the static implementation depends on: the first (anchor) RM in anchors mode, none with
-    automatic partition pins (static is placed and routed against a greybox)."""
     if dd.get("partpins") == "auto" and not dd.get("place_union"):
         return []
     if dd.get("place_union"):
@@ -882,10 +1048,6 @@ def static_rms(proj, a, dd):
 
 
 def multi_outputs(out, rms, cfgs):
-    """Outputs of the multi-partition flow that depend on one of the RMs or configurations: every file or directory
-    under the build (top level, partition dirs, checks, partials, verify) whose name, split at '_' and '.', contains
-    an RM name or a configuration's RM sequence (build_pr_native main_multi and ofx partial names are made of them),
-    and the aggregate pr_check_multi.json."""
     if not out.exists():
         return []
     dirs = [out] + [p for p in out.iterdir() if p.is_dir() and not re.search(r"_[amn]$", p.name)]
@@ -901,10 +1063,6 @@ def multi_outputs(out, rms, cfgs):
 
 
 def child_runs(proj, st, dd, dkey, key, a, dry):
-    """Vivado's child runs: when only RMs were added, removed or changed and the static implementation's inputs are
-    the same, keep static (and every unchanged RM build) and remove only the outputs of the changed RMs. Returns True
-    when it handled the stamp; otherwise (several partitions, first build, unchanged inputs, changed static inputs)
-    the caller's runner.fresh decides, and the stamp gets the per-RM keys."""
     root = dfx_root(proj)
     stamp = root / runner.CONFIG["stamp"]
     multi = len(proj.dfx["partitions"]) > 1
@@ -947,8 +1105,6 @@ def child_runs(proj, st, dd, dkey, key, a, dry):
 
 
 def dfx_argv(proj, rms, dry):
-    """The build_pr_native.py arguments of `ofx dfx build`: the RMs (one partition), the project's nextpnr seed
-    ([project] seed: every place and route of the DFX flow takes it, candidate builds seed + 1000 k) and --run."""
     argv = []
     if len(proj.dfx["partitions"]) == 1:
         argv += ["--rms"] + (rms or proj.dfx["partitions"][0]["default_rms"])

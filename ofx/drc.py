@@ -615,8 +615,6 @@ _SYNTH_ATTRS = {}
 
 
 def synth_attrs(net):
-    """nextpnr drops IODELAY_GROUP from duplicated IDELAYCTRLs (u_ctrl$intcell$CTRL_DUP_0); read the attributes from
-    the synthesized netlist next to the routed one (<top>.json) when there is one"""
     key = str(net.path)
     if key not in _SYNTH_ATTRS:
         out = {}
@@ -644,9 +642,6 @@ def cell_group(net, c):
 
 
 def check_iodelay(net, rep):
-    """Vivado 2025.2: no IDELAYCTRL at all -> PLIDC-10; an IODELAY_GROUP with delays but no IDELAYCTRL -> PLIDC-1
-    (both Errors at opt/place DRC, drc_idelay_noctrl). Place 30-578 (placer cannot associate a controller) is kept
-    for an IDELAY whose group differs from every controller's group."""
     ctrls = net.of_type("IDELAYCTRL")
     dlys = net.of_type("IDELAYE2", "ODELAYE2")
     if not dlys:
@@ -785,7 +780,6 @@ _REGION = {}
 
 
 def region_mod():
-    """flow/region.py owns the tile-grid / INT-pair logic used by the region DRC; reuse it here"""
     if "m" not in _REGION:
         from . import ROOT
         sys.path.insert(0, str(ROOT / "flow"))
@@ -842,8 +836,6 @@ def rp_cells(net, rp):
 
 
 def rp_types(net, rp):
-    """cell types inside the RP: flattened names (routed: u_rp.*) or, in a hierarchical synthesized netlist where
-    u_rp is still an instance of the RM module (keep_hierarchy), that module's cells"""
     cells = rp_cells(net, rp)
     if cells:
         return [net.cells[c]["type"] for c in cells]

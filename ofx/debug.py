@@ -1,19 +1,3 @@
-"""ofx debug: ILA / MARK_DEBUG equivalent.
-
-insert   Synthesize the user design with yosys (synth_xilinx -flatten, no I/O or clock buffers), keeping the
-         nets marked for debug (RTL `(* mark_debug = "true" *)`, XDC `set_property MARK_DEBUG true [get_nets ..]`,
-         Vivado `connect_debug_port .../probeN`, or `[debug] probes`), expose those nets as ports of the
-         synthesized netlist, and wrap it with a LiteScope analyzer core whose host bridge is JTAGBone on a
-         BSCANE2 (USER1 by default; no UART pins) or UARTBone. `ofx build` then builds the wrapper.
-capture  Host side: arm a trigger, wait, upload the samples and write a VCD. Transports:
-           sim   the full design (synthesized netlist + core + BSCANE2) in iverilog with open models only: Yosys's
-                 7-series cell models (share/yosys/xilinx/cells_sim.v) and ofx's own models (ofx/sim/*.v: TAP +
-                 BSCANE2, block RAM, clock buffers, IDDR / ODDR, differential I/O, MMCM / PLL); every clock
-                 input port is driven at its constraint period; this tool drives TCK/TMS/TDI through the TAP
-                 exactly as a cable would
-           jtag  a running `litex_server --jtag` (openocd jtagstream) on the board (not tested on hardware)
-           uart  UARTBone on a serial port (not tested on hardware)
-"""
 import json
 import os
 import re
@@ -119,7 +103,6 @@ def run(cmd, log, env=None, cwd=None):
 
 
 def synth_inner(sources, top, sp, out):
-    """yosys: synthesize, keep + expose the debug nets. Returns ({port: (dir, width)}, [(probe, width)])."""
     rd = " ".join(str(s) for s in sources)
     keep = " ".join(f"w:{n}" for n in sp["probes"])
     script = [f"read_verilog -sv {rd}", f"hierarchy -top {top}", "proc"]
@@ -250,11 +233,6 @@ def insert(proj, sources, xdc_files, out, dry):
 
 
 def sim_tb(meta, stim, diff=()):
-    """Testbench: every clock input port (create_clock / [clocks]) toggles at its period, the other inputs hold
-    their --set value (0 by default), the negative pin of a differential input pair (`diff`: [((p port, bit),
-    (n port, bit))]) follows the inverse of its positive pin. The probe bus is recorded at every rising edge of
-    the analyzer clock: the debug clock port, or for an internal debug clock (an MMCM / PLL output, say) the
-    analyzer's clock net in the netlist."""
     ports = meta["ports"]
     clk = meta["clk"]
     tap = CONFIG["tap_module"]
@@ -315,7 +293,6 @@ def sim_tb(meta, stim, diff=()):
 
 
 class SimJtag:
-    """Drives the TB's TAP over stdin/stdout of vvp."""
 
     def __init__(self, vvp, cwd):
         self.p = subprocess.Popen([str(CONFIG["vvp"]), "-n", str(Path(vvp).resolve())], cwd=cwd, stdin=subprocess.PIPE,
@@ -366,8 +343,6 @@ class SimJtag:
 
 
 class JtagStreamPort:
-    """LiteX JTAGPHY wire format over USER chain DR scans (as openocd jtagstream_poll): 11 bits per word,
-    host->target bit0 tx-ready, bits 1-8 data, bit 9 valid; target->host bit0 rx-ready, bits 1-8 data, bit 9 valid."""
 
     def __init__(self, jtag, chain):
         self.j = jtag
@@ -420,7 +395,6 @@ class JtagStreamPort:
 
 
 def comm_for_port(port, csr_csv):
-    """A litex CommUART (UARTBone protocol) whose byte stream is `port`."""
     from litex.tools.remote.comm_uart import CommUART
     from litex.tools.remote.csr_builder import CSRBuilder
 
@@ -439,9 +413,6 @@ def comm_for_port(port, csr_csv):
 
 
 def synth_full(meta, out):
-    """The whole design as the build synthesizes it (synth_xilinx, I/O and clock buffers), as a netlist of 7-series
-    primitives; the analyzer's probe bus is kept so the testbench can record it. Undefined (x) parameter bits, the
-    INIT of flip-flops and block RAM contents that synthesis left open, become 0, as in the bitstream."""
     script = [f"read_verilog -sv {' '.join(meta['sources'])}", f"hierarchy -top {meta['top']}", "proc", "flatten",
               "setattr -set keep 1 w:u_dbg.dbg_probe" + ("" if meta["clk"] in meta["ports"] else " w:u_dbg.dbg_clk"),
               f"synth_xilinx -flatten -abc9 -arch xc7 -top {meta['top']}",
@@ -455,18 +426,12 @@ def synth_full(meta, out):
 
 
 def real_params(text):
-    """Real-valued parameters of the MMCM / PLL cells (CLKFBOUT_MULT_F, CLKIN1_PERIOD, ...), of IDELAYE2 / ODELAYE2
-    (REFCLK_FREQUENCY) and STARTUPE2 (SIM_CCLK_FREQ) as real literals. The
-    inserted design passes through a yosys JSON netlist (inner.v), which keeps a real parameter only as its decimal
-    string; written back as a string ("12.000000"), the simulation would read its characters as a number."""
     def fix(m):
         return re.sub(r'\.(\w+)\("(-?\d+\.\d+)"\)', r".\1(\2)", m[0])
     return re.sub(r"^\s*(MMCME2_ADV|MMCME2_BASE|PLLE2_ADV|PLLE2_BASE|IDELAYE2|ODELAYE2|STARTUPE2)\s+#\(.*?^\s*\)", fix, text, flags=re.M | re.S)
 
 
 def verilog_modules(text):
-    """{module name: (start, end, has behaviour)} of a Verilog file; a module whose body (after the port list,
-    without specify blocks and comments) has no always / assign / initial and no instance is a port-only stub."""
     blank = lambda m: re.sub(r"[^\n]", " ", m[0])
     t = re.sub(r"/\*.*?\*/", blank, re.sub(r"//[^\n]*", blank, text), flags=re.S)
     out = {}
@@ -480,9 +445,6 @@ def verilog_modules(text):
 
 
 def sim_models(out):
-    """The model files of the simulation: ofx's own (ofx/sim/*.v) and a copy of Yosys's cells_sim.v without the
-    modules ofx models itself and without port-only stubs (written to `out`). Returns (own files, the Yosys copy,
-    {module: model file it comes from})."""
     own = sorted(CONFIG["sim_models"].glob("*.v"))
     if not own or not CONFIG["cells_sim"].exists():
         raise DebugError(f"simulation models missing: {CONFIG['sim_models']}/*.v or Yosys {CONFIG['cells_sim']}")
@@ -504,7 +466,6 @@ def sim_models(out):
 
 
 def sim_cells(netjson, top, models):
-    """Primitive types of the synthesized netlist (flat: the cells of `top`) with no open simulation model."""
     mods = json.loads(Path(netjson).read_text())["modules"]
     types = {c["type"] for c in mods[top].get("cells", {}).values()}
     return sorted(t for t in types if not t.startswith("$") and t not in models)
@@ -515,8 +476,6 @@ def _param_true(cell, name):
 
 
 def _pin_level(cell, pin, inv):
-    """The constant level a 1-bit input pin sees after its IS_*_INVERTED inversion: 0 / 1, None when a net drives
-    it (it may change), "open" when nothing is connected."""
     bits = cell.get("connections", {}).get(pin)
     if not bits:
         return "open"
@@ -533,8 +492,6 @@ _CLK_ENUMS = {"BANDWIDTH": ("OPTIMIZED", "HIGH", "LOW"), "COMPENSATION": ("ZHOLD
 
 
 def _param_number(v):
-    """A parameter value of a yosys JSON netlist as a number: 32-bit binary string = integer, decimal string = real;
-    None when it is neither."""
     v = str(v).strip()
     if re.fullmatch(r"[01]{1,64}", v):
         return int(v, 2)
@@ -545,9 +502,6 @@ def _param_number(v):
 
 
 def clk_param_problems(cell):
-    """Parameter values of an MMCM / PLL netlist cell that its open model refuses: ["PARAM value: why", ...]. A
-    switch-like string outside its documented set; a fractional value on a multiplier / divider that must be an
-    integer (everything but the MMCM's CLKFBOUT_MULT_F and CLKOUT0_DIVIDE_F, which take steps of 0.125)."""
     t = cell["type"]
     par = cell.get("parameters", {})
     out = []
@@ -572,8 +526,6 @@ def clk_param_problems(cell):
 
 
 def sim_features(netjson, top):
-    """Features of MMCM / PLL cells that the open models do not simulate or refuse (ofx/sim/ofx_clkgen.v): ["CELL
-    name: feature", ...]. The models refuse these at run time as well; this check names them before the simulation."""
     cells = json.loads(Path(netjson).read_text())["modules"][top].get("cells", {})
     out = []
     for name, c in sorted(cells.items()):
@@ -602,7 +554,6 @@ def sim_features(netjson, top):
 
 
 def diff_pairs(netjson, top):
-    """Top-level input bits on the I / IB pins of a differential input buffer: [((port, bit), (port, bit))]."""
     mod = json.loads(Path(netjson).read_text())["modules"][top]
     where = {b: (n, i) for n, p in mod["ports"].items() if p["direction"] == "input" for i, b in enumerate(p["bits"])}
     out = []
@@ -615,9 +566,6 @@ def diff_pairs(netjson, top):
 
 
 def build_sim(meta, out, stim):
-    """iverilog: synthesized netlist of the full design + Yosys's 7-series cell models + ofx's own models (JTAG TAP,
-    BSCANE2, block RAM, clock buffers, DDR registers, differential I/O, MMCM / PLL). No vendor library: a cell with
-    no open model, or an MMCM / PLL feature the model does not simulate, stops the build with its name."""
     out = Path(out).resolve()
     out.mkdir(parents=True, exist_ok=True)
     net = synth_full(meta, out)
@@ -697,7 +645,6 @@ def capture(meta, via, trigger, offset, length, vcd, out, stim=None, server=("lo
 
 
 def cond_match(v, cond, layout):
-    """cond {probe: "0x..|0b..(x = don't care)|int"} against a sample word with the analyzer's layout."""
     pos = 0
     for name, w in layout:
         if name in cond:
@@ -719,10 +666,6 @@ def cond_match(v, cond, layout):
 
 
 def check_trace(trace, data, offset, trigger, meta, lo, hi):
-    """The analyzer is armed somewhere in clock cycles [lo, hi] (the CSR writes of run()). The capture must be a
-    contiguous window of the probe values the simulator recorded at every clock edge, starting at or after lo; with
-    a trigger, sample `offset` meets the condition and no sample after hi and before it does (it is the first
-    match once armed)."""
     vals = []
     for ln in Path(trace).read_text().splitlines():
         c, v = ln.split()

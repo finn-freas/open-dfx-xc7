@@ -1,10 +1,3 @@
-"""Packing and detailed-placement metrics of one placement, Vivado's own or ours imposed in Vivado
-(vivado/dpl_dump.tcl outputs: cells.txt, paths.txt, wirelength.txt, util.rpt, congestion.rpt, times.txt),
-measured on the yosys netlist the placement was made from.
-
-  dpl_metrics.py DUMP_DIR NETLIST_JSON [--top-paths N] [--json OUT]
-Distances are in prjxray tile-grid units (one CLB column with its interconnect is 2 in x).
-"""
 import argparse
 import json
 import re

@@ -1,0 +1,116 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Finn Freas <215077526+finn-freas@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 12:13:23 -0500
+Subject: [PATCH] xilinx hold-fix (hold-converge): keep the protected re-route
+ off routing in place
+
+Under -o hold-converge the protected re-route ran router2 at the default
+initial present-congestion weight (0.5), so a buffer's new arcs took occupied
+wires in iteration 1 (aes seed 122: 45-49 overused wires from one buffer) and the
+negotiation re-routed setup-critical nets that carry none of the pass's fixes
+(-139 ps every pass). The bisect took back the nearest fixes first and kept
+the far culprit, 121 fixes went back, and phase 2's cost cap undid its pass:
+42 endpoints left below 0.
+
+- rcfg_conv.init_curr_cong_weight >= 100: buffer arcs route around existing
+  routing from the first iteration (aes seed 122: 0 overused, 0 ps, closes)
+- bisect under hold-converge: with buffers in the pass, its buffered fixes go
+  back first, all at once (detours bind free wires and run no re-route)
+- phase 2 cost cap: a pass with buffers runs again without its buffered fixes
+  (up to 4 times) before the fix stops
+
+No-option behaviour unchanged (rv_soc seed 31 51c860c9cee3, epfl_mult seed 1
+c6b18f703099).
+---
+ himbaechel/uarch/xilinx/hold_fix.cc | 56 +++++++++++++++++++++++++++--
+ 1 file changed, 53 insertions(+), 3 deletions(-)
+
+diff --git a/himbaechel/uarch/xilinx/hold_fix.cc b/himbaechel/uarch/xilinx/hold_fix.cc
+index 9ffb29c..99aa02d 100644
+--- a/himbaechel/uarch/xilinx/hold_fix.cc
++++ b/himbaechel/uarch/xilinx/hold_fix.cc
+@@ -1415,6 +1415,12 @@ void XilinxImpl::fixup_hold()
+     Router2Cfg rcfg_conv_full = rcfg;
+     rcfg_conv_full.max_iters = HOLD_REROUTE_MAX_ITERS;
+     rcfg_conv_full.stall_iters = HOLD_REROUTE_STALL_ITERS;
++
++
++
++    rcfg_conv.init_curr_cong_weight = std::max(rcfg_conv.init_curr_cong_weight, 100.0f);
++    int conv_p2_bufback = 0;
++    constexpr int CONV_MAX_P2_BUFBACK = 4;
+     double undo_tol_fixed = -1;
+     if (undo_fallback) {
+         std::string v = args.options["hold-undo-fallback"].as<std::string>();
+@@ -3261,7 +3267,25 @@ void XilinxImpl::fixup_hold()
+                     for (size_t i = 0; i < order.size(); i++)
+                         order[i] = i;
+                     std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) { return kd[a] < kd[b]; });
+-                    const size_t n_back = (keys.size() + 1) / 2;
++                    size_t n_back = (keys.size() + 1) / 2;
++
++
++                    bool bufs_first = false;
++                    if (converge && placed > 0) {
++                        std::vector<char> kb(keys.size(), 0);
++                        size_t nb = 0;
++                        for (size_t k = 0; k < keys.size(); k++)
++                            for (size_t ai : key_acts[k])
++                                if (acted[ai].buf != IdString() && !kb[k]) {
++                                    kb[k] = 1;
++                                    nb++;
++                                }
++                        if (nb > 0 && nb < keys.size()) {
++                            std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) { return kb[a] > kb[b]; });
++                            n_back = nb;
++                            bufs_first = true;
++                        }
++                    }
+                     for (size_t i = 0; i < n_back; i++) {
+                         excluded_targets.insert(keys[order[i]]);
+                         fb_excluded.insert(keys[order[i]]);
+@@ -3278,9 +3302,11 @@ void XilinxImpl::fixup_hold()
+                     for (auto &k : keys)
+                         again += fb_released.count(k);
+                     log_warning("Hold-fix pass %d: %s; none of its fixes sit on the path that lost: %zu of its %zu "
+-                                "fix(es) are taken back (the nearest to that path first, %s to %s tiles away), the pass "
++                                "fix(es) are taken back (%s, %s to %s tiles away), the pass "
+                                 "runs again with the other %zu (hold-undo bisect round %d)%s.\n",
+-                                pass, d.c_str(), n_back, keys.size(), dstr(kd[order[0]]).c_str(),
++                                pass, d.c_str(), n_back, keys.size(),
++                                bufs_first ? "its buffered fixes, the re-route's cause" : "the nearest to that path first",
++                                dstr(kd[order[0]]).c_str(),
+                                 dstr(kd[order[n_back - 1]]).c_str(), keys.size() - n_back, fb_rounds,
+                                 again > 0 ? stringf("; %zu of its fix(es) had been taken back by an earlier pass's "
+                                                     "bisect",
+@@ -3417,6 +3443,30 @@ void XilinxImpl::fixup_hold()
+             if (conv_forced && converge_cost_cap >= 0 && conv_wns_phase2_set) {
+                 const delay_t w = setup_wns();
+                 const delay_t w_neg = std::min<delay_t>(w, 0), start_neg = std::min<delay_t>(conv_wns_phase2, 0);
++                if (w_neg < start_neg - converge_cost_cap && placed > 0 && conv_p2_bufback < CONV_MAX_P2_BUFBACK) {
++
++
++                    conv_p2_bufback++;
++                    size_t held = 0;
++                    for (const auto &a : acted)
++                        if (a.buf != IdString() && excluded_targets.insert(a.key).second)
++                            held++;
++                    log_warning("Hold-fix pass %d: the setup WNS %.3f ns is more than %d ps below the lesser of 0 and its "
++                                "value at the start of phase 2 (%.3f ns, -o hold-converge-cost); the pass runs again "
++                                "without its %zu buffered fix(es) (%d of %d).\n",
++                                pass, ctx->getDelayNS(w), int(converge_cost_cap), ctx->getDelayNS(conv_wns_phase2), held,
++                                conv_p2_bufback, CONV_MAX_P2_BUFBACK);
++                    restore_snapshot(before_pass);
++                    total_detours = totals_at_pass_start[0];
++                    total_buffers = totals_at_pass_start[1];
++                    total_short_zero = totals_at_pass_start[2];
++                    conv_site_bufs -= pass_site_n;
++                    conv_letter_total -= pass_letter_n;
++                    timing_analysis(ctx, false , true , false ,
++                                    true , true );
++                    pass--;
++                    continue;
++                }
+                 if (w_neg < start_neg - converge_cost_cap) {
+                     log_warning("Hold-fix pass %d undone: the setup WNS %.3f ns is more than %d ps below the lesser of 0 "
+                                 "and its value at the start of phase 2 (%.3f ns, -o hold-converge-cost); the fix "

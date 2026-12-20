@@ -1,18 +1,3 @@
-"""Bridge between nextpnr's static placer and DREAMPlaceFPGA (BSD-3, toolchain/dreamplacefpga).
-
-export: nextpnr's global-placement problem (--placer-static-gp-dump FILE, placer grid units) -> ISPD'16-style
-        Bookshelf (design.aux/.nodes/.nets/.pl/.scl/.lib/.wts) plus map.json.
-        Device model: one Bookshelf SLICE site (16 LUT / 16 FF) per Artix-7 CLB tile (2 slices x 4 LUT6 x 8 FF),
-        RAMB36 / DSP48E1 columns as BRAM / DSP sites, one IO site per fixed-cell location. DREAMPlaceFPGA assumes
-        UltraScale-like full-height columns (RAM every 5 rows, DSP every 2.5), so every column gets the type of its
-        bels over the full height; nextpnr legalises onto the real bels afterwards.
-        Nodes: one per packed netlist cell: SLICE_LUTX -> LUT<k> (k = connected A pins, LUTRAM -> LUT6) with pins
-        I0..I5 / O; SLICE_FFX -> FDRE with D / Q / C / CE / R (control sets for DREAMPlace's area adjustment);
-        CARRY4 -> LUT6, F7/F8 mux -> LUT3; RAMB / DSP one node. Cells of one nextpnr macro chunk are chained by
-        2-pin nets without a driver (no timing arc, so no false cycles). Global clock and constant nets are not in the dump.
-import: DREAMPlaceFPGA's global-placement .pl -> "<ccell base cell> <x> <y>" per line for
-        --placer-static-gp-import (node centres averaged over the netlist cells of one nextpnr cell / chunk).
-"""
 import argparse
 import json
 import math
@@ -67,7 +52,6 @@ def lib_text():
 
 
 class Pins:
-    """Per-node pin allocation: named pins first (LUT inputs, FF ports), generic X/Y pins for the rest."""
 
     def __init__(self):
         self.used = defaultdict(set)

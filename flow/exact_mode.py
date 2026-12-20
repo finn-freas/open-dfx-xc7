@@ -1,50 +1,3 @@
-"""Import mode of an exact-import result (vivado/build_rte.tcl output dir), and a guard against tables that pair results
-of different modes.
-
-Modes, from the output (import_mode.txt, place_log.txt, verify_place.txt, verify_all.txt, slack.txt, status.txt):
-  old         no xf / lr lines: place_cell in the old order (plain names imported before 2026-11-15)
-  xf          "xf_round" lines, "placed N failed 0", no macro_fail / macro_bel / missing lines, verify_place.txt
-              "SUMMARY moved 0" (flow/exact_xf.sh xf_ / xrf_ names, RTE_XF=1)
-  xr          as xf, plus exactly one "lr_placed N lr_failed 0" and verify_all.txt "moved 0 unlisted 0 missing 0"
-              (flow/exact_lr.py xr_ names; the default of flow/exact_src.py from 2026-11-15)
-  full        a full import (names *_full_exact / *_tmrf_exact, or full_import.tcl's place_log lines): its own class
-  incomplete  a finished result that is none of the above: status.txt not "rc 0", route_error.txt, an xf / lr import
-              that misses a condition above, a place_log.txt without its "placed N failed M lockpins K" line, slack.txt
-              without place_log.txt (and not a vref import), slack.txt without status.txt for more than 4 hours
-              (a killed import; measured slack -> status gap: median 93 s, max 8896 s)
-  None        no slack.txt (not run, running, or failed before timing), a vref import (Vivado's own placement:
-              import_mode.txt, written by build_rte.tcl from 2026-11-15, or the source's mode.txt)
-A result with slack.txt and no status.txt yet (the import is still writing its reports) is classified from its files
-like a finished one: place_log, verify_place and verify_all are written before slack.txt.
-seen(DIR) ignores None and full, stops (exit 3) at once on incomplete, and stops when two results of one process are
-not compatible: the same mode, or xf with an xr that placed 0 LUT-RAM macro cells (no RAM64M / RAM64X1S / RAM256X1S in
-the design: the Tcl path is xf's, the results are identical).
-
-Tcl provenance (since branch rtecopy): every launcher sources build_rte.tcl / full_import.tcl / mux_group.tcl from a
-per-run directory (flow/tcl_stage.sh) and the Tcl copies that directory's tcl_md5.txt into each result. seen() also
-stops when two results of one process sourced different Tcl versions, after mapping each to its canonical form with
-TCL_EQUIV (versions shown to behave identically); a result without tcl_md5.txt (made before rtecopy) is "unrecorded":
-two unrecorded results pass, a recorded and an unrecorded one stop unless EXACT_TCL_UNRECORDED=1.
-flow/tcl_fingerprint.py writes an inferred tcl_md5.txt for an old result from the script echo in its Vivado log.
-
-O6-exit description of a full import (fimp_desc): one full_import.tcl md5 gives several descriptions, chosen by the
-environment, so for a full import the description is part of the Tcl key ("desc:v2", "desc:v1", "desc:X-free",
-"desc:X-pins", "desc:X", "desc:?") and tcl_pair_check also refuses two full imports of different descriptions when
-either side is unrecorded:
-  fimp-v2                     the default since the fimp-v2 merge: a 6LUT output's xMUX exit by the tile pip
-  fimp-v1 (site-pip O6 exit)  FIMP_O6EXIT=site, and EVERY full import made before the fimp-v2 merge
-  X free pins / X our pins    FIMP_ROUTES=free / 0 (placement-faithful, the reference router routes); our-pins X keeps
-                              the site-pip O6 exit (surcharge), free-pin X has the router's own form
-Read from fimp_desc.txt (written by full_import.tcl from the fimp-v2 merge on); for older results derived from
-verdict.txt: the token o6exit_tile_nets = fimp-v2 (branch impm opt-in imports), FAITHFUL_PLACEMENT / o6exit_tile_ignored
-or a tag fimpf* / fimpx* = X, else fimp-v1. Rules: never compare v1 with v2 (re-import both sides); the routing loss
-of a fimp-v2 import is measured against the free-pin X only (flow/fimp_cmp.py); the split / composed-pair paths are
-fimp-v1 only (flow/fimp_compose.py, flow/fimp_merge.py refuse fimp-v2).
-
-  python3 flow/exact_mode.py DIR...   prints the mode of each result
-  python3 flow/exact_mode.py --tcl DIR...   prints the Tcl versions (canonical) of each result
-  python3 flow/exact_mode.py --desc DIR...  prints the O6-exit description label of each full import
-"""
 import os
 import re
 import sys
@@ -101,7 +54,6 @@ def _vref(d):
 
 
 def mode(d):
-    """(mode, LUT-RAM macro cells placed by the import, reason)"""
     d = Path(d)
     if SKIP.search(d.name):
         return "full", 0, "full import (name)"
@@ -177,9 +129,6 @@ def _src_place(d):
 
 
 def _escape_artefact(d, va):
-    """verify_all.txt of build_rte.tcl before 2026-11-15 keyed its table by the name string: a cell whose Vivado NAME
-    carries an escaped backslash (DSP48E1 '$flatten\\\\u_cpu.\\\\...') was counted once UNLISTED and once MISSING. True
-    when every UNLISTED cell is such a MISSING name and sits where the source's place.txt / macros put it."""
     unl = [ln.split(None, 1)[1].rsplit(None, 2) for ln in va.splitlines() if ln.startswith("UNLISTED ")]
     mis = [ln.split(None, 1)[1].strip() for ln in va.splitlines() if ln.startswith("MISSING ")]
     m = re.search(r"unlisted (\d+) missing (\d+)", va)
@@ -200,7 +149,6 @@ def _escape_artefact(d, va):
 
 
 def tcl_key(d):
-    """canonical frozenset of 'file:md5[:8]' of the Tcl files a result sourced (tcl_md5.txt), None if unrecorded"""
     f = Path(d) / "tcl_md5.txt"
     if not f.exists():
         return None
@@ -217,7 +165,6 @@ def tcl_key(d):
 
 
 def fimp_desc(d):
-    """(code, label) of a full import's O6-exit description: fimp_desc.txt, else derived from verdict.txt (docstring)"""
     d = Path(d)
     f = d / "fimp_desc.txt"
     if f.exists():
@@ -238,14 +185,10 @@ def fimp_desc(d):
 
 
 def is_full(d):
-    """a full import result (has fimp_desc.txt or verdict.txt)"""
     return (Path(d) / "fimp_desc.txt").exists() or (Path(d) / "verdict.txt").exists()
 
 
 def tcl_pair_check(a, b):
-    """(ok, note) for two results that a table compares: ok when both sourced the same Tcl (after TCL_EQUIV) or both
-    are unrecorded; a recorded / unrecorded pair is ok only with EXACT_TCL_UNRECORDED=1 (note says so). Two full
-    imports of different O6-exit descriptions (fimp_desc) are never ok, whatever their Tcl."""
     if is_full(a) and is_full(b) and fimp_desc(a)[0] != fimp_desc(b)[0]:
         return False, (f"different O6-exit descriptions (fimp-v1, fimp-v2 and the X forms are never compared with "
                        f"each other; re-import both sides in one description):\n"

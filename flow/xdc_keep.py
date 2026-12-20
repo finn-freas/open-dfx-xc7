@@ -84,7 +84,6 @@ def yosys_wire(kind, name):
 
 
 def commands(rtl_files, xdc_file):
-    """yosys commands for the flattened design, or None when nothing asks for KEEP/DONT_TOUCH/MARK_DEBUG"""
     cmds = []
     xdc = Path(xdc_file).read_text(errors="replace") if xdc_file else ""
     for lineno, props, kind, name in xdc_targets(xdc):

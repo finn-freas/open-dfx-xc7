@@ -1,13 +1,3 @@
-"""Runs the toolchain's own fasm2frames (prjxray) in this interpreter with one hot spot replaced.
-
-Run it with the toolchain Python (libexec/tabbypy3), with the same arguments as fasm2frames:
-    tabbypy3 flow/fasm2frames_fast.py <toolchain>/libexec/fasm2frames --part P --db-root D in.fasm [out.frames]
-
-FasmAssembler.enable_feature() adds every frame of a tile to frames_in_use again for every feature set in that
-tile (about 2.3 million set.add calls on rv_soc). The set only grows, so adding each (tile, block type) once
-gives the same set. Everything else is the original code, and the result is checked byte for byte against
-the original on every .fasm in the repo by flow/fasm2frames_check.sh (docs/runtime.md).
-"""
 import runpy
 import sys
 

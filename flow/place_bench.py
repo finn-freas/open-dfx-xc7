@@ -502,8 +502,6 @@ def soc_vivado(name, clock):
 
 
 def log_metrics(log):
-    """Placement quality besides Fmax, from nextpnr's log: HPWL after legalisation, placer1's final wirelength
-    cost, routed wires and overused wires in router2's first iteration (congestion), router iterations and time."""
     t = log.read_text(errors="replace") if log.exists() else ""
     f = lambda pat: [float(x) for x in re.findall(pat, t)]
     leg = f(r"HPWL after legalise: ([0-9.]+)")

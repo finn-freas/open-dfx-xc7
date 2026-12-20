@@ -50,7 +50,6 @@ def vhdl_sources(proj, d, tool_dry):
 
 
 def greybox_text(spec):
-    """Vivado's greybox (update_design -buffer_ports) as an RM core: inputs unused, every output driven by 0."""
     ports = (([("input", "clk", 1)] if spec.get("core_clk") else [])
              + [("input", n, w) for n, w in spec["inputs"]] + [("output", n, w) for n, w in spec["outputs"]])
     decl = ", ".join(f"{d} wire {'' if w == 1 else f'[{w - 1}:0] '}{n}" for d, n, w in ports)

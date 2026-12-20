@@ -8,6 +8,8 @@ netlists from here measure what `ofx build` delivers instead of a netlist of the
   python3 flow/ofx_netlist.py DESIGN [--period NS] [--set key=value ...] [--abs] [--run]   -> prints the JSON path
   --set: [build] options as in ofx.toml (dsp_pipeline=true, synth_depth=false, ...); --abs: absolute source paths
   without --rtl-root, i.e. what `ofx build` of HEAD (release 0046) gives
+Where selector S1 picks a candidate this is the candidate's netlist; `ofx build` places and routes it and the
+two-stage netlist and may keep the latter (--set synth_select=false gives that one).
 
 From a bench wrapper (place_bench.py netlist sets are design -> JSON):
   import ofx_netlist; pb.CONFIG["netlists"]["ofx"] = ofx_netlist.NetlistSet(period={"hft_tick": 4}, default_period=5)
@@ -50,7 +52,6 @@ def _parse(v):
 
 
 def netlist(design, period, overrides=None, absolute=False, dry=False):
-    """Path of the yosys JSON `ofx build` makes for this bench design (built if missing)."""
     src = qor_bench.prepare_src(design, period)
     top = qor_bench.CONFIG["designs"][design]["top"]
     xdc = src / "constraints.xdc"
@@ -62,7 +63,7 @@ def netlist(design, period, overrides=None, absolute=False, dry=False):
     ys = Path(qor_bench.tool("yosys")).resolve()
     ysx = ys.parent.parent / "libexec" / "yosys"
     key = _sha(_sha((ysx if ysx.exists() else ys).read_bytes()), script, fallback, absolute,
-               json.dumps({k: auto.get(k) for k in ("synth_timing", "synth_gate")}, sort_keys=True),
+               json.dumps({k: auto.get(k) for k in ("synth_timing", "synth_gate", "synth_select")}, sort_keys=True),
                *[f.name + _sha(f.read_bytes()) for f in files + sorted(src.glob("*.hex"))])
     out = OUT / design / key
     js = out / f"{top}.json"
@@ -117,7 +118,7 @@ class NetlistSet(dict):
 
 
 def main():
-    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0], epilog=defaults.SELECT_NOTE)
     ap.add_argument("design")
     ap.add_argument("--period", type=float, default=None)
     ap.add_argument("--set", action="append", default=[], help="[build] option key=value")

@@ -1,0 +1,330 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Finn Freas <215077526+finn-freas@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 15:10:18 -0500
+Subject: [PATCH] xilinx hold fix: opt-in -o hold-casc-entry: no buffer net
+ that can reach its sink only through a block RAM address cascade
+
+Before a hold buffer is made on a sink whose entry cone holds a BRAM cascade wire, a bounded backward search checks
+that a new net could reach the sink from a routing mux over free wires and the wires the move leaves dangling (no free
+cascade wire). If not, the buffer takes the old net's RAM address pins below the first wire of the sink's route the
+old net still needs (up to 4 rounds, 16 pins); else the group is dropped and the arc takes the ordinary buffer, as
+without the option, and is reported. The counters count arcs, once per pass. Option absent: unchanged.
+---
+ himbaechel/uarch/xilinx/hold_fix.cc | 260 ++++++++++++++++++++++++++++
+ himbaechel/uarch/xilinx/xilinx.cc   |   4 +
+ 2 files changed, 264 insertions(+)
+
+diff --git a/himbaechel/uarch/xilinx/hold_fix.cc b/himbaechel/uarch/xilinx/hold_fix.cc
+index ec5858e..9ffb29c 100644
+--- a/himbaechel/uarch/xilinx/hold_fix.cc
++++ b/himbaechel/uarch/xilinx/hold_fix.cc
+@@ -1157,6 +1157,123 @@ void XilinxImpl::fixup_hold()
+     const bool hold_we_group = args.options.count("hold-we-group") != 0;
+ 
+     const bool shared_pin = args.options.count("hold-shared-pin") != 0;
++
++
++
++
++
++
++
++
++
++
++
++    const bool casc_entry = args.options.count("hold-casc-entry") != 0;
++    const int CASC_ROUNDS = 4, CASC_MAX_PINS = 16, CASC_MUX_UPHILL = 8, CASC_SEARCH_DEPTH = 8, CASC_SEARCH_CAP = 512;
++    dict<WireId, bool> casc_wire_cache;
++    auto casc_wire = [&](WireId w) -> bool {
++        auto it = casc_wire_cache.find(w);
++        if (it != casc_wire_cache.end())
++            return it->second;
++        IdStringList nm = ctx->getWireName(w);
++        const bool c = nm[nm.size() - 1].str(ctx).find("CASC") != std::string::npos;
++        casc_wire_cache[w] = c;
++        return c;
++    };
++    dict<std::pair<int, int>, bool> casc_type_cache;
++    auto casc_capable = [&](WireId sw) -> bool {
++        const std::pair<int, int> key(int(chip_tile_info(ctx->chip_info, sw.tile).type_name), int(sw.index));
++        auto it = casc_type_cache.find(key);
++        if (it != casc_type_cache.end())
++            return it->second;
++        bool c = false;
++        std::vector<WireId> fr{sw};
++        pool<WireId> seen{sw};
++        for (int d = 0; d < 3 && !c && !fr.empty(); d++) {
++            std::vector<WireId> nx;
++            for (WireId w : fr)
++                for (PipId p : ctx->getPipsUphill(w)) {
++                    WireId u = ctx->getPipSrcWire(p);
++                    if (!seen.insert(u).second)
++                        continue;
++                    if (casc_wire(u))
++                        c = true;
++                    nx.push_back(u);
++                }
++            fr.swap(nx);
++        }
++        casc_type_cache[key] = c;
++        return c;
++    };
++
++    auto casc_keep = [&](NetInfo *net, const std::vector<std::pair<CellInfo *, IdString>> &moved, pool<WireId> &keep) {
++        keep.clear();
++        for (auto &u : net->users) {
++            if (u.cell == nullptr)
++                continue;
++            bool m = false;
++            for (auto &mv : moved)
++                if (mv.first == u.cell && mv.second == u.port)
++                    m = true;
++            if (m)
++                continue;
++            for (WireId cur : ctx->getNetinfoSinkWires(net, u)) {
++                for (int g = 0; g < 100000 && cur != WireId(); g++) {
++                    auto it = net->wires.find(cur);
++                    if (it == net->wires.end() || !keep.insert(cur).second || it->second.pip == PipId())
++                        break;
++                    cur = ctx->getPipSrcWire(it->second.pip);
++                }
++            }
++        }
++    };
++
++    auto casc_reach = [&](NetInfo *net, WireId w0, const pool<WireId> &keep, const pool<WireId> &claimed) -> bool {
++        auto ok_wire = [&](WireId u) {
++            if (claimed.count(u))
++                return false;
++            NetInfo *b = ctx->getBoundWireNet(u);
++            if (b == nullptr)
++                return !casc_wire(u);
++            return b == net && !keep.count(u);
++        };
++        if (!ok_wire(w0))
++            return false;
++        std::vector<WireId> fr{w0};
++        pool<WireId> seen{w0};
++        for (int d = 0; d < CASC_SEARCH_DEPTH && !fr.empty(); d++) {
++            std::vector<WireId> nx;
++            for (WireId w : fr)
++                for (PipId p : ctx->getPipsUphill(w)) {
++                    NetInfo *pb = ctx->getBoundPipNet(p);
++                    if (pb != nullptr ? pb != net : !ctx->checkPipAvail(p))
++                        continue;
++                    WireId u = ctx->getPipSrcWire(p);
++                    if (seen.count(u) || !ok_wire(u))
++                        continue;
++                    seen.insert(u);
++                    if (!casc_wire(u)) {
++                        int n = 0;
++                        for (PipId q : ctx->getPipsUphill(u)) {
++                            (void)q;
++                            if (++n >= CASC_MUX_UPHILL)
++                                break;
++                        }
++                        if (n >= CASC_MUX_UPHILL)
++                            return true;
++                    }
++                    if (int(seen.size()) > CASC_SEARCH_CAP)
++                        return true;
++                    nx.push_back(u);
++                }
++            fr.swap(nx);
++        }
++        return false;
++    };
++    pool<WireId> casc_claimed;
++
++    pool<std::string> casc_checked, casc_grouped, casc_extra_pins, casc_left;
++    pool<std::string> casc_checked_p, casc_grouped_p, casc_extra_p, casc_left_p;
+ 
+ 
+ 
+@@ -2209,6 +2326,11 @@ void XilinxImpl::fixup_hold()
+ 
+ 
+         pool<std::pair<IdString, WireId>> buffered_pins;
++        casc_claimed.clear();
++        casc_checked_p.clear();
++        casc_grouped_p.clear();
++        casc_extra_p.clear();
++        casc_left_p.clear();
+         for (const auto &t : ft) {
+             if (!ctx->nets.count(t.net))
+                 continue;
+@@ -2281,6 +2403,134 @@ void XilinxImpl::fixup_hold()
+             if (sink_we_family != 0 && !same_pin.empty())
+                 log_info("Hold-fix: %s.%s buffered with %d other pin(s) of its write-enable group\n", ctx->nameOf(sink),
+                          sink_port_name.c_str(), int(same_pin.size()));
++            if (casc_entry && pin_wire != WireId()) {
++                std::vector<std::pair<CellInfo *, IdString>> moved = same_pin;
++                moved.emplace_back(sink, t.sink_port);
++                bool check = false;
++                for (auto &mv : moved) {
++                    PortRef pr;
++                    pr.cell = mv.first;
++                    pr.port = mv.second;
++                    for (WireId sw : ctx->getNetinfoSinkWires(net, pr))
++                        if (sw != WireId() && casc_capable(sw))
++                            check = true;
++                }
++                if (check) {
++                    casc_checked.insert(bkey);
++                    casc_checked_p.insert(bkey);
++                    const size_t n0 = moved.size();
++                    bool reach = false;
++                    pool<WireId> keep;
++                    for (int round = 0;; round++) {
++                        casc_keep(net, moved, keep);
++                        std::vector<WireId> blocked;
++                        for (auto &mv : moved) {
++                            PortRef pr;
++                            pr.cell = mv.first;
++                            pr.port = mv.second;
++                            for (WireId sw : ctx->getNetinfoSinkWires(net, pr))
++                                if (sw != WireId() && !casc_reach(net, sw, keep, casc_claimed))
++                                    blocked.push_back(sw);
++                        }
++                        if (blocked.empty()) {
++                            reach = true;
++                            break;
++                        }
++                        if (round >= CASC_ROUNDS)
++                            break;
++
++                        pool<WireId> cut;
++                        for (WireId cur : blocked) {
++                            for (int g = 0; g < 100000; g++) {
++                                if (keep.count(cur)) {
++                                    cut.insert(cur);
++                                    break;
++                                }
++                                auto it = net->wires.find(cur);
++                                if (it == net->wires.end() || it->second.pip == PipId())
++                                    break;
++                                cur = ctx->getPipSrcWire(it->second.pip);
++                            }
++                        }
++                        if (cut.empty())
++                            break;
++
++                        std::vector<std::pair<CellInfo *, IdString>> add;
++                        bool bad = false;
++                        auto is_moved = [&](CellInfo *c, IdString p) {
++                            for (auto &mv : moved)
++                                if (mv.first == c && mv.second == p)
++                                    return true;
++                            for (auto &a : add)
++                                if (a.first == c && a.second == p)
++                                    return true;
++                            return false;
++                        };
++                        auto bram_addr = [&](CellInfo *c, IdString p) {
++                            return (c->type == id_RAMB18E1_RAMB18E1 || c->type == id_RAMB36E1_RAMB36E1) &&
++                                   p.str(ctx).rfind("ADDR", 0) == 0;
++                        };
++                        for (auto &u : net->users) {
++                            if (u.cell == nullptr || is_moved(u.cell, u.port))
++                                continue;
++                            bool under = false;
++                            for (WireId cur : ctx->getNetinfoSinkWires(net, u))
++                                for (int g = 0; g < 100000 && cur != WireId() && !under; g++) {
++                                    if (cut.count(cur))
++                                        under = true;
++                                    auto it = net->wires.find(cur);
++                                    if (it == net->wires.end() || it->second.pip == PipId())
++                                        break;
++                                    cur = ctx->getPipSrcWire(it->second.pip);
++                                }
++                            if (!under)
++                                continue;
++                            if (!bram_addr(u.cell, u.port)) {
++                                bad = true;
++                                break;
++                            }
++                            add.emplace_back(u.cell, u.port);
++                            const std::string hk = hold_pin_key(u.port.str(ctx));
++                            for (auto &v : net->users)
++                                if (v.cell == u.cell && v.port != u.port && hold_pin_key(v.port.str(ctx)) == hk &&
++                                    !is_moved(v.cell, v.port))
++                                    add.emplace_back(v.cell, v.port);
++                        }
++                        if (bad || add.empty() || moved.size() + add.size() > size_t(CASC_MAX_PINS))
++                            break;
++                        moved.insert(moved.end(), add.begin(), add.end());
++                    }
++
++
++
++                    if (!reach) {
++                        casc_left.insert(bkey);
++                        casc_left_p.insert(bkey);
++                        log_info("Hold-fix pass %d: %s -> %s.%s: no way in for a buffer net but a block RAM address "
++                                 "cascade (%zu pin(s) tried), takes the ordinary buffer\n",
++                                 pass, ctx->nameOf(net), ctx->nameOf(sink), sink_port_name.c_str(), moved.size());
++                        moved.resize(n0);
++                        casc_keep(net, moved, keep);
++                    }
++                    if (moved.size() > n0) {
++                        casc_grouped.insert(bkey);
++                        casc_grouped_p.insert(bkey);
++                        for (size_t i = n0; i < moved.size(); i++) {
++                            const std::string xk = moved[i].first->name.str(ctx) + "/" + moved[i].second.str(ctx);
++                            casc_extra_pins.insert(xk);
++                            casc_extra_p.insert(xk);
++                        }
++                        log_info("Hold-fix pass %d: %s -> %s.%s buffered with %zu more pin(s) the net feeds through "
++                                 "its block RAM address cascade\n",
++                                 pass, ctx->nameOf(net), ctx->nameOf(sink), sink_port_name.c_str(), moved.size() - n0);
++                        for (size_t i = n0; i < moved.size(); i++)
++                            same_pin.push_back(moved[i]);
++                    }
++                    for (auto &w : net->wires)
++                        if (!keep.count(w.first))
++                            casc_claimed.insert(w.first);
++                }
++            }
+             for (auto &sp : same_pin) {
+                 PortRef pr;
+                 pr.cell = sp.first;
+@@ -2554,6 +2804,11 @@ void XilinxImpl::fixup_hold()
+         if (some_arcs_were_left_unbuffered)
+             log_warning("Hold-fix pass %d: %d arc(s) left unbuffered, their source's slice has no output mux free.\n",
+                         pass, no_exit);
++        if (casc_entry && !casc_checked_p.empty())
++            log_info("Hold-fix pass %d: hold-casc-entry: %d arc(s) with a block RAM address cascade in reach checked, "
++                     "%d took %d more pin(s) of the cascade, %d arc(s) with no way in took the ordinary buffer.\n",
++                     pass, int(casc_checked_p.size()), int(casc_grouped_p.size()), int(casc_extra_p.size()),
++                     int(casc_left_p.size()));
+         // Only if a buffer actually landed: with none placed the netlist is
+         // exactly as it was, and rerouting would move routing that is
+         // already good -- in a replay, routing that was meant to be frozen.
+@@ -3583,6 +3838,11 @@ void XilinxImpl::fixup_hold()
+             fb_summary += stringf("; hold-undo bisect: %d round(s), %d fix(es) taken back in all", fb_bisect_rounds_total,
+                                   fb_taken_total);
+     }
++    if (casc_entry)
++        log_info("Hold-fix: hold-casc-entry: %d arc(s) checked, %d took %d more cascade pin(s), %d arc(s) with no way "
++                 "in took the ordinary buffer.\n",
++                 int(casc_checked.size()), int(casc_grouped.size()), int(casc_extra_pins.size()),
++                 int(casc_left.size()));
+     log_info("Hold-fix summary: %.1f s, %d detour(s), %d buffer(s), %zu flag(s) left below the guard band (%zu below "
+              "0%s), %zu unbounded, %zu counted as violations%s%s%s%s\n",
+              fix_seconds(), total_detours, total_buffers, sum_flags, sum_below0,
+diff --git a/himbaechel/uarch/xilinx/xilinx.cc b/himbaechel/uarch/xilinx/xilinx.cc
+index a97b16d..ee4f6e9 100644
+--- a/himbaechel/uarch/xilinx/xilinx.cc
++++ b/himbaechel/uarch/xilinx/xilinx.cc
+@@ -215,6 +215,10 @@ po::options_description XilinxImpl::getUArchOptions()
+     specific.add_options()("hold-we-group",
+                            "with -o hold-fix: a buffer on a block RAM write-enable pin takes every write-enable pin of "
+                            "that RAM port on the same net (a narrow port has one logical WE bit on all its WE pins)");
++    specific.add_options()("hold-casc-entry",
++                           "with -o hold-fix: avoid a buffer net that could reach its sink only through a block RAM "
++                           "address cascade; such a buffer also takes the RAM address pins the net feeds through that "
++                           "cascade (up to 16), else the arc takes the ordinary buffer");
+     specific.add_options()("hold-shared-pin",
+                            "with -o hold-model -o hold-fix: sinks of one net that end on one physical pin (the write "
+                            "address pins of the LUT-RAMs of one slice) take one detour per pass, sized for the largest "

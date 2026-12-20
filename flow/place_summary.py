@@ -1,8 +1,3 @@
-"""One row per design x variant of the global-placement study: Vivado-timed Fmax per seed (Vivado routes our
-imposed placement, flow/place_vivado.sh), nextpnr's own Fmax (nextpnr timer), HPWL after legalisation, slices,
-the logic footprint (sd_x / sd_y), the mean hops of the 100 worst Vivado paths (flow/place_diag.py on the run's
-dump) and nextpnr's run time. Seed means.
-usage: place_summary.py --designs rv_soc bram --variants pl_base pl11_anc20ipw_stub [--md out.md]"""
 import argparse, json, statistics, subprocess, sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -22,14 +17,12 @@ EXACT_ALT = pb.CONFIG["vivado_root"] / "exact_sa"
 
 
 def exact_dir(name):
-    """build/exact, or build/exact_sa (the same import run by the Vivado-strategy study) when only that has it."""
     if not (EXACT / name / "status.txt").exists() and (EXACT_ALT / name / "status.txt").exists():
         return EXACT_ALT / name
     return EXACT / name
 
 
 def exact_result(name, period):
-    """Vivado timer on the exact import (flow/exact_src.py, vivado/build_rte.tcl fixed mode): WNS from slack.txt."""
     st = exact_dir(name) / "status.txt"
     exact_mode.seen(exact_dir(name))
     if not st.exists():

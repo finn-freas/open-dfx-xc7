@@ -287,9 +287,6 @@ def xdc_text(name, period):
 
 
 def tie_undriven(name, s):
-    """Undriven internal wires (VexRiscv's generated RTL has 18 bits) are x to yosys and 0 to Vivado (Synth 8-3295
-    ties undriven pins to GND), so the two tools would build different logic. Tie them to 0 in the shared source copy,
-    which is what Vivado does anyway."""
     d = DESIGNS[name]
     files = [f for f in (s / "files.txt").read_text().split() if f != "suite_top.v"]
     r = subprocess.run([yosys_bin(), "-q", "-p", f"read_verilog -sv {' '.join(files)}; hierarchy -top {d['top']}; proc; "
@@ -445,7 +442,6 @@ def grid(part):
 
 
 def place_metrics(nets_sites, int_pips, part):
-    """nets_sites: list of site lists (one per signal net); int_pips: Counter tile (x, y) -> used pips in INT tiles."""
     g = grid(part)
     hpwl, n = 0, 0
     for sites in nets_sites:
@@ -502,7 +498,6 @@ def open_place_metrics(routed, part):
 
 
 def release_args(name, xdc):
-    """build_openxc7 arguments for the release defaults of CONFIG["release"] (an install prefix)."""
     sys.path.insert(0, str(ROOT))
     from ofx import defaults
     pre = Path(CONFIG["release"])
@@ -521,9 +516,6 @@ def release_args(name, xdc):
 
 
 def open_one_ofx(name, period, seed, label, dry):
-    """--ofx: the open run is `ofx build --run` of this tree with its defaults (the default stack of the install the
-    tree's toolchain links to), naming a (ofx's --rtl-root). nextpnr's timing failure is not a failed build: ok = the
-    FASM exists and nextpnr's only errors are the Max frequency ones. The impl dir is linked as d/impl."""
     s = ddir(name) / "src"
     d = run_dir(name, period, seed, label)
     res_f = d / "result.json"
@@ -662,16 +654,12 @@ def open_one(name, period, seed, label, extra, dry):
 
 
 def seeds_of(a):
-    """Open-flow runs per design. nextpnr-xilinx's placer and router use criticality relative to the worst slack, so the
-    target period does not change the result (aes at 6 ns and 11.08 ns: bit-identical FASM, 2026-11-08); a period sweep
-    like Vivado's is therefore flat. The open flow gets the same number of runs as Vivado's sweep, as seeds."""
     if a.seeds:
         return a.seeds
     return [1] if a.quick or a.no_sweep else list(range(1, CONFIG["sweep_runs"] + 1))
 
 
 def sweep_open(name, a, dry, label, extra):
-    """Seed sweep at the design's start period; Fmax = best of the runs."""
     runs = []
     p = a.period or DESIGNS[name]["period"]
     for seed in seeds_of(a):
@@ -698,7 +686,6 @@ def time_v_cpu(text):
 
 
 def open_runs(name, label, period=None):
-    """result.json of the open runs at the start period (older runs at other periods are bit-identical duplicates)."""
     p0 = period or DESIGNS[name]["period"]
     out = []
     for f in sorted((ddir(name) / "open" / label).glob("*/result.json")):
@@ -740,7 +727,6 @@ def winpath(p):
 
 
 def vivado_jobs(names, a):
-    """jobs.txt lines: name mode period runs [placefile]; mode free = Vivado alone, placed = our placement."""
     lines = []
     for name in names:
         p = a.period or DESIGNS[name]["period"]
@@ -758,13 +744,6 @@ CARRY_SPLIT = re.compile(r"\$split\$muxcy\d+\$PACKED_CARRY4\$$")
 
 
 def exact_export(name, rd, top, pd):
-    """Exact import of an open run for Vivado (flow/xroute.py export, the method of flow/exact_src.py): the netlist
-    is nextpnr's physical netlist (its feed-through LUT1s and split CARRY4s are cells), LUTRAM macros are placed sub-cell
-    by sub-cell, LUT pins are locked as nextpnr used them. Vivado then only routes (and places what place_cell refuses,
-    counted as missed). The older 'placed' mode (placement_rows) imposed only cells of the yosys netlist and let Vivado
-    choose LUT pins and LUTRAM sites: 7-21 % optimistic on rv_soc against this import (packing agent, 2026-11-08).
-    vivado/qor_suite.tcl places these exports in the OLD place_cell order (no xf order, no LUT-RAM macros beyond
-    RAM32M): suite numbers are old-mode and NOT comparable with xf / xr exact imports."""
     import device
     import xroute
     tmp = CONFIG["out"] / "exact" / pd.name
@@ -788,10 +767,6 @@ def exact_export(name, rd, top, pd):
 
 
 def placement_rows(routed, netlist_cells):
-    """nextpnr placement as (cell, BEL) rows for Vivado's place_cell, named as in the synthesized netlist. CARRY4s
-    carry nextpnr's packing suffix ($split$muxcy<N>$PACKED_CARRY4$, any N). Cells absent from the synthesized netlist
-    are nextpnr-only physical cells (carry DI route-through LUTs `$LUT$`, constant feeds `$feed$`, duplicates `_DUP`);
-    they are not placed (Vivado makes its own) and counted in place_info.json."""
     j = json.loads(Path(routed).read_text())
     m = j["modules"][next(iter(j["modules"]))]
     rows, info, seen = [], collections.Counter(), {}
@@ -816,7 +791,6 @@ def placement_rows(routed, netlist_cells):
 
 
 def stage_vivado(names, a, dry):
-    """Copy sources and our placements to the Windows work tree; returns the job file path."""
     w = CONFIG["win_work"] / "designs" / CONFIG["vivado_tag"]
     jobs = vivado_jobs(names, a)
     for line in jobs:
@@ -883,8 +857,6 @@ def yield_to_others():
 
 
 def cmd_vivado(names, a, dry):
-    """One Vivado invocation per job line (design), each under the machine-wide lock, released between batches.
-    The whole sweep of a design runs in one invocation, however long it takes."""
     import signal
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     signal.signal(signal.SIGHUP, lambda *_: sys.exit(129))
@@ -925,9 +897,6 @@ def xr_name(name, label, rdir):
 
 
 def cmd_xr(names, a, dry):
-    """xr exact import (flow/exact_src.py --mode xr, vivado/build_rte.tcl through
-    flow/rte_dump_vivado.sh and vivado_slot.sh) of every ok open run of the label: Vivado's timer on our placement.
-    Sources CONFIG["xr_src"]/qs_<label>_<design>_<p..>_s<seed>_exact, results CONFIG["xr_out"]/<same name>."""
     import exact_src
     import qor_bench
     todo = []
@@ -977,8 +946,6 @@ def rel_out():
 
 
 def xr_results(name, label):
-    """xr imports of the label's open runs: Fmax = 1000 / (period - wns_noicap); only results flow/exact_mode.py calls
-    xr count (valid: no refused / moved / unlisted / missing cell)."""
     import exact_mode
     out = []
     for r in open_runs(name, label):
@@ -997,7 +964,6 @@ def xr_results(name, label):
 
 
 def vivado_results(name, mode="free"):
-    """mode: free, or placed_<label> (Vivado timer on that label's placements)."""
     d = CONFIG["win_work"] / "build" / CONFIG["vivado_tag"]
     out = []
     pat = f"{name}__free/run*/result.txt" if mode == "free" else f"{name}__{mode}_*/run*/result.txt"

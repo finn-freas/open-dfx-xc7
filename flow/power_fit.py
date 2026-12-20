@@ -107,8 +107,6 @@ def val(s):
 
 
 def parse_power(f):
-    """Vivado report_power text. power_mw.rpt (same report after set_units -power mW) has 1000x finer steps; its
-    power values are converted back to W here"""
     t = f.read_text(errors="replace")
     k = 1e-3 if f.name == "power_mw.rpt" else 1.0
     rec = {"classes": {}, "sub": {}, "rails": {}, "used": {}, "src": f.name}
@@ -226,7 +224,6 @@ def evaluate(rows, model):
 
 
 def lofo(rows):
-    """leave-one-family-out: every design is predicted by a model that saw no design of its family"""
     out = []
     for fam in sorted({r["family"] for r in rows}):
         tr = [r for r in rows if r["family"] != fam]

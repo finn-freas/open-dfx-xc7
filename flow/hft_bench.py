@@ -1,18 +1,3 @@
-"""The hft_tick benchmark (designs/hft/hft_tick: market-data parser -> top of book -> decision / risk -> order
-encoder, tick-to-trade 2 clock cycles) registered for flow/place_bench.py and flow/exact_src.py, so that those two
-files stay untouched. Same command lines:
-
-  hft_bench.py --designs hft_tick --periods 4 --variants cb_all2 --seeds 1 2 3 --run      (place_bench.py)
-  hft_bench.py exact hft_tick cb_all2 1 --period 4 --run                                  (exact_src.py)
-  hft_bench.py vref hft_tick cb_all2 1 --period 4      Vivado places the netlist of that exact source itself
-  hft_bench.py table --period 4 --variants cb_all2 --seeds 1 2 3                          Fmax + latency ns
-  hft_bench.py --designs hft_tick --periods 4 --variants cb2_hot_t cb2_hot_l --seeds 1 --run
-      per-path constraint check: cb_all2 plus one set_max_delay on a group of paths ("xdc_variants" below, tight and
-      loose); `hft_bench.py maxdelay --period 4 --variants ... --seeds ...` prints nextpnr's lines for the group
-
-Vivado (after exact / vref):
-  SRC=$W/designs/exact RTE_OUT=$W/build/exact RTE_ROUTE_DUMP=0 RTE_ANY_SLOT=1 bash flow/rte_dump_vivado.sh --run NAME...
-"""
 import re
 import shutil
 import sys

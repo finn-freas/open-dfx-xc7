@@ -1,11 +1,3 @@
-"""Turn a VPR placement (design.net + design.place from flow/vpr_run.sh) of a flow/vpr_export.py netlist back into
-nextpnr bels: "<cell>\t<bel>" lines for nextpnr's -o place-import (SLICE_X..Y../A6LUT, .../AFF, .../CARRY4, .../F7AMUX,
-RAMB36_X..Y../RAMB36E1). VPR clusters are mapped to sites with F4PGA's vpr_grid_map.csv; inside a slice the atom's
-pb path gives the bel (A5LUT[1] -> A6LUT, A5LUT[0] -> A5LUT, REG_* -> AFF, FF_* -> A5FF). LUT atoms (.names) are named
-by their output net in VPR, so they are matched to cells through vpr.json. Distributed RAM, I/O and clock buffers are
-left to nextpnr. Bels are written in nextpnr's generic form (TILE/SITE_X0Y0.BEL, flow/replay_dump.py to_generic_bel);
-REF_ROUTED (a routed JSON of the same device) supplies the routing-learned site->tile map.
-usage: vpr_import.py VPRDIR OUT.txt [REF_ROUTED.json]"""
 import collections
 import csv
 import json
@@ -55,7 +47,6 @@ def site_of(g, x, y, sub, kind):
 
 
 def lut_nets(vj):
-    """output-net name (as write_blif prints it) -> LUT cell name, from the exported netlist."""
     m = vj["modules"][next(iter(vj["modules"]))]
     bit_cell = {}
     for n, c in m["cells"].items():
@@ -71,10 +62,6 @@ def lut_nets(vj):
 
 
 def nextpnr_conventions(rows, ref, stats):
-    """Keep VPR's slice for every cell but re-pick bels inside the slice the way nextpnr's packer clusters them
-    (pack_lutffs): a lone LUT goes on the 6LUT of its letter, and a flip-flop whose D is the only load of a LUT's
-    O6 (or a CARRY4 O output) in the same slice goes on that letter's full FF; other flip-flops keep VPR's bel
-    when it is free, else take a free one. ref: nextpnr's packed netlist of the same design (a routed JSON)."""
     rows = dict(rows)
     by_site = collections.defaultdict(list)
     for c, b in rows.items():

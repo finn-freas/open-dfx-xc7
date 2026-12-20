@@ -1,9 +1,3 @@
-"""Table for docs/vpr-eval.md: base placer (pl14_off_stub) against VPR's placement (vpr_imp), per design and seed.
-Fmax: Vivado's timer on the exact import (flow/exact_src.py + vivado/build_rte.tcl, Vivado routes only), from
-slack.txt (wns, wns_noicap). HPWL: sum over non-clock nets of the bounding box of the cells' tile coordinates in the
-routed nextpnr JSON (same metric for both). Slices: distinct SLICE sites. Hops etc: flow/place_paths.py on the
-exact runs (flow/exact_dump.py). Fidelity: share of VPR's imported cells that ended on VPR's bel.
-usage: vpr_report.py [--designs ...] [--seeds ...]"""
 import argparse
 import json
 import re

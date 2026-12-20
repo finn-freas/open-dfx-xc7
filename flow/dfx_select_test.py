@@ -1,9 +1,3 @@
-"""Unit tests of the `ofx dfx build` candidate choice (flow/build_pr_native.py pick / select_build / timing_misses,
-M2: the fastest candidate that meets timing) on crafted candidate directories (nextpnr.log + report.json); no
-nextpnr run. Exit status 1 on any failure.
-
-  python3 flow/dfx_select_test.py [--out DIR]
-"""
 import argparse
 import json
 import shutil

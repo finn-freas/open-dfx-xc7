@@ -1,18 +1,3 @@
-"""Per-RM comparison of Vivado's DFX build (vivado/build_dfx_rv.tcl) with the open native DFX builds of the same RTL
-and pblock (rv_soc, u_rm, SLICE_X12Y100:SLICE_X15Y149, RMs xor/andn/add/rot).
-
-Columns, every number with its timer or source:
-  vivado_fmax        Vivado's timer on Vivado's DFX build: 1000 / (period - WNS), all paths and without ICAP paths
-  open_fmax_np       nextpnr's timer on the open build (report.json; ICAPE2 pins untimed)
-  open_fmax_np_hb    nextpnr's timer with -o hardblock-timing on the same placement and routing (flow/dfx_retime.py)
-  open_fmax_viv      Vivado's timer on the open build's placement, routed by Vivado (flow/xtime_prep.py 'placed')
-  area               RM cells in the pblock (Vivado report_utilization -pblocks; open: cells under u_rm. in the
-                     routed json)
-  partial            partial bitstream size (.bin bytes)
-  time               Vivado step seconds (times.txt); open: nextpnr seconds of the module build (rv_soc.log)
-
-  dfx_vivado_compare.py [--json OUT]
-"""
 import argparse
 import collections
 import json

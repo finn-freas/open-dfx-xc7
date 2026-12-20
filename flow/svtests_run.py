@@ -1,18 +1,3 @@
-"""SystemVerilog front-end coverage on chipsalliance/sv-tests: yosys read_verilog -sv vs yosys-slang vs Vivado.
-
-Selection and pass/fail rules follow sv-tests (tools/runner, tools/runners/Yosys.py, yosys_slang.py):
-  - only tests whose :type: includes "elaboration" (the mode both yosys runners can share),
-  - unsynthesizable tests skipped,
-  - pass = tool exit code says success XOR the test is a should_fail test; exit >= 126 is a crash and fails.
-Every front end runs the same elaboration script as the sv-tests runner (hierarchy, proc, check, memory_dff,
-memory_collect, stat, check); yosys-slang gets the sv-tests runner's flags. Vivado runs synth_design -rtl
-(RTL elaboration) on the same files, include dirs and defines, from vivado/svtests_elab.tcl.
-
-  svtests_run.py run [--jobs N] [--only REGEX]   run yosys and yosys-slang, write build/svtests/results.json
-  svtests_run.py vivado-manifest                write the Vivado manifest and copy the sources for Windows
-  svtests_run.py vivado-ingest LOG              merge the Vivado log into results.json
-  svtests_run.py report                         print the summary tables (markdown)
-"""
 import argparse
 import concurrent.futures as cf
 import json
@@ -130,8 +115,6 @@ def script_slang(p):
 
 
 def script_slang_ofx(p):
-    """yosys-slang as `ofx build` falls back to it (flow/build_openxc7.py auto_slang_args), with the test's include
-    directories and defines and the per-core options of the sv-tests runner (what a project gives in slang_args)."""
     a = ["-DSYNTHESIS", "-DYOSYS", "--ignore-timing", "--single-unit", "--ignore-assertions"]
     top = p["top_module"].strip()
     if top:
@@ -153,7 +136,6 @@ ERROR_RE = r"(?:[^\s:][^:]*:\d+(?:[.:-]\d+)*: )?ERROR:|[^\s:][^:]*:\d+(?:[.:-]\d
 
 
 def failed_in_frontend(log):
-    """as flow/build_openxc7.py failed_in_frontend: the last step yosys announced"""
     step = None
     for line in log.splitlines():
         m = re.match(r"\d+(?:\.\d+)*\. Executing (.+)", line)
@@ -163,8 +145,6 @@ def failed_in_frontend(log):
 
 
 def auto_result(e):
-    """`ofx build`'s front end (--frontend auto) on a test: the built-in parser's result when it reads the design
-    (or fails after reading it), else the slang_ofx result."""
     y, s = e.get("yosys"), e.get("slang_ofx")
     if y is None or s is None:
         return None

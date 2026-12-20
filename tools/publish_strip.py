@@ -1,11 +1,4 @@
 #!/usr/bin/env python3
-"""Comment-free publish export of the repository.
-
-Exports a commit with git archive, removes comments from every code file with a lexer per
-language, proves per file that only comments (and the whitespace in front of them, and lines
-that held nothing else) were removed, and builds the local `publish` branch with git plumbing.
-See docs/publish.md.
-"""
 import argparse
 import ast
 import io
@@ -105,6 +98,102 @@ def lex_py(text):
     except (tokenize.TokenError, SyntaxError) as ex:
         raise LexError(f"tokenize: {ex}")
     return spans
+
+
+DOC_OWNERS = (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)
+DOC_PREFIX = re.compile(r"[rRbBuUfF]{0,2}('|\")")
+
+
+def _char_col(lines, lineno, col):
+    return len(lines[lineno - 1].encode("utf-8")[:col].decode("utf-8", "replace"))
+
+
+def py_uses_doc(text):
+    toks = list(tokenize.generate_tokens(io.StringIO(text).readline))
+    for k, tk in enumerate(toks):
+        if tk.type == tokenize.NAME and tk.string == "__doc__":
+            if not (k and toks[k - 1].type == tokenize.OP and toks[k - 1].string == "."):
+                return True
+    return False
+
+
+def py_doc_plan(text):
+    tree = ast.parse(text)
+    lines = text.splitlines(keepends=True)
+    offs = line_offsets(text)
+    uses_doc = py_uses_doc(text)
+    plan = []
+    for node in ast.walk(tree):
+        if not isinstance(node, DOC_OWNERS) or not node.body:
+            continue
+        st = node.body[0]
+        if not (isinstance(st, ast.Expr) and isinstance(st.value, ast.Constant) and isinstance(st.value.value, str)):
+            continue
+        s = offs[st.lineno - 1] + _char_col(lines, st.lineno, st.col_offset)
+        ec = _char_col(lines, st.end_lineno, st.end_col_offset)
+        e = offs[st.end_lineno - 1] + ec
+        seg = text[s:e]
+        rest = lines[st.end_lineno - 1][ec:].strip()
+        if uses_doc and isinstance(node, (ast.Module, ast.ClassDef)):
+            action = "keep: read at run time (__doc__)"
+        elif LICENCE.search(seg):
+            action = "keep: licence"
+        elif rest and not rest.startswith("#"):
+            action = "keep: shares its line with code"
+        elif not DOC_PREFIX.match(seg) or seg[-1:] not in ("'", '"'):
+            action = "keep: unusual form"
+        elif len(node.body) == 1 and not isinstance(node, ast.Module):
+            action = "pass"
+        else:
+            action = "strip"
+        plan.append((node, st, action, s, e))
+    return tree, plan
+
+
+def py_pass_subst(text):
+    try:
+        _, plan = py_doc_plan(text)
+    except (SyntaxError, ValueError, tokenize.TokenError):
+        return text, 0
+    cuts = sorted((s, e) for _, _, a, s, e in plan if a == "pass")
+    for s, e in reversed(cuts):
+        text = text[:s] + "pass" + text[e:]
+    return text, len(cuts)
+
+
+def lex_py_doc(text):
+    spans = lex_py(text)
+    try:
+        _, plan = py_doc_plan(text)
+    except (SyntaxError, ValueError, tokenize.TokenError):
+        return spans
+    for _, _, action, s, e in plan:
+        if action == "strip":
+            spans.append(Span(s, e, False, "docstring"))
+        elif action == "pass":
+            spans.append(Span(s, e, True, "docstring, only statement of its body"))
+        else:
+            spans.append(Span(s, e, True, "docstring, " + action[6:]))
+    return sorted(spans, key=lambda sp: sp.s)
+
+
+def py_doc_runtime_uses(text):
+    found = []
+    toks = list(tokenize.generate_tokens(io.StringIO(text).readline))
+    for k, tk in enumerate(toks):
+        prev = toks[k - 1] if k else None
+        nxt = toks[k + 1] if k + 1 < len(toks) else None
+        if tk.type == tokenize.NAME and tk.string == "__doc__" and prev and prev.type == tokenize.OP and prev.string == ".":
+            found.append(f"line {tk.start[0]}: .__doc__")
+        elif tk.type == tokenize.STRING and "__doc__" in tk.string and any(
+                x.type == tokenize.NAME and x.string in ("getattr", "hasattr") for x in toks[max(0, k - 6):k]):
+            found.append(f"line {tk.start[0]}: getattr __doc__")
+        elif tk.type == tokenize.NAME and tk.string in ("getdoc", "pydoc", "doctest"):
+            found.append(f"line {tk.start[0]}: {tk.string}")
+        elif tk.type == tokenize.NAME and tk.string == "help" and nxt and nxt.type == tokenize.OP and nxt.string == "(" \
+                and not (prev and prev.type == tokenize.OP and prev.string == "."):
+            found.append(f"line {tk.start[0]}: help(")
+    return found
 
 
 def lex_py_lite(text):
@@ -996,7 +1085,7 @@ def lex_tcl(text):
 
 
 BASE_LEXERS = {
-    "py": lex_py, "sh": lex_sh, "verilog": lex_verilog, "vhdl": lex_vhdl, "tcl": lex_tcl, "ps1": lex_ps1,
+    "py": lex_py_doc, "sh": lex_sh, "verilog": lex_verilog, "vhdl": lex_vhdl, "tcl": lex_tcl, "ps1": lex_ps1,
     "c": lex_c, "asm_S": lex_asm_S, "asm_s": lex_asm_s, "ld": lex_ld, "toml": lex_toml, "yaml": lex_yaml,
     "ini": lex_ini, "cmake": lex_cmake, "make": lex_make, "docker": lex_docker, "gitignore": lex_gitignore,
 }
@@ -1021,7 +1110,6 @@ FRAGMENT_LEXERS = dict(LEXERS, py=_with_licence(lex_py_lite))
 
 
 def frag_lex(lang, text):
-    """Lexer for a hunk's new side: a hunk may end inside a block comment that closes after it."""
     try:
         return FRAGMENT_LEXERS[lang](text)
     except LexError as ex:
@@ -1039,11 +1127,6 @@ OPCH = set("+-*/<>=!&|^%~:.?@#")
 
 
 def strip_text(text, spans, keep_lines=False, allowed=None):
-    """Delete the non-kept spans, the blanks in front of each, and lines left holding nothing.
-
-    allowed: list of (a, b) ranges; deletions outside them are not made (patch + lines).
-    keep_lines: never delete a newline (patch hunks keep their line counts).
-    Returns (new_text, deleted_mask, problems)."""
     n = len(text)
     mask = bytearray(n)
     cmask = bytearray(n)
@@ -1116,11 +1199,6 @@ def strip_text(text, spans, keep_lines=False, allowed=None):
 
 
 def expected_strip(orig, spans, keep_lines=False):
-    """Second, line-oriented implementation of the deletion rules; proof (a) compares strip_text with it.
-
-    Deletes: every character of a non-kept comment span; the blanks directly in front of a comment
-    when the comment ends the line, is followed by a blank, or the blanks start the line; and every
-    line left with nothing but blanks after that (its newline too, unless that would join code)."""
     n = len(orig)
     com = bytearray(n)
     cuts = sorted((sp.s, sp.e) for sp in spans if not sp.keep)
@@ -1186,8 +1264,6 @@ def token_structure(orig, out, spans, newline_sig, out_spans=()):
 
 
 def verify_deletion(orig, out, spans, newline_sig, keep_lines=False):
-    """Proof (a): out must equal orig with exactly the comment spans (and the allowed blanks and
-    comment-only lines) deleted, recomputed independently; then the token structure must agree."""
     exp = expected_strip(orig, spans, keep_lines)
     if exp != out:
         el, ol = exp.split("\n"), out.split("\n")
@@ -1199,8 +1275,6 @@ def verify_deletion(orig, out, spans, newline_sig, keep_lines=False):
 
 
 def verify_partial(orig, out, spans, newline_sig, lang):
-    """Series proof: line counts equal and each line lost only (some) comment text and the blanks
-    next to it; the token structure with all comments blanked must agree."""
     lo, lt = orig.split("\n"), out.split("\n")
     if len(lo) != len(lt):
         return f"line count changed {len(lo)} -> {len(lt)}"
@@ -1309,9 +1383,6 @@ def _hunk_body(lines, j, old_n, new_n):
 
 
 def patch_sections(lines):
-    """The file sections of a git patch, deleted files included: dicts with the old and new path (None for
-    /dev/null), copy/binary flags and the hunks (header index, old start, old count, new start, new count,
-    body line indices)."""
     secs, cur, i = [], None, 0
     while i < len(lines):
         ln = lines[i]
@@ -1355,14 +1426,11 @@ def patch_sections(lines):
 
 
 def split_git_lines(text):
-    """Lines as git sees them: split at \\n only, terminators kept."""
     parts = text.split("\n")
     return [p + "\n" for p in parts[:-1]] + ([parts[-1]] if parts[-1] else [])
 
 
 class SeriesImages:
-    """Original and stripped content (git lines) of every file of an upstream tree that a patch series has
-    touched so far; files are read from the pinned upstream rev on first use."""
 
     def __init__(self, loader):
         self.loader, self.files = loader, {}
@@ -1380,8 +1448,6 @@ class SeriesImages:
 
 
 def _find_pos(img, pre, guess, match_beginning, match_end):
-    """Where `git apply` (no fuzz, no whitespace fixing) places a hunk with preimage `pre`: first match
-    from `guess` on, trying guess, guess+1, guess-1, guess+2, ..."""
     n, m = len(img), len(pre)
     if m > n:
         return -1
@@ -1411,11 +1477,6 @@ def _find_pos(img, pre, guess, match_beginning, match_end):
 
 
 def series_context(lines, images, out_lines=None):
-    """Apply one patch of a series, as `git apply` does, to the original and to the stripped content of
-    the files it touches.  A context or - line gets the stripped form of the line it meets in the file, so
-    the stripped series applies in order; matching is by position in the patched file, never by text alone.
-    `out_lines` gives the stripped + lines (default: unchanged).  Returns ({line index: new patch line},
-    images after the patch, notes on files whose content is unknown)."""
     out_lines = out_lines if out_lines is not None else lines
     nxt = images.copy()
     subs, notes = {}, []
@@ -1571,9 +1632,6 @@ def _clip_spans(spans, ranges):
 
 
 def verify_patch(orig, out, series=None):
-    """Proof (a) for patches: line counts equal, only + lines changed, each by comment deletion only;
-    context/- lines only where, applied in series order, they meet a line that an earlier patch of the
-    series added and the strip changed (series: the file contents before this patch)."""
     lo0, hunks = patch_hunks(orig)
     ln = out.splitlines(keepends=True)
     if len(lo0) != len(ln):
@@ -1605,7 +1663,6 @@ def verify_patch(orig, out, series=None):
 
 
 def scan_patch(out):
-    """Proof (g) for patches: no comment text left in + lines."""
     lines, hunks = patch_hunks(out)
     left = []
     for target, hidx, body in hunks:
@@ -1648,9 +1705,13 @@ def run(cmd, **kw):
 
 def proof_python(orig, out):
     try:
-        a = ast.dump(ast.parse(orig))
+        tree, plan = py_doc_plan(orig)
     except SyntaxError as ex:
         return f"original does not parse: {ex}"
+    for node, st, action, s, e in plan:
+        if action in ("strip", "pass"):
+            node.body = [x for x in node.body if x is not st] or [ast.Pass()]
+    a = ast.dump(tree)
     try:
         b = ast.dump(ast.parse(out))
     except SyntaxError as ex:
@@ -1664,7 +1725,6 @@ RTLIL_HINT = re.compile(r"\.(?:s?vh?|svh):\d")
 
 
 def norm_rtlil(text):
-    """RTLIL without source locations: the src attributes go, and file:line in generated names."""
     out = []
     for ln in text.splitlines():
         if RTLIL_SRC.match(ln) or ln.startswith("#"):
@@ -1879,7 +1939,6 @@ def series_source(name):
 
 
 def series_loader(tree, name):
-    """Reads a file of the pinned upstream rev of a series as git lines (None if absent or not UTF-8)."""
     src, rev = series_source(name), series_rev(tree, name)
     if src is None or rev is None:
         return None
@@ -2222,16 +2281,22 @@ def series_of(path):
 
 def strip_file(lang, text, record, series=None):
     if lang == "patch":
-        return strip_patch(text, record, series), None
+        return strip_patch(text, record, series), None, text
+    if lang == "py":
+        text, subs = py_pass_subst(text)
+        if subs:
+            record["pass_inserted"] = subs
     spans = LEXERS[lang](text)
     out, mask, problems = strip_text(text, spans)
     if problems:
         raise LexError(problems[0])
     record["comments"] = sum(1 for sp in spans if not sp.keep)
+    if lang == "py":
+        record["docstrings"] = sum(1 for sp in spans if not sp.keep and sp.kind == "docstring") + record.get("pass_inserted", 0)
     record["kept"] = [f"{sp.kind}: {text[sp.s:sp.e][:80]}" for sp in spans if sp.keep]
     if lang == "sh":
         record["heredocs_with_hash"] = sum(1 for b, e, d, q in lex_sh.last_heredocs if re.search(r"^\s*#", text[b:e], re.M))
-    return out, spans
+    return out, spans, text
 
 
 def main():
@@ -2286,7 +2351,11 @@ def main():
         cmap = series_images[ser] if ser else None
         snapshots[path] = cmap.copy() if ser else None
         try:
-            new, spans = strip_file(lang, text, rec, cmap)
+            if lang == "py":
+                uses = py_doc_runtime_uses(text)
+                if uses:
+                    report["problems"].append(f"{path}: docstrings may be read at run time ({'; '.join(uses[:3])})")
+            new, spans, base = strip_file(lang, text, rec, cmap)
         except LexError as ex:
             report["problems"].append(f"{path}: lexer: {ex}")
             rec["result"] = "FAIL"
@@ -2305,7 +2374,7 @@ def main():
         if lang == "patch":
             err = verify_patch(text, new, snapshots[path])
         else:
-            err = verify_deletion(text, new, spans, lang in NEWLINE_SIGNIFICANT)
+            err = verify_deletion(base, new, spans, lang in NEWLINE_SIGNIFICANT)
         rec["proofs"]["a"] = err or "PASS"
         report["files"][path] = rec
     log(f"stripped {len(stripped)} files; tool proofs")

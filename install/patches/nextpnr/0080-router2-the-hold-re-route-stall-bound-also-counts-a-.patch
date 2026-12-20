@@ -1,0 +1,53 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Finn Freas <215077526+finn-freas@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 14:57:50 -0500
+Subject: [PATCH] router2: the hold re-route stall bound also counts a new
+ lowest wire overuse as progress
+
+A negotiation that still lowers its overuse is no longer cut after stall_iters iterations only because its count of
+failed nets stayed level. max_iters is unchanged.
+---
+ common/route/router2.cc | 8 +++++---
+ common/route/router2.h  | 3 ++-
+ 2 files changed, 7 insertions(+), 4 deletions(-)
+
+diff --git a/common/route/router2.cc b/common/route/router2.cc
+index 812033a..37e5e46 100644
+--- a/common/route/router2.cc
++++ b/common/route/router2.cc
+@@ -5569,7 +5569,7 @@ struct Router2
+         if (timing_driven)
+             tmg.run(true);
+         exempt_critical_arcs();
+-        int best_left = -1, best_iter = 0;
++        int best_left = -1, best_overuse = -1, best_iter = 0;
+         do {
+             ctx->sorted_shuffle(route_queue);
+ 
+@@ -5678,8 +5678,10 @@ struct Router2
+                          (overused_wires > 0 || tmgfail > 0) ? "NA" : std::to_string(arch_fail).c_str());
+             if (!failed_nets.empty() && (cfg.max_iters > 0 || cfg.stall_iters > 0)) {
+                 const int left = int(failed_nets.size());
+-                if (best_left < 0 || left < best_left) {
+-                    best_left = left;
++
++                if (best_left < 0 || left < best_left || total_wire_overuse < best_overuse) {
++                    best_left = best_left < 0 ? left : std::min(best_left, left);
++                    best_overuse = best_overuse < 0 ? total_wire_overuse : std::min(best_overuse, total_wire_overuse);
+                     best_iter = iter;
+                 }
+                 const bool at_cap = cfg.max_iters > 0 && iter >= cfg.max_iters;
+diff --git a/common/route/router2.h b/common/route/router2.h
+index 6bff0fa..f55999b 100644
+--- a/common/route/router2.h
++++ b/common/route/router2.h
+@@ -50,7 +50,8 @@ struct Router2Cfg
+     float curr_cong_mult;
+ 
+ 
+-
++
++
+ 
+ 
+ 

@@ -1,0 +1,227 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Finn Freas <215077526+finn-freas@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 12:00:00 +0000
+Subject: [PATCH] xilinx_dsp: fold pre-adder registers once, keep fabric init
+
+Port of upstream yosys f54dd47ef ("only clear init on absorbed register
+bits") and 43aa232c0 ("fold pre-adder registers once, keep fabric
+init"), written line-neutral: no NEW_ID line of xilinx_dsp.cc moves, so
+the cell and wire names of designs the change does not touch stay as
+they were.
+
+On the pre-adder path the A and D ports were set to the operands past
+their input registers before those registers were folded in, so a
+shift register feeding the pre-adder was moved twice: the DSP read the
+wrong bits (a silent miscompile with init 0), or the init assert fired
+(synthesis aborted with a nonzero init). The DSP48E1 and DSP48A1
+pre-adder now connect the pre-adder inputs and let the register code
+move them once, as on the path without a pre-adder.
+
+Input registers (A, B, D, C) no longer touch init: their FF stays in
+the fabric with its value. Only the M and P bits, which the DSP drives
+afterwards, lose their init, as upstream.
+---
+ techlibs/xilinx/xilinx_dsp.cc | 86 +++++++++++++++++------------------
+ 1 file changed, 43 insertions(+), 43 deletions(-)
+
+diff --git a/techlibs/xilinx/xilinx_dsp.cc b/techlibs/xilinx/xilinx_dsp.cc
+index 4a93990..4463f42 100644
+--- a/techlibs/xilinx/xilinx_dsp.cc
++++ b/techlibs/xilinx/xilinx_dsp.cc
+@@ -289,10 +289,10 @@ void xilinx_dsp_pack(xilinx_dsp_pm &pm)
+ 		bool D_SIGNED = preAdder->getParam(ID::B_SIGNED).as_bool();
+ 		if (st.sigA == preAdder->getPort(ID::B))
+ 			std::swap(A_SIGNED, D_SIGNED);
+-		st.sigA.extend_u0(30, A_SIGNED);
+-		st.sigD.extend_u0(25, D_SIGNED);
+-		cell->setPort(ID::A, st.sigA);
+-		cell->setPort(ID::D, st.sigD);
++		SigSpec A = pm.sigmap(preAdder->getPort(st.preAdd ? ID::A : ID::B)); A.extend_u0(30, A_SIGNED);
++		SigSpec D = pm.sigmap(preAdder->getPort(st.preAdd ? ID::B : ID::A)); D.extend_u0(25, D_SIGNED);
++		cell->setPort(ID::A, A);
++		cell->setPort(ID::D, D);
+ 		if (preAdder->type == ID($add))
+ 			cell->setPort(ID(INMODE), Const::from_string("00100"));
+ 		else
+@@ -372,7 +372,7 @@ void xilinx_dsp_pack(xilinx_dsp_pm &pm)
+ 	{
+ 		cell->setPort(ID::CLK, st.clock);
+ 
+-		auto f = [&pm,cell](SigSpec &A, Cell* ff, IdString ceport, IdString rstport, SigSpec absorbed) {
++		auto f = [&pm,cell](SigSpec &A, Cell* ff, IdString ceport, IdString rstport, SigSpec retired) {
+ 			SigSpec D = ff->getPort(ID::D);
+ 			SigSpec Q = pm.sigmap(ff->getPort(ID::Q));
+ 			if (!A.empty())
+@@ -394,22 +394,22 @@ void xilinx_dsp_pack(xilinx_dsp_pm &pm)
+ 			else
+ 				cell->setPort(ceport, State::S1);
+ 
+-			for (auto c : Q.chunks()) {
+-				auto it = c.wire->attributes.find(ID::init);
+-				if (it == c.wire->attributes.end())
++			for (auto bit : retired) {
++				if (!bit.wire)
+ 					continue;
+-				for (int i = c.offset; i < c.offset+c.width; i++) {
+-					log_assert(it->second[i] != State::S1 || !pm.sigmap(absorbed).to_sigbit_pool().count(SigBit(c.wire, i)));
+-					if (it->second[i] != State::S1) it->second.set(i, State::Sx);
+-				}
++				auto it = bit.wire->attributes.find(ID::init);
++				if (it == bit.wire->attributes.end())
++					continue;
++				log_assert(it->second[bit.offset] == State::S0 || it->second[bit.offset] == State::Sx);
++				it->second.set(bit.offset, State::Sx);
+ 			}
+ 		};
+ 
+ 		if (st.ffA2) {
+ 			SigSpec A = cell->getPort(ID::A);
+-			f(A, st.ffA2, ID(CEA2), ID(RSTA), A);
++			f(A, st.ffA2, ID(CEA2), ID(RSTA), SigSpec());
+ 			if (st.ffA1) {
+-				f(A, st.ffA1, ID(CEA1), IdString::Null, A);
++				f(A, st.ffA1, ID(CEA1), IdString::Null, SigSpec());
+ 				cell->setParam(ID(AREG), 2);
+ 				cell->setParam(ID(ACASCREG), 2);
+ 			}
+@@ -422,9 +422,9 @@ void xilinx_dsp_pack(xilinx_dsp_pm &pm)
+ 		}
+ 		if (st.ffB2) {
+ 			SigSpec B = cell->getPort(ID::B);
+-			f(B, st.ffB2, ID(CEB2), ID(RSTB), B);
++			f(B, st.ffB2, ID(CEB2), ID(RSTB), SigSpec());
+ 			if (st.ffB1) {
+-				f(B, st.ffB1, ID(CEB1), IdString::Null, B);
++				f(B, st.ffB1, ID(CEB1), IdString::Null, SigSpec());
+ 				cell->setParam(ID(BREG), 2);
+ 				cell->setParam(ID(BCASCREG), 2);
+ 			}
+@@ -437,7 +437,7 @@ void xilinx_dsp_pack(xilinx_dsp_pm &pm)
+ 		}
+ 		if (st.ffD) {
+ 			SigSpec D = cell->getPort(ID::D);
+-			f(D, st.ffD, ID(CED), ID(RSTD), D);
++			f(D, st.ffD, ID(CED), ID(RSTD), SigSpec());
+ 			pm.add_siguser(D, cell);
+ 			cell->setPort(ID::D, D);
+ 			cell->setParam(ID(DREG), 1);
+@@ -516,10 +516,10 @@ void xilinx_dsp48a_pack(xilinx_dsp48a_pm &pm)
+ 		log("  preadder %s (%s)\n", st.preAdd, st.preAdd->type.unescape());
+ 		bool D_SIGNED = st.preAdd->getParam(ID::A_SIGNED).as_bool();
+ 		bool B_SIGNED = st.preAdd->getParam(ID::B_SIGNED).as_bool();
+-		st.sigB.extend_u0(18, B_SIGNED);
+-		st.sigD.extend_u0(18, D_SIGNED);
+-		cell->setPort(ID::B, st.sigB);
+-		cell->setPort(ID::D, st.sigD);
++		SigSpec B = pm.sigmap(st.preAdd->getPort(ID::B)); B.extend_u0(18, B_SIGNED);
++		SigSpec D = pm.sigmap(st.preAdd->getPort(ID::A)); D.extend_u0(18, D_SIGNED);
++		cell->setPort(ID::B, B);
++		cell->setPort(ID::D, D);
+ 		opmode[4] = State::S1;
+ 		if (st.preAdd->type == ID($add))
+ 			opmode[6] = State::S0;
+@@ -559,7 +559,7 @@ void xilinx_dsp48a_pack(xilinx_dsp48a_pm &pm)
+ 	{
+ 		cell->setPort(ID::CLK, st.clock);
+ 
+-		auto f = [&pm,cell](SigSpec &A, Cell* ff, IdString ceport, IdString rstport, SigSpec absorbed) {
++		auto f = [&pm,cell](SigSpec &A, Cell* ff, IdString ceport, IdString rstport, SigSpec retired) {
+ 			SigSpec D = ff->getPort(ID::D);
+ 			SigSpec Q = pm.sigmap(ff->getPort(ID::Q));
+ 			if (!A.empty())
+@@ -581,25 +581,25 @@ void xilinx_dsp48a_pack(xilinx_dsp48a_pm &pm)
+ 			else
+ 				cell->setPort(ceport, State::S1);
+ 
+-			for (auto c : Q.chunks()) {
+-				auto it = c.wire->attributes.find(ID::init);
+-				if (it == c.wire->attributes.end())
++			for (auto bit : retired) {
++				if (!bit.wire)
+ 					continue;
+-				for (int i = c.offset; i < c.offset+c.width; i++) {
+-					log_assert(it->second[i] != State::S1 || !pm.sigmap(absorbed).to_sigbit_pool().count(SigBit(c.wire, i)));
+-					if (it->second[i] != State::S1) it->second.set(i, State::Sx);
+-				}
++				auto it = bit.wire->attributes.find(ID::init);
++				if (it == bit.wire->attributes.end())
++					continue;
++				log_assert(it->second[bit.offset] == State::S0 || it->second[bit.offset] == State::Sx);
++				it->second.set(bit.offset, State::Sx);
+ 			}
+ 		};
+ 
+ 		if (st.ffA0 || st.ffA1) {
+ 			SigSpec A = cell->getPort(ID::A);
+ 			if (st.ffA1) {
+-				f(A, st.ffA1, ID(CEA), ID(RSTA), A);
++				f(A, st.ffA1, ID(CEA), ID(RSTA), SigSpec());
+ 				cell->setParam(ID(A1REG), 1);
+ 			}
+ 			if (st.ffA0) {
+-				f(A, st.ffA0, ID(CEA), ID(RSTA), A);
++				f(A, st.ffA0, ID(CEA), ID(RSTA), SigSpec());
+ 				cell->setParam(ID(A0REG), 1);
+ 			}
+ 			pm.add_siguser(A, cell);
+@@ -608,11 +608,11 @@ void xilinx_dsp48a_pack(xilinx_dsp48a_pm &pm)
+ 		if (st.ffB0 || st.ffB1) {
+ 			SigSpec B = cell->getPort(ID::B);
+ 			if (st.ffB1) {
+-				f(B, st.ffB1, ID(CEB), ID(RSTB), B);
++				f(B, st.ffB1, ID(CEB), ID(RSTB), SigSpec());
+ 				cell->setParam(ID(B1REG), 1);
+ 			}
+ 			if (st.ffB0) {
+-				f(B, st.ffB0, ID(CEB), ID(RSTB), B);
++				f(B, st.ffB0, ID(CEB), ID(RSTB), SigSpec());
+ 				cell->setParam(ID(B0REG), 1);
+ 			}
+ 			pm.add_siguser(B, cell);
+@@ -620,7 +620,7 @@ void xilinx_dsp48a_pack(xilinx_dsp48a_pm &pm)
+ 		}
+ 		if (st.ffD) {
+ 			SigSpec D = cell->getPort(ID::D);
+-			f(D, st.ffD, ID(CED), ID(RSTD), D);
++			f(D, st.ffD, ID(CED), ID(RSTD), SigSpec());
+ 			pm.add_siguser(D, cell);
+ 			cell->setPort(ID::D, D);
+ 			cell->setParam(ID(DREG), 1);
+@@ -683,7 +683,7 @@ void xilinx_dsp_packC(xilinx_dsp_CREG_pm &pm)
+ 	{
+ 		cell->setPort(ID::CLK, st.clock);
+ 
+-		auto f = [&pm,cell](SigSpec &A, Cell* ff, IdString ceport, IdString rstport, SigSpec absorbed) {
++		auto f = [&pm,cell](SigSpec &A, Cell* ff, IdString ceport, IdString rstport, SigSpec retired) {
+ 			SigSpec D = ff->getPort(ID::D);
+ 			SigSpec Q = pm.sigmap(ff->getPort(ID::Q));
+ 			if (!A.empty())
+@@ -705,20 +705,20 @@ void xilinx_dsp_packC(xilinx_dsp_CREG_pm &pm)
+ 			else
+ 				cell->setPort(ceport, State::S1);
+ 
+-			for (auto c : Q.chunks()) {
+-				auto it = c.wire->attributes.find(ID::init);
+-				if (it == c.wire->attributes.end())
++			for (auto bit : retired) {
++				if (!bit.wire)
+ 					continue;
+-				for (int i = c.offset; i < c.offset+c.width; i++) {
+-					log_assert(it->second[i] != State::S1 || !pm.sigmap(absorbed).to_sigbit_pool().count(SigBit(c.wire, i)));
+-					if (it->second[i] != State::S1) it->second.set(i, State::Sx);
+-				}
++				auto it = bit.wire->attributes.find(ID::init);
++				if (it == bit.wire->attributes.end())
++					continue;
++				log_assert(it->second[bit.offset] == State::S0 || it->second[bit.offset] == State::Sx);
++				it->second.set(bit.offset, State::Sx);
+ 			}
+ 		};
+ 
+ 		if (st.ffC) {
+ 			SigSpec C = cell->getPort(ID::C);
+-			f(C, st.ffC, ID(CEC), ID(RSTC), C);
++			f(C, st.ffC, ID(CEC), ID(RSTC), SigSpec());
+ 			pm.add_siguser(C, cell);
+ 			cell->setPort(ID::C, C);
+ 			cell->setParam(ID(CREG), 1);

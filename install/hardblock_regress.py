@@ -72,7 +72,6 @@ def dump(f):
 
 
 def routes(f):
-    """net -> set of (wire, pip); the strength field is dropped (a replayed route comes back locked)"""
     if not Path(f).exists():
         return None
     out = {}

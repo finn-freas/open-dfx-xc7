@@ -1,7 +1,3 @@
-"""Step 1 of syn3: our worst-50 endpoints against Vivado's netlist on the same registers.
-
-  python3 build/syn3/meas.py DESIGN RECIPE [-n 50] [--vivado-worst] [-v]
-"""
 import argparse
 import re
 import statistics

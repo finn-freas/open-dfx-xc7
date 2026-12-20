@@ -153,7 +153,6 @@ def log_command(log):
 
 
 def gold_reads(log):
-    """The frontend commands of a yosys run (everything before the synthesis script) from its log."""
     reads = []
     for c in log_command(log):
         if c.split()[0] not in CONFIG["gold_reads"]:
@@ -167,11 +166,6 @@ SYNTH_LABELS = ("begin", "prepare", "map_dsp", "coarse", "map_memory", "map_ffra
 
 
 def coarse_script(log, top):
-    """The synthesis run's own script (after the frontend commands) up to synth_xilinx's `fine`, as it ran: plugin
-    loads, the split synth_xilinx steps and every command between them (ofx's map_dsp replacement with
-    xilinx_dsp_qor -pipeline, xilinx_asyncreg, the bram_rule Tcl step); the synth_xilinx step that runs over `fine`
-    is cut there. Hard blocks, FSM encodings and coarse cells then match the netlist; what follows (fine, map_cells,
-    map_ffs, map_luts/abc9, finalize and any script after it) is proven."""
     cmds = log_command(log)
     i = 0
     while i < len(cmds) and cmds[i].split()[0] in CONFIG["gold_reads"]:
@@ -209,7 +203,6 @@ def coarse_script(log, top):
 
 
 def fsm_recodes(log):
-    """FSMs recoded by yosys `fsm` (from the synthesis log): {state signal: [(gold code, gate code), ...]}."""
     if not log or not Path(log).exists():
         return {}
     t = Path(log).read_text(errors="replace")
@@ -248,7 +241,6 @@ def norm_param(v):
 
 
 def compare_hard(gold, gate, gate_defaults_only=()):
-    """Hard cells cut on both sides: same names and types, same parameters where both sides give them."""
     g, h = hard_cells(gold), hard_cells(gate)
     res = {"cells": {}, "missing_gate": sorted(set(g) - set(h)), "missing_gold": sorted(set(h) - set(g)),
            "type_mismatch": [], "param_mismatch": [], "width_unused": 0}
@@ -279,15 +271,11 @@ def cut_script(side, top, il, js, extra=""):
 
 
 def hb_name(cell):
-    """Port prefix of a cut hard cell: readable, EQY-pattern safe, the same on both sides."""
     s = re.sub(r"[^A-Za-z0-9_]+", "_", cell).strip("_")[-40:]
     return f"hb_{s}_{hashlib.sha1(cell.encode()).hexdigest()[:8]}"
 
 
 def evert(js):
-    """Cut the hard cells (yosys `expose -evert`, done here on the JSON: expose skips whitebox library cells such as
-    DSP48E1): each output pin becomes a module input `<cell>.<pin>`, each input pin a module output `<cell>.<pin>`.
-    Writes <js> (the cut netlist) and <js>.hard.json (the cells that were cut)."""
     j = json.loads(js.with_suffix(".mapped.json").read_text())
     name, m = top_module(j)
     hard = {}
@@ -329,7 +317,6 @@ FF_CELLS = {"$_DFF_P_": True, "$_DFF_N_": False, "$_FF_": None}
 
 
 def safe_name(s, n=80):
-    """A port name EQY patterns can take, the same on both sides."""
     t = re.sub(r"[^A-Za-z0-9_.]", "_", s)
     if t != s or len(t) > n:
         t = t[-n:].lstrip("._") + "_" + hashlib.sha1(s.encode()).hexdigest()[:8]
@@ -343,9 +330,6 @@ def max_bit(m):
 
 
 def isolate_outputs(m):
-    """Drive every output bit through its own inverter pair.  EQY cuts both designs at every net with a matched name
-    and its opt_clean merges plain buffers, so an output net that also feeds other logic would become a cut point of
-    the other partitions on one side only (false counterexamples)."""
     nb = max_bit(m)
     for pn, p in m["ports"].items():
         if p["direction"] != "output":
@@ -364,7 +348,6 @@ def isolate_outputs(m):
 
 
 def observed_bits(m):
-    """The nets in the fan-in of any output port."""
     drv = {}
     for c in m["cells"].values():
         ins = [b for p, v in c["connections"].items() if c.get("port_directions", {}).get(p) != "output"
@@ -384,11 +367,6 @@ def observed_bits(m):
 
 
 def reconcile_pins(mods):
-    """Pins of the cut hard cells that only one side has.  A hard-cell output used on one side only is a free input
-    there: nothing to compare.  A hard-cell input that one side leaves unconnected: when the other side ties it to
-    constants it is listed and not compared (the primitive's default for an open pin is not modelled); a pin the gold
-    side leaves open and the gate side drives is listed too (gold allows any value there); a pin the gold side drives
-    and the gate side lacks, or a width difference, is a mismatch."""
     const, driven, gold_open = [], [], []
     for s, (m, o) in enumerate(((mods[0], mods[1]), (mods[1], mods[0]))):
         side = ("gold", "gate")[s]
@@ -416,7 +394,6 @@ def reconcile_pins(mods):
 
 
 def split_ffs(m):
-    """Word-level $dff / $ff cells as one $_DFF_P_ / $_DFF_N_ / $_FF_ per bit."""
     for n in [n for n, c in m["cells"].items() if c["type"] in ("$dff", "$ff")]:
         c = m["cells"].pop(n)
         k = c["connections"]
@@ -432,9 +409,6 @@ def split_ffs(m):
 
 
 def state_hints(out, js, tag):
-    """Proposals for registers one side has and the other lacks: what yosys opt_merge / opt_dff -sat make of that side
-    (a scratch copy) - register bits that become constant, and register bits that become one.  They are only
-    proposals: cut_state turns them into assumptions whose proof obligations go to EQY like every other."""
     scratch, src = out / f"{tag}.hint.json", out / f"{tag}.hint_in.json"
     j = json.loads(Path(js).read_text())
     orig = top_module(j)[1]
@@ -469,9 +443,6 @@ def state_hints(out, js, tag):
 
 
 def sim_traces(out, js, tag):
-    """Random simulation of one cut side (iverilog): {flip-flop Q bit: (value mask, defined mask)} over
-    CONFIG['sim_cycles'] cycles.  Every input gets a pseudo-random sequence that depends only on its name, so the two
-    sides see the same stimulus."""
     j = json.loads(Path(js).read_text())
     name, m = top_module(j)
     split_ffs(m)
@@ -559,9 +530,6 @@ endmodule
 
 
 def sim_hints(out, paths, want):
-    """Proposals from simulation signatures for the register bits still without a counterpart (want[side]): other
-    register bits, on either side, with the same trace wherever both are defined.  Like state_hints they are only
-    proposals; a wrong one shows up as a counterexample, never as a proof."""
     tr = [sim_traces(out, paths[s], ("gold", "gate")[s]) for s in (0, 1)]
     n = CONFIG["sim_cycles"]
     alias, cross = ([], []), []
@@ -583,12 +551,6 @@ def sim_hints(out, paths, want):
 
 
 def cut_state(mods, skip=(), hints=(None, None)):
-    """Register correspondence.  Flip-flop bits that carry a name both sides have form a class (aliases and
-    duplicated or merged registers end up in one class).  Every matched class is cut on both sides: its Q becomes
-    the module input eqy_q.<name>, the D and the clock of each of its flip-flops the outputs eqy_d.<name> and
-    eqy_c.<name>, and the power-up values are compared here.  What EQY then proves is combinational: equal
-    next-state functions, clocks and outputs for every value of the state bits and inputs, so no proof can rest on
-    an undefined initial state.  Flip-flops without a common name stay in the designs as state."""
     info, cut_labels = [], []
     for m in mods:
         split_ffs(m)
@@ -799,7 +761,6 @@ def cut_state(mods, skip=(), hints=(None, None)):
 
 
 def named_pair(out, gold_js, gate_js, skip=()):
-    """Copies of both cut sides with the state cut (cut_state), as RTLIL for EQY."""
     g, h = out / "gold.named.json", out / "gate.named.json"
     sides = [json.loads(Path(p).read_text()) for p in (gold_js, gate_js)]
     dry = cut_state([top_module(json.loads(json.dumps(j)))[1] for j in sides], skip)
@@ -826,7 +787,6 @@ def named_pair(out, gold_js, gate_js, skip=()):
 
 
 def top_only(net, dst):
-    """The netlist JSON without the cell library modules synth_xilinx writes along (cells_sim.v is read instead)."""
     j = json.loads(Path(net).read_text())
     name, m = top_module(j)
     j["modules"] = {name: m}
@@ -835,7 +795,6 @@ def top_only(net, dst):
 
 
 def lram_canon(js, locate, dst, physical=False):
-    """bits: the LUT-RAM primitives of one cut side as B2N_LRAM memory copies (flow/b2n_lutram.py canon)."""
     import b2n_lutram
     mp = js.with_suffix(".mapped.json")
     j = json.loads(mp.read_text())
@@ -883,7 +842,6 @@ RAMB_SWAP_PARAMS = [("READ_WIDTH_A", "READ_WIDTH_B"), ("WRITE_WIDTH_A", "WRITE_W
 
 
 def ramb_swap(c):
-    """A block RAM in true dual-port mode with its ports A and B exchanged (same function)."""
     c = json.loads(json.dumps(c))
     p, k = c.get("parameters", {}), c["connections"]
     for a, b in RAMB_SWAP_PARAMS:
@@ -915,8 +873,6 @@ def n_param_diff(g, h):
 
 
 def align_hard(gold_json, gate_hard_json, dst):
-    """yosys memory_libmap may give the read and write ports of a TDP block RAM the other way round on the gold
-    side (the pass order before it differs); exchange ports A and B there when that makes the parameters agree."""
     j = json.loads(Path(gold_json).read_text())
     _, m = top_module(j)
     h = hard_cells(json.loads(Path(gate_hard_json).read_text()))
@@ -933,9 +889,6 @@ def align_hard(gold_json, gate_hard_json, dst):
 
 
 def prep_gold_rtl(out, top, reads, gate_types, gate_hard, level, coarse, cwd=None):
-    """Gold side of `synth`: the RTL elaborated with prep (level rtl), or, when the netlist has inferred hard blocks
-    (memories, multipliers) whose cut points must line up, the RTL through the run's own synth_xilinx up to `fine`
-    (level coarse)."""
     yosys(f"read_verilog -lib -specify +/xilinx/cells_sim.v; read_verilog -lib +/xilinx/cells_xtra.v; {reads}; "
           f"hierarchy -top {top}; setattr -set keep 1 w:*; prep -flatten -top {top}; select -set hard {hard_sel()}; write_json -selected {out / 'gold_elab.hard.json'}; "
           f"select -clear; select {top}; write_rtlil -selected {out / 'gold_elab.il'}", out, "elab_gold", cwd=cwd)
@@ -1016,8 +969,6 @@ def run_eqy(out, cfg):
 
 
 def lut_victim(js, dst, k=None):
-    """Negative control: a copy of the netlist with the INIT of one LUT inverted (or, without LUTs, one INV made a
-    buffer).  Returns (path, description) or None."""
     j = json.loads(Path(js).read_text())
     _, m = top_module(j)
     luts = sorted(n for n, c in m["cells"].items() if re.fullmatch(r"LUT[1-6]", c["type"])
@@ -1043,10 +994,6 @@ FF_TYPES = re.compile(r"FD[RSCP]E|LD[CP]E")
 
 
 def pin_victim(js, dst, k=None, r=None, kind="move"):
-    """Second negative control (designs with cut hard cells): a copy of the netlist in which one hard-cell input pin
-    that a flip-flop drives directly is driven by another flip-flop instead.  This is the mistake the check could not
-    see before 2026-11-24 (a flip-flop's class took its name from the cut pin it drives).  Returns (path, description)
-    or None when no hard-cell pin is driven directly by a flip-flop."""
     j = json.loads(Path(js).read_text())
     _, m = top_module(j)
     ffq, ffd = {}, {}
@@ -1092,7 +1039,6 @@ def pin_victim(js, dst, k=None, r=None, kind="move"):
 
 
 def prove(out, top, gold_js, gate_js, recodes, seq):
-    """Cut the state of both sides, write the EQY project and run it."""
     gold_il, gate_il, names = named_pair(out, gold_js, gate_js, skip=set(recodes))
     stateful = bool(recodes or names["unmatched_gold"]["n"] or names["unmatched_gate"]["n"])
     cfg, applied, dropped = eqy_config(out, gold_il, gate_il, top, recodes, json.loads(Path(gold_js).read_text()),
@@ -1271,22 +1217,17 @@ def cmd_synth(a):
 
 
 def bel_key(bel):
-    """nextpnr-xilinx BEL 'SLICE_X4Y122/BFF' or 'RAMB36_X0Y23/RAMB36E1' -> (site, bel)."""
     site, _, b = bel.partition("/")
     return site, b
 
 
 def ramb18_sites(routed):
-    """RAMB18 sites of the RAMB18E1 cells nextpnr placed (flow/b2n_bram.py keeps such a tile as two RAMB18E1)."""
     _, rm = top_module(json.loads(Path(routed).read_text()))
     return " ".join(sorted(bel_key(c["attributes"]["NEXTPNR_BEL"])[0] for c in rm["cells"].values()
                            if c["type"].startswith("RAMB18E1") and "NEXTPNR_BEL" in c.get("attributes", {})))
 
 
 def ramb36_norm(js):
-    """bits: block RAM pins the primitive does not use in its mode.  A RAMB36E1 without cascade (RAM_EXTENSION_x NONE, the primitive's default) does not use address bit 15 of
-    that port; yosys ties it to 0, the bitstream leaves the pin at its tile default (decoded 1).  It is set to 0 on
-    both sides and RAM_EXTENSION_x written out, so that the parameter is compared.  Returns the number of pins."""
     mp = js.with_suffix(".mapped.json")
     j = json.loads(mp.read_text())
     _, m = top_module(j)
@@ -1314,7 +1255,6 @@ def ramb36_norm(js):
 
 
 def b2n_decode(out, a):
-    """Bitstream -> netlist with flow/bit2netlist.sh (bit2fasm + fasm2bels), decode only."""
     conn = CONFIG["b2n_conn_dir"] / f"conn_{a.part}.db"
     rel = lambda p: os.path.relpath(Path(p).resolve(), ROOT)
     env = dict(os.environ, OUT=rel(out), PART=a.part, CONN_DB=rel(conn), B2N_TOP=a.top, B2N_XDC=rel(a.xdc),
@@ -1332,8 +1272,6 @@ def b2n_decode(out, a):
 
 
 def add_ff_names(net, dst):
-    """A copy of the yosys netlist with a name eqy_ff.<cell> on every flip-flop output (bits mode: the same cell
-    names are found again in the decoded netlist through the placement, so every flip-flop is a match point)."""
     j = json.loads(Path(net).read_text())
     name, m = top_module(j)
     j["modules"] = {name: m}
@@ -1351,8 +1289,6 @@ def vid(name):
 
 
 def srl16_inits(fasm):
-    """{(tile, LUT letter): INIT} of the LUTs the bitstream configures as SRL16 (features <L>LUT.SRL and .SMALL): the
-    16 INIT bits are stored twice each in LUT INIT[63:32].  fasm2bels returns INIT 0 for its SRLC16E."""
     val, small = {}, set()
     for ln in Path(fasm).read_text().splitlines():
         m = re.match(r"(\w+)\.SLICEM_X[01]\.([A-D])LUT\.INIT\[(\d+):(\d+)\]\s*=\s*\d+'b([01]+)", ln)
@@ -1370,9 +1306,6 @@ def srl16_inits(fasm):
 
 
 def name_decoded(design_v, routed, synth_json, dst):
-    """Give the decoded netlist the yosys netlist's names at its match points, from the placement nextpnr recorded
-    (NEXTPNR_BEL of every cell): each flip-flop output gets an alias wire with the yosys register name, each hard
-    cell the yosys instance name.  The names only choose where EQY cuts; every matched pair is still proven."""
     _, rm = top_module(json.loads(Path(routed).read_text()))
     _, sm = top_module(json.loads(Path(synth_json).read_text()))
     bitname = {}

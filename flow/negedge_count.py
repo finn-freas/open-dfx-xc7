@@ -1,13 +1,4 @@
 #!/usr/bin/env python3
-"""Count the clocked cells of yosys JSON netlists whose clock is inverted at the cell:
-- flip-flops: FD*_1, IS_C_INVERTED = 1, or an inverter (INV, LUT1 INIT 01) on C that the packer folds;
-- SRL / LUT-RAM with IS_CLK_INVERTED / IS_WCLK_INVERTED;
-- block RAM with an IS_CLK*_INVERTED parameter set;
-- DSP48E1 with IS_CLK_INVERTED;
-- I/O logic (IDDR, ODDR, ISERDESE2, OSERDESE2) with IS_C_INVERTED / IS_CLK_INVERTED / IS_CLKDIV_INVERTED;
-- latches (LDCE, LDPE) with IS_G_INVERTED.
-usage: negedge_count.py [--affected] NETLIST.json...   (one line per netlist module; --affected prints only those
-with a non-zero inverted count; the last line gives the totals)"""
 import json
 import sys
 from pathlib import Path

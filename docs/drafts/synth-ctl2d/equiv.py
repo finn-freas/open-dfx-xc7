@@ -1,14 +1,3 @@
-"""Function check of a ctl2d netlist against its base netlist (strict checker, flow/synth_timing_equiv.py).
-
-  python3 build/syn3/equiv.py GOLD.json GATE.json OUT [--negctl]
-
-The prototype changes flip-flop types where it moves a set / reset or enable into D (FDSE -> FDRE with the FDSE's
-power-up value as INIT). check_regcorr needs the same register cells by name, type and parameters, so the gold side
-is normalized first: every gold flip-flop whose same-name gate cell is an FDRE with R = 0 and CE = 1 while the gold
-one is an FDSE / FDRE with live S / R / CE gets its UNISIM next-state function spelled out as a LUT4 in front of D
-(FDSE: S ? 1 : CE ? D : Q; FDRE: R ? 0 : CE ? D : Q; no pin inversions allowed), INIT = the gold power-up value.
---negctl: the LUT4 leaves out the set / reset term (must NOT prove).
-"""
 import argparse
 import json
 import sys

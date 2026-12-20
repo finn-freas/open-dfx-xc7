@@ -1,9 +1,3 @@
-"""syn3 helpers: recipes registered on top of flow/synth_gap.py, cache redirected into build/syn3/synth.
-
-Hook (scratchpad marker, so that the script and the cache key say so):
-  s3.unmap <file>   before map_ffs: `dffunmap -srst-only` / `-ce-only` on the flip-flops whose Q wires the file names
-                    (lines "srst NAME" / "ce NAME"): the sync set/reset or enable goes back into the D cone that abc9 maps
-"""
 import re
 import sys
 from pathlib import Path
@@ -61,7 +55,6 @@ st.script = _script_s3
 
 
 def register(name, base, selfile):
-    """A recipe = `base` + the s3.unmap hook on selfile."""
     o = dict(sd.RECIPES[base])
     sc = o.get("scratch")
     sc = [sc] if isinstance(sc, str) else list(sc or [])
@@ -71,7 +64,6 @@ def register(name, base, selfile):
 
 
 class _AbsPath(type(Path())):
-    """A source path whose .name is the absolute path: st.synth then reads the RTL by absolute names (naming b)."""
     @property
     def name(self):
         return str(self)
@@ -82,7 +74,6 @@ _sd_synth = sd.synth
 
 
 def _synth_b(design, recipe, dry):
-    """Naming b (a second synthesis draw, as round 2's product naming b): recipes R@b read the RTL by absolute paths."""
     sc = sd.RECIPES.get(recipe, {}).get("scratch")
     sc = [sc] if isinstance(sc, str) else list(sc or [])
     if "s3.naming b" not in sc:
@@ -105,7 +96,6 @@ for _r in list(sd.RECIPES):
 
 
 def recipe_for(base, design, tag):
-    """Recipe name / selection file: BASE+DESIGN_TAG (file build/syn3/sel/BASE+DESIGN_TAG.txt)."""
     name = f"{base}+{design}_{tag}"
     return name, SEL / f"{name}.txt"
 

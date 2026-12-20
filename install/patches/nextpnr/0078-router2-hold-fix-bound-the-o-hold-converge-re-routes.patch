@@ -1,0 +1,110 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Finn Freas <215077526+finn-freas@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 14:57:43 -0500
+Subject: [PATCH] router2 / hold fix: bound the -o hold-converge re-routes (no
+ endless negotiation)
+
+router2 gets an optional bound on its main negotiation loop (Router2Cfg max_iters / stall_iters, 0 = none, the
+default): past max_iters iterations, or stall_iters in a row without fewer nets left to route, it stops with
+log_error("router2 did not converge ...").  The hold fix sets 500 / 100 on both re-routes of a pass under
+-o hold-converge (both are already inside its try / HeldLog recovery), so an unroutable re-route now fails like any
+other: the pass runs again with the full re-route, then without its buffers.  Seen: a BRAM address pin wire whose
+buffer net could only come in through the address cascade over a wire that is the only way of a GND tie-off, while
+the pin's own entry stayed bound to the old net; router2 negotiated 2 overused wires forever with the log held
+(vexriscv seed 232 with an alternative LUT mapping, bram seeds 231 and 232).  Without the option, and on every re-route that converges within the
+bound, nothing changes.
+---
+ common/route/router2.cc             | 16 ++++++++++++++++
+ common/route/router2.h              |  8 ++++++++
+ himbaechel/uarch/xilinx/hold_fix.cc | 11 ++++++++++-
+ 3 files changed, 34 insertions(+), 1 deletion(-)
+
+diff --git a/common/route/router2.cc b/common/route/router2.cc
+index c13f55a..198eb09 100644
+--- a/common/route/router2.cc
++++ b/common/route/router2.cc
+@@ -5551,6 +5551,7 @@ struct Router2
+         if (timing_driven)
+             tmg.run(true);
+         exempt_critical_arcs();
++        int best_left = -1, best_iter = 0;
+         do {
+             ctx->sorted_shuffle(route_queue);
+ 
+@@ -5657,6 +5658,21 @@ struct Router2
+                 log_info("    iter=%d wires=%d overused=%d overuse=%d %sarchfail=%s\n", iter, total_wire_use,
+                          overused_wires, total_wire_overuse, resource_str.c_str(),
+                          (overused_wires > 0 || tmgfail > 0) ? "NA" : std::to_string(arch_fail).c_str());
++            if (!failed_nets.empty() && (cfg.max_iters > 0 || cfg.stall_iters > 0)) {
++                const int left = int(failed_nets.size());
++                if (best_left < 0 || left < best_left) {
++                    best_left = left;
++                    best_iter = iter;
++                }
++                const bool at_cap = cfg.max_iters > 0 && iter >= cfg.max_iters;
++                const bool stalled = cfg.stall_iters > 0 && iter - best_iter >= cfg.stall_iters;
++                if (at_cap || stalled)
++                    log_error("router2 did not converge: %d iteration(s), %d net(s) still to route (%d overused "
++                              "wire(s), %d overused resource(s)); %s.\n",
++                              iter, left, overused_wires, overused_resources,
++                              stalled ? stringf("no fewer for the last %d iterations", cfg.stall_iters).c_str()
++                                      : stringf("the bound of %d iterations", cfg.max_iters).c_str());
++            }
+             ++iter;
+             if (curr_cong_weight < 1e9)
+                 curr_cong_weight += cfg.curr_cong_mult;
+diff --git a/common/route/router2.h b/common/route/router2.h
+index d6b6416..6bff0fa 100644
+--- a/common/route/router2.h
++++ b/common/route/router2.h
+@@ -49,6 +49,14 @@ struct Router2Cfg
+     // Current congestion cost multiplier
+     float curr_cong_mult;
+ 
++
++
++
++
++
++    int max_iters = 0;
++    int stall_iters = 0;
++
+     // Weight given to delay estimate in A*. Higher values
+     // mean faster and more directed routing, at the risk
+     // of choosing a less congestion/delay-optimal route
+diff --git a/himbaechel/uarch/xilinx/hold_fix.cc b/himbaechel/uarch/xilinx/hold_fix.cc
+index 82805b6..ec5858e 100644
+--- a/himbaechel/uarch/xilinx/hold_fix.cc
++++ b/himbaechel/uarch/xilinx/hold_fix.cc
+@@ -139,6 +139,10 @@ constexpr int PLACE_SEARCH_RADIUS = 12;
+ constexpr double DEFAULT_DETOUR_MAX_NS = 0.5;
+ // Tiles of slack around the branch..sink box the detour search may roam.
+ constexpr int DETOUR_BBOX_MARGIN = 8;
++
++
++constexpr int HOLD_REROUTE_MAX_ITERS = 500;
++constexpr int HOLD_REROUTE_STALL_ITERS = 100;
+ } // namespace
+ 
+ 
+@@ -1289,6 +1293,11 @@ void XilinxImpl::fixup_hold()
+     rcfg_conv.pin_route = 0;
+     rcfg_conv.crit_reroute_rounds = 0;
+     rcfg_conv.smooth_iters = 0;
++    rcfg_conv.max_iters = HOLD_REROUTE_MAX_ITERS;
++    rcfg_conv.stall_iters = HOLD_REROUTE_STALL_ITERS;
++    Router2Cfg rcfg_conv_full = rcfg;
++    rcfg_conv_full.max_iters = HOLD_REROUTE_MAX_ITERS;
++    rcfg_conv_full.stall_iters = HOLD_REROUTE_STALL_ITERS;
+     double undo_tol_fixed = -1;
+     if (undo_fallback) {
+         std::string v = args.options["hold-undo-fallback"].as<std::string>();
+@@ -2671,7 +2680,7 @@ void XilinxImpl::fixup_hold()
+                     HeldLog held;
+                     held.begin();
+                     try {
+-                        router2(ctx, conv_protect ? rcfg_conv : rcfg);
++                        router2(ctx, conv_protect ? rcfg_conv : rcfg_conv_full);
+                     } catch (const log_execution_error_exception &) {
+                         rerouted = false;
+                     }

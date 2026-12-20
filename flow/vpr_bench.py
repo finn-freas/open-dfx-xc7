@@ -1,9 +1,3 @@
-"""VPR as placer, timed by Vivado. Per design: export the stub-baseline netlist (pl14_off_stub, same yosys netlist) to
-VPR (flow/vpr_export.py), pack + place it per seed (flow/vpr_run.sh), map the placement to nextpnr bels
-(flow/vpr_import.py), let nextpnr bind it locked (-o place-import) and place/route the rest, then export the exact
-implementation for Vivado (flow/exact_src.py; variant "vpr_imp", "vpr_imp_<tag>" with --tag).
-Vivado: flow/rte_dump_vivado.sh.
-usage: vpr_bench.py [--designs ...] [--seeds ...] [--tag hi] [--stage export|vpr|import|npr|exact|all]"""
 import argparse
 import json
 import os

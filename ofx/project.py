@@ -105,6 +105,9 @@ class Project:
         self.seeds_auto = bool(m) and self.seeds > 1
         if self.seeds < 1 or isinstance(sv, (bool, float)):
             raise ProjectError(f"{self.file}: seeds must be a number >= 1, \"auto\" or \"auto:N\" (got {sv!r})")
+        self.seeds_parallel = p.get("seeds_parallel", False)
+        if not isinstance(self.seeds_parallel, bool):
+            raise ProjectError(f"{self.file}: seeds_parallel must be true or false (got {self.seeds_parallel!r})")
         self.sources = [self.path(s) for s in p.get("sources", [])]
         self.constraints = [self.path(s) for s in p.get("constraints", [])]
         self.build = self.path(p.get("build_dir", CONFIG["build_dir"]))
@@ -141,6 +144,9 @@ class Project:
                                f"reconfigurable modules must be built consistently); remove keep_best")
         if self.keep_best and "seeds" in p:
             raise ProjectError(f"{self.file}: [project] seeds and [build] keep_best both choose among seeds; set one")
+        if self.seeds_parallel and (self.keep_best or not self.seeds_auto):
+            raise ProjectError(f"{self.file}: seeds_parallel applies to seeds = \"auto\" / \"auto:N\" with N >= 2 "
+                               f"(a number N and [build] keep_best already run every seed)")
         try:
             defaults.options(self.build_opts)
         except defaults.DefaultsError as e:

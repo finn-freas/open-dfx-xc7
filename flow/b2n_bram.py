@@ -1,20 +1,8 @@
-"""fasm2bels block RAM merge through LUT route-throughs (used by flow/bit2netlist.sh).
-
-fasm2bels decodes a RAMB36 tile as one RAMB36E1 only when every address, write-enable and control pin of the lower
-half (L) has the same source as the same pin of the upper half (U); otherwise it gives two RAMB18E1 and the
-bitstream check cannot match them to the netlist's RAMB36E1.  nextpnr may route one of the two pins through a LUT
-used as a route-through (a LUT whose INIT makes O6 equal to one input), so the two sources differ in structure
-but not in value.  Here the source of each such pin is followed through LUTs whose decoded INIT is exactly a buffer
-of one input before the two halves are compared.  Only a buffer qualifies: a LUT whose O6 depends on anything but
-one input unchanged (an inverter, any gate) stops the walk, so the halves stay apart and the check fails as before.
-The LUTs, their INIT and their input routing all come from the bitstream.
-"""
 
 OUTPUT_PINS = ("A", "B", "C", "D")
 
 
 def buffer_input(init):
-    """Index k when the 64-bit LUT INIT gives O6 = I(k) for every input value, else None."""
     for k in range(6):
         if all(((init >> i) & 1) == ((i >> k) & 1) for i in range(64)):
             return k
@@ -22,7 +10,6 @@ def buffer_input(init):
 
 
 def lut_init(value):
-    """fasm2bels writes LUT INIT as 64'hXXXX; also accept 64'b... and plain integers."""
     if isinstance(value, int):
         return value
     s = str(value).replace("_", "")
@@ -34,7 +21,6 @@ def lut_init(value):
 
 
 class Through:
-    """Source lookup that sees through buffer LUTs; counts what it followed."""
 
     def __init__(self, top):
         self.top = top
@@ -53,7 +39,6 @@ class Through:
 
     @staticmethod
     def lut_of(site, pin):
-        """The LUT6_2 whose O6 drives site output pin A/B/C/D, as fasm2bels modelled the site (else None)."""
         src = getattr(site, "sources", {}).get(pin)
         if getattr(site, "outputs", {}).get(pin) != pin + "O6" or not src:
             return None
@@ -89,14 +74,6 @@ RAMB36_ONLY = ("RAMB36.BRAM36_", "RAMB36.EN_ECC", "RAMB36.RAM_EXTENSION_A_LOWER"
 
 
 def patch(bram_models, log=print, keep18=None):
-    """Make fasm2bels' RAMB36 merge test and its clean-up compare sources through buffer LUTs.
-
-    keep18: RAMB18 site names (default: $B2N_RAMB18_SITES) where the netlist placed a RAMB18E1 of its own.  A tile
-    whose two halves are both listed stays two RAMB18E1 even when every address, write-enable and control pin of the
-    halves has the same source (two RAMB18 of one memory, or two memories with the same address): fasm2bels decodes a
-    RAMB36 as the merger of its two RAMB18 halves, the difference is only in how the pins are routed, so each half
-    decoded on its own is what the hardware does.  Not when the tile has a feature only a RAMB36 has (width-1 split,
-    ECC, cascade LOWER): those are not part of the RAMB18 decode, the merge then happens as before."""
     import os
     stats = {"tiles": 0, "pins": 0, "kept18": 0}
     if keep18 is None:

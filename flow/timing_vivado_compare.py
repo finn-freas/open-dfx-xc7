@@ -357,7 +357,6 @@ def selection(n, v):
 
 
 def structure(n, v):
-    """Report-structure agreement: check_timing items, endpoint totals, clocks, pulse width, CDC, groups."""
     out = {}
     ct = {}
     for k, vv in v["check_timing"].items():
@@ -394,7 +393,6 @@ def structure(n, v):
 
 
 def pulse_table():
-    """Every lib pin Vivado reported a pulse width requirement for (speed -1), against ofx CONFIG pulse_width."""
     seen = defaultdict(dict)
     for f in sorted(CONFIG["vivado"].glob("*/*/*.rpt")):
         if f.name not in CONFIG["pulse_reports"]:

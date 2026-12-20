@@ -1,16 +1,3 @@
-r"""Re-time finished DFX configuration builds with the hard-block timer (matrix row 15).
-
-Every DFX configuration build (a `*_n`, `*_n_taf` or `grey_s` directory of flow/build_pr_native.py) was timed by
-nextpnr without `-o hardblock-timing`, so the ICAPE2 (and DSP48E1) pins were untimed. This replays each build's own
-placement and routing (flow/replay_dump.py, -o preplaced / -o prerouted) with a nextpnr that has
-`-o hardblock-timing` built on the same patch stack as the DFX variants (variant pp3hb: the partpin3 stack plus
-docs/drafts/nextpnr-hardblock-timing.patch; the release binary rel01tr packs CARRY4/LUTs differently and refuses the
-replayed BELs) and the same netlist, XDC, device and chipdb, then checks
-that the replay reproduces the placement and routing exactly (replay_dump of the replayed routed JSON equal to the
-original's). The timer of every number is nextpnr's; `ofx timing --build OUT` prints the Vivado-style report.
-
-  dfx_retime.py OUT BUILD_DIR... [--run] [--report-paths N]
-"""
 import argparse
 import json
 import os
@@ -69,8 +56,6 @@ def replay_files(routed, prefix, log):
 
 
 def routes(prerouted):
-    """Per net, the set of (wire, pip) pairs of a .prerouted file; the strength field and the order of the wires
-    differ between a build and its replay (the replay's wires are locked) and are ignored."""
     out = {}
     for ln in prerouted.read_text().splitlines():
         net, _, rest = ln.partition("\t")
@@ -80,7 +65,6 @@ def routes(prerouted):
 
 
 def sinkless(routed_json, nets):
-    """Nets of the routed json that no cell input uses (e.g. partition-pin nets a module leaves unconnected)."""
     m = json.loads(Path(routed_json).read_text())
     top = next(v for v in m["modules"].values() if v.get("attributes", {}).get("top"))
     bits = {n: v["bits"][0] for n, v in top["netnames"].items() if n in nets and v["bits"]}
@@ -104,10 +88,6 @@ def route_check(ref, chk, rec, routed_json):
 
 
 def timing_equivalent(rec):
-    """Same placement, and for every net whose routing differs the replay kept a subset of the original's wires.
-    nextpnr routed every sink in the replay and a route tree has one path per sink, so each sink's path is the
-    original's: only branches that reach no sink were dropped (partition-pin branches; route_diff_sinkless counts
-    the differing nets that have no sink at all)."""
     return bool(rec.get("place_identical")) and bool(rec.get("route_identical") or rec.get("route_diff_replay_subset"))
 
 

@@ -1,13 +1,3 @@
-"""Decode the DSP48E1 USE_MULT bits that prjxray-db does not name (phase 10 §9: bit 26_277 of DSP_1 with USE_MULT=NONE).
-
-Inputs are Vivado builds of designs/gap/dsp_um_{none,multiply,dynamic}: four DSP48E1 with identical settings
-(AREG=BREG=CREG=PREG=1, MREG=0, OPMODE A:B+C) except USE_MULT, LOC'd to DSP48_X0Y0, X0Y1, X1Y0, X1Y1. Each bitstream
-is decoded with flow/bit2fasm.py --verbose; prjxray names every bit it knows, the rest are unknown_bit lines
-(flow/gap_report.unknown_bits). The script lists, per DSP tile, the named DSP features and the unknown bits of every
-variant and the bits that differ between them.
-
-  dsp_use_mult.py [--vivado-build DIR] [--out DIR]
-"""
 import argparse
 import collections
 import json

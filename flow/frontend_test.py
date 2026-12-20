@@ -1,8 +1,3 @@
-"""Tests of the SystemVerilog front-end choice (flow/build_openxc7.py --frontend, ofx [project] frontend;
-docs/sv-frontend.md). Each case synthesizes a small design up to yosys; exit status 1 on any failure.
-
-  python3 flow/frontend_test.py [--out DIR] [-k NAME]
-"""
 import argparse
 import json
 import os
@@ -164,8 +159,6 @@ endmodule
 
 
 def t_error_in_path_not_frontend(out):
-    """A source path containing the word ERROR (yosys echoes it) does not make a failure in proc a front-end failure
-    (checker's scenario: build/check/scripts/v7.sh, case A)."""
     for src in ("ERROR_CORR", "src"):
         r = build(out, "medge", MEDGE, "auto", ".v", src=src, impl=f"impl_{src}")
         o = out / "medge" / f"impl_{src}"
@@ -188,8 +181,6 @@ endmodule
 
 
 def t_display_error_not_frontend(out):
-    """A design whose $display("ERROR: ...") yosys prints while it reads the sources: a later failure (proc) is not a
-    front-end failure, and a design that synthesizes stays with the built-in parser."""
     r = build(out, "dmedge", DISPLAY_MEDGE, "auto", ".v")
     o = out / "dmedge" / "impl"
     assert "ERROR: dmedge elaborated" in r["ys"] and "Executing PROC_DFF" in r["ys"], r["ys"][-600:]
@@ -208,8 +199,6 @@ def t_error_path_frontend_failure_falls_back(out):
 
 
 def t_hierarchy_failure_falls_back(out):
-    """A module missing from the sources fails in the hierarchy pass: a front-end failure, so yosys-slang reads the
-    design too (and fails); the build fails with no netlist left behind."""
     r = build(out, "missing", MISSING, "auto", ".v")
     o = out / "missing" / "impl"
     assert r["rc"] != 0 and (o / "yosys_builtin.log").exists(), r["out"][-600:]
@@ -259,8 +248,6 @@ def t_error_lines(out):
 
 
 def t_frontend_record_unusable(out):
-    """frontend.json unreadable or of an older layout: no traceback; with a netlist there, it is synthesized again
-    and the place and route outputs of the old netlist go (re-synthesize rather than trust)."""
     r = build(out, "plain", PLAIN, "auto", ".v", impl="impl_rec")
     assert r["rc"] == 0, r["out"][-400:]
     o = out / "plain" / "impl_rec"
@@ -358,8 +345,6 @@ endmodule
 
 
 def rr_build(out, shadow):
-    """rr_top (the built-in parser fails, yosys-slang reads it) with an include and a $readmemh file next to it,
-    built with --rtl-root src from a separate working directory; shadow: that directory holds another m.hex."""
     d = out / ("rr_shadow" if shadow else "rr")
     if d.exists():
         shutil.rmtree(d)

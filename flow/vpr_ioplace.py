@@ -1,6 +1,3 @@
-"""VPR --fix_clusters file for the I/O pads of a flow/vpr_export.py netlist: the cluster holding pad "clk" (input) or
-"out:led[0]" (output) goes to the x y z F4PGA's pinmap.csv gives for its XDC PACKAGE_PIN.
-usage: vpr_ioplace.py VPRDIR > io.place"""
 import csv
 import json
 import sys

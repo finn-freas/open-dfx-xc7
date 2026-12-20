@@ -1,9 +1,3 @@
-"""Global-placement diagnosis: Vivado's own placement (a "free" dump) vs ours (our placement imposed on Vivado, a
-"placed" dump). Spread/density, critical-path compactness, connectivity locality, carry-chain ordering. Read-only
-on existing dumps.
-Default (no arguments): rv_soc, place_dump/rv_soc_p5_fix_static_{free,placed} -> build/qor/place/diag/rv_soc.json.
---ours NAME: a flow/place_vivado.sh run with dump.flag (build/place_xtime2/NAME/{cells,paths}.txt, after Vivado's
-route); the design, the yosys netlist and the Vivado reference dump follow from NAME; output diag/NAME.json."""
 import argparse, json, re, statistics, sys
 from collections import defaultdict, Counter
 from pathlib import Path

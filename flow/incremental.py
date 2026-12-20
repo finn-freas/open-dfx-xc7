@@ -66,7 +66,6 @@ def nn_upto(nn):
 
 
 def lut_canonical(c, ins):
-    """A LUT's function with its inputs sorted by label, so a LUT whose pins abc permuted keeps its identity"""
     m = re.fullmatch(r"LUT([1-6])", c["type"])
     init = str(c.get("parameters", {}).get("INIT", ""))
     if not m or not init or set(init) - {"0", "1"}:

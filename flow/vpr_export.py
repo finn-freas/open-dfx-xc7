@@ -1,11 +1,3 @@
-"""Export a synthesized netlist (yosys JSON, Xilinx unisim cells) to VPR's eblif for F4PGA's xc7a50t_test architecture.
-
-No re-synthesis: the netlist's LUT/FF/CARRY4/RAM cells are only techmapped with F4PGA's xc7_vpr techmaps
-(carry_map.v, fix_xc7_carry.py, clean_carry_map.v, cells_map.v), so every VPR atom traces back to one of our cells.
-Private cell names ($abc$...) are made public first (prefix PFX) so the sub-cells a techmap makes keep the parent's
-name as "<parent>.<sub>". Cells VPR's xc7 architecture has no model for (DSP48E1, ICAPE2) are dropped from the VPR
-copy; nextpnr places them on import. Writes <out>/design.eblif, design.sdc, prep.json and export.json.
-usage: vpr_export.py NETLIST.json TOP CONSTRAINTS.xdc OUTDIR [--period NS]"""
 import argparse
 import json
 import re

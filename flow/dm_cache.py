@@ -1,15 +1,3 @@
-"""Cache of nextpnr's xilinx delay matrix (`-o delay-matrix=FILE`).
-
-nextpnr (himbaechel xilinx, delay_matrix.cc) measures a routing-delay table before placement by running
-Dijkstra over the device from three fixed sources. The table depends only on the binary, the chipdb and the
-part (measure_from() never looks at the design or at bound wires), so it is the same for every design on a
-device. It is written as integers and loading it recomputes the edge rates exactly as a fresh build does, so a
-cached run places and routes exactly like a fresh one (checked on .frames, docs/runtime.md).
-
-Key: binary and chipdb (resolved path, size, mtime), part, and every nextpnr argument that is not a
-per-design file, seed or frequency. Unknown binaries (no way to tell their default chipdb) are not cached.
-The shared copy is only replaced atomically, and nextpnr only ever sees a private copy in the build directory.
-"""
 import hashlib
 import json
 import os
@@ -88,7 +76,6 @@ def key(npnr, part, fabric, args, chipdb=None):
 
 
 def prepare(k, out):
-    """Returns the nextpnr option value for this run, or None without a key."""
     if not k:
         return None
     local = Path(out) / CONFIG["file"]

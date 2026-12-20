@@ -1,8 +1,8 @@
 # Comment-free publish (`tools/publish_strip.py`)
 
 The GitHub repository receives a comment-free export of master. Comments are fine in the local
-repository; only the `publish` branch is pushed. The export removes comments and nothing else, and it
-proves this for every file before the branch moves.
+repository; only the `publish` branch is pushed. The export removes comments and Python docstrings and nothing
+else, and it proves this for every file before the branch moves.
 
 ## Running it
 
@@ -39,7 +39,7 @@ Each file is classified by name, extension, or shebang:
 
 | language | files | comments |
 |---|---|---|
-| Python | `.py`, extensionless files with a python shebang | `tokenize` COMMENT tokens; docstrings stay |
+| Python | `.py`, extensionless files with a python shebang | `tokenize` COMMENT tokens and docstrings (the first statement of a module, class or function body when it is a plain string, found with `ast`); a docstring that is the only statement of its body becomes `pass` |
 | shell | `.sh`, `.bash`, sh/bash shebang | `#` at the start of a word, outside quotes, `$#`, `${#x}`, `${x#y}`, `$((16#ff))`, `$(...)` aware; heredoc bodies are data |
 | Verilog | `.v`, `.sv`, `.vh`, `.svh` | `//` and `/* */`, outside strings and escaped identifiers; `(* *)` attributes are not comments |
 | VHDL | `.vhd`, `.vhdl` | `--` and `/* */` |
@@ -52,7 +52,9 @@ Each file is classified by name, extension, or shebang:
 Data and documents are not touched: `.md .txt .json .csv .hex .init .segbits .ppips .lock`, `VERSION`,
 `TREE`, `SERIES`, empty files. Anything else is left as it is and listed under `unknown_untouched`.
 
-Kept on purpose (listed under `kept_functional`): shebangs, Python encoding lines, Verilog/VHDL tool
+Kept on purpose (listed under `kept_functional`): shebangs, Python encoding lines, the module and class docstrings
+of a file that reads its own `__doc__` (e.g. `argparse.ArgumentParser(description=__doc__)`), a docstring that
+shares its line with code, Verilog/VHDL tool
 pragmas (`/* synthesis ... */`, `/* verilator ... */`, `translate_off`, ...), PowerShell `#requires`,
 Dockerfile parser directives, and licence notices of third-party code (comments containing
 "Copyright", "SPDX-License-Identifier", "Permission is hereby granted", ...), because the licences
@@ -79,7 +81,9 @@ such update.
   token structure (words per line for line-oriented languages, words otherwise) of the original with
   comments blanked must equal that of the stripped file. Patches: line count and hunk structure are
   unchanged, only `+` lines (and mapped series context lines) differ, each hunk's new side passes (a).
-- **(b) Python**: `ast.dump` of original and stripped is equal.
+- **(b) Python**: `ast.dump` of the stripped file equals that of the original with the removed docstrings taken
+  out of their bodies (`pass` where a body would be empty). A file whose code could read docstrings of other
+  modules (`x.__doc__`, `getattr(x, "__doc__")`, `inspect.getdoc`, `pydoc`, `doctest`, `help(...)`) stops the export.
 - **(c) Verilog**: yosys `read_verilog -sv` (include path: the file's directory and the repository root)
   then `write_rtlil`; equal after dropping `src` attributes and `file:line` inside generated names.
   A file that does not elaborate on its own is compared after `read_verilog -defer`.

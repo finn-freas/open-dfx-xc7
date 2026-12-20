@@ -1,30 +1,3 @@
-"""Distributed RAM (LUT-RAM) in the bitstream decoder and in the bitstream equivalence check.
-
-fasm2bels decodes the LUT-RAM of a SLICEM as one primitive per slice from the slice's mode bits (four RAM LUTs: RAM64M or
-RAM32M, two: RAM64X1D, ...), so its cells are not the netlist's cells: four RAM64X1S that nextpnr packed into one slice
-come back as one RAM64M, a RAM32X1D as a RAM64X1D with a constant address bit.  Both are the same memories.  Two parts:
-
-1. Decoder (`patch`, called from flow/bit2netlist.sh inside the fasm2bels run):
-   - fasm2bels writes no IS_WCLK_INVERTED on LUT-RAM cells; a slice with CLKINV gets it on every LUT-RAM cell.
-   - fasm2bels assumes things about pins it does not connect (e.g. the address pins of the B LUT of a RAM64X1D are the
-     write address, which the hardware takes from the D LUT pins; the read address pins of the C LUT of a RAM128X1S
-     equal those of the D LUT; the A6 pin of a 32-deep LUT is high).  Each such assumption is checked against the
-     routing decoded from the bitstream (sources compared through buffer LUTs as in flow/b2n_bram.py) and every
-     violation is logged ("b2n: LUT-RAM check FAILED ...").  flow/equiv.py turns any violation into FAILED.
-   - slices whose write enable comes in on the CE pin (WEMUX.CE) are listed for the xdc (`xdc_lines`): Vivado maps the
-     RAM's WE to the WE pin unless the site pip says otherwise.
-2. Equivalence (`canon`, called from flow/equiv.py on both flattened sides before the hard cells are cut): every LUT-RAM
-   primitive becomes one B2N_LRAM cell per memory copy with one read port: depth, INIT, write clock / enable / address /
-   data, read address, output.  A RAM64M is four copies (write address ADDRD, read address ADDRx), a RAM64X1D two (SP
-   and DP, same writes), a RAM32M eight.  A copy is named by the LUT that holds it: on the netlist side from the
-   placement nextpnr recorded (routed json), on the decoded side from the slice in the cell name.  An address bit that
-   is the same constant on the write and the read address of a copy is removed (the other half of the memory is never
-   read nor written), so a RAM32X1D decoded as RAM64X1D with A5 tied matches.  A copy whose output drives nothing is
-   dropped on that side.  The copies are then cut like any hard cell: their inputs are proven equal, their outputs are
-   paired by name, depth and INIT are compared.  All inputs of a copy are one pin IN (write clock, write enable,
-   data, write address, read address; ABITS gives the two address widths, IS_IN_INVERTED bit 0 the clock
-   inversion), so that EQY proves each copy's inputs in one partition instead of five.
-"""
 import re
 
 LRAM = "B2N_LRAM"
@@ -68,12 +41,10 @@ def _init(c, name="INIT"):
 
 
 def base_type(t):
-    """The falling-edge write clock forms (RAM32X1S_1, ...) are the plain memories with the write clock inverted."""
     return t[:-2] if t.endswith("_1") and t.startswith("RAM") else t
 
 
 def copies(c):
-    """{key: copy} of one LUT-RAM primitive (yosys json cell): depth, wa, ra, d, o, init."""
     t = base_type(c["type"])
     we, wclk = _bit(c, "WE"), _bit(c, "WCLK")
     out = {}
@@ -118,8 +89,6 @@ def copies(c):
 
 
 def reduce_copy(cp):
-    """Drop every address bit that is the same constant on the write and on the read address: only that half of the
-    memory is ever read or written.  Returns the number of bits dropped."""
     n = 0
     while True:
         k = next((i for i, (w, r) in enumerate(zip(cp["wa"], cp["ra"])) if w in ("0", "1") and w == r), None)
@@ -151,7 +120,6 @@ for _n in list(GOLD_SUB):
 
 
 def gold_locator(routed_cells):
-    """(cell, type, key) -> 'SLICE_X..Y...L6' from the routed json cells (NEXTPNR_BEL of each sub-cell)."""
     bel = {}
     for n, c in routed_cells.items():
         b = c.get("attributes", {}).get("NEXTPNR_BEL")
@@ -173,7 +141,6 @@ DECODED = re.compile(r"(SLICE_X\d+Y\d+)_(RAM64M|RAM32M|RAM256X1S|RAM128X1D|RAM12
 
 
 def gate_locate(name, typ, key):
-    """(decoded cell, type, key) -> 'SLICE_X..Y...L6': the LUT fasm2bels decoded the copy from (clb_models)."""
     m = DECODED.search(name.lstrip("\\").rstrip())
     if not m:
         return None
@@ -218,8 +185,6 @@ def _readers(m):
 
 
 def decoded_write_address(cells):
-    """{site: write address bits} of the decoded slices: the hardware writes every LUT of a SLICEM at the D LUT's
-    address pins (WA1-6), WA7 = CX, WA8 = BX; each decoded cell that holds the D LUT gives them."""
     wa = {}
     for n, c in cells.items():
         m = DECODED.search(n.lstrip("\\").rstrip())
@@ -245,10 +210,6 @@ def decoded_write_address(cells):
 
 
 def canon(m, locate, physical=False):
-    """Replace every LUT-RAM primitive of the flattened yosys json module m by its B2N_LRAM copies (in place).
-    locate(cell, type, key) names the LUT of a copy.  physical (decoded side): the write address of every copy is the
-    slice's (decoded_write_address), not the one the decoded primitive claims.  Returns statistics; copies that cannot
-    be located keep a name from the cell (they then have no counterpart and the check fails on them)."""
     st = {"cells": 0, "copies": 0, "dropped_unused": 0, "bits_reduced": 0, "unlocated": [], "types": {},
           "wa_from_slice": 0}
     wmap = decoded_write_address(m["cells"]) if physical else {}
@@ -297,7 +258,6 @@ def canon(m, locate, physical=False):
 
 
 def _phys_di1(site, lut):
-    """Site pin that feeds DI1 of the LUT in RAM mode (the DI1 muxes of a SLICEM)."""
     if lut == "D":
         return "DI"
     if site.has_feature(f"{lut}LUT.DI1MUX.{lut}I"):
@@ -308,9 +268,6 @@ def _phys_di1(site, lut):
 
 
 def slice_rules(site, modes):
-    """Pin pairs whose sources must be equal (or a pin that must be high, given as (pin, 1)) for fasm2bels' decoded
-    primitives to mean what the slice does.  The hardware writes every LUT at the D LUT's address pins (WA1-6), WA7 from
-    CX, WA8 from BX, and each LUT takes its own DI1 (DI1 mux) or, 32 deep, DI2 from its X pin."""
     rules = []
     small = {l: site.has_feature(f"{l}LUT.SMALL") for l in LETTERS}
     nab = lambda l: 5 if small[l] else 6
@@ -365,15 +322,12 @@ def slice_rules(site, modes):
 
 
 def patch(clb_models, log=print, through=None):
-    """Wrap fasm2bels' SLICE post-route clean-up: set IS_WCLK_INVERTED, check the decoded LUT-RAM against the slice."""
     stats = {"slices": 0, "checks": 0, "violations": 0, "netlist": 0, "clkinv": 0, "we_ce": [], "we": [], "pips": {}}
     plain = clb_models.cleanup_slice
     plain_process = clb_models.process_slice
     cache = {}
 
     def process(top, s):
-        """fasm2bels routes only to site pins one of its cells uses; a pin a check needs (the AI pin of a RAM256X1S
-        whose A LUT takes its data from AI, say) becomes a sink without a cell here, so its route is decoded too."""
         plain_add = top.add_site
 
         def add_site(site):
@@ -438,16 +392,10 @@ def patch(clb_models, log=print, through=None):
 
 
 def is_one(top, wire):
-    """fasm2bels' make_routes gives a pin tied to the constant-1 net the source 1 (0 for the constant-0 net)."""
     return type(wire) is int and wire == 1
 
 
 def xdc_lines(stats):
-    """Vivado: the write enable of a LUT-RAM slice enters on the WE or the CE pin (WEMUX); fasm2bels writes no site
-    pips and Vivado's own site routing picks CE, so a decoded write-enable route that ends on the WE pin is an antenna
-    and the RAM's WE stays unrouted.  Each LUT-RAM slice gets the site pips fasm2bels decoded for it (WEMUX and the
-    rest: a partial list is refused) while MANUAL, then is released again, as vivado/full_import.tcl does (the pips
-    stay; a MANUAL slice is timed differently).  A refusal is printed, not fatal."""
     if not stats["we"]:
         return []
     out = ["# b2n (flow/b2n_lutram.py): site pips of the LUT-RAM slices (write enable on WE or CE)",

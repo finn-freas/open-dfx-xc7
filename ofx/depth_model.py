@@ -1,6 +1,3 @@
-"""Placement-free depth model of a yosys JSON netlist (a copy of flow/synth_depth.py's analyse / summary, kept
-self-contained for ofx): the arrival time of every register / hard-block input from the cell arcs below plus a
-fixed figure per net. A ranking model, not an Fmax. Used by synth_depth = "auto" to decide between two mappings."""
 import json
 import re
 import statistics
@@ -172,8 +169,6 @@ def endpoints(m):
 
 
 def worst_mean(js, top=None, n=50):
-    """Mean model arrival (ns) of the n worst endpoints, or None when the netlist has none. Runs in a thread with a
-    large stack: the arrival recursion is as deep as the longest combinational path."""
     res = {}
 
     def work():
@@ -195,3 +190,146 @@ def worst_mean(js, top=None, n=50):
     if "error" in res:
         raise res["error"]
     return statistics.mean(res["ends"]) if res["ends"] else None
+
+
+SEL_FF_RE = re.compile(r"^FD[RSCP]E(_1)?$")
+
+
+def _select_features(m):
+    M = MODEL
+    cells = m["cells"]
+    luts = 0
+    drv = {}
+    for n, c in cells.items():
+        if LUT_RE.match(c["type"]):
+            luts += 1
+        d = c.get("port_directions", {})
+        for p, bits in c["connections"].items():
+            for i, b in enumerate(bits):
+                if isinstance(b, int) and d.get(p) == "output":
+                    drv[b] = (n, p, i)
+    memo = {}
+    zero = (0.0, 0, 0, None, "src", 0.0)
+
+    def src(t):
+        return (t, 0, 0, None, "src", t)
+
+    def arr(b):
+        if not isinstance(b, int) or b not in drv:
+            return zero
+        if b in memo:
+            return memo[b]
+        memo[b] = zero
+        n, p, i = drv[b]
+        c = cells[n]
+        t = c["type"]
+        par = c.get("parameters", {})
+        d = c.get("port_directions", {})
+        ins = [q for q in c["connections"] if d.get(q) == "input"]
+        if LUT_RE.match(t) or t in ("MUXF7", "MUXF8"):
+            best, lm, lmm = None, 0, 0
+            for q in ins:
+                for x in c["connections"][q]:
+                    a = arr(x)
+                    lm, lmm = max(lm, a[1]), max(lmm, a[2])
+                    if best is None or a[0] > best[1][0]:
+                        best = (x, a)
+            a = best[1] if best else zero
+            if LUT_RE.match(t):
+                dl = M["lut"] + M["net"]
+                r = (a[0] + dl, lm + 1, lmm + 1, best[0] if best else None, "lut", dl)
+            else:
+                dl = M["muxf"]
+                r = (a[0] + dl, lm, lmm + 1, best[0] if best else None, "muxf", dl)
+        elif t == "CARRY4":
+            cand = [(x, M["carry_ci_co"] if p == "CO" else M["carry_ci_o"]) for x in c["connections"].get("CI", [])]
+            cand += [(x, M["net"] + M["carry_in"] + 0.03 * i) for x in c["connections"].get("CYINIT", [])]
+            for q in ("S", "DI"):
+                bits = c["connections"].get(q, [])
+                for k in range(min(i + 1, len(bits))):
+                    cand.append((bits[k], M["net"] + M["carry_in"] + 0.03 * (i - k)))
+            best, lm, lmm = None, 0, 0
+            for x, dl in cand:
+                a = arr(x)
+                lm, lmm = max(lm, a[1]), max(lmm, a[2])
+                if best is None or a[0] + dl > best[0]:
+                    best = (a[0] + dl, x, dl)
+            r = (best[0], lm, lmm, best[1], "carry", best[2]) if best else zero
+        elif SEL_FF_RE.match(t):
+            r = src(M["ff_q"] + M["net"])
+        elif RAMB_RE.match(t):
+            reg = pint(par.get("DOA_REG" if p.startswith(("DOA", "DOPA")) else "DOB_REG", 0))
+            r = src((M["ram_q_reg"] if reg else M["ram_q"]) + M["net"])
+        elif LUTRAM_RE.match(t):
+            r = src(M["lutram_q"] + M["net"])
+        elif SRL_RE.match(t):
+            r = src(M["srl_q"] + M["net"])
+        elif t == "DSP48E1":
+            r = src((M["dsp_q_p"] if pint(par.get("PREG", 1)) else M["dsp_ab_p"]) + M["net"])
+        else:
+            r = zero
+        memo[b] = r
+        return r
+
+    ends = []
+    for n, c in cells.items():
+        t = c["type"]
+        d = c.get("port_directions", {})
+        if SEL_FF_RE.match(t):
+            pins = [q for q in ("D", "CE", "R", "S", "CLR", "PRE") if q in c["connections"]]
+        elif t == "OBUF":
+            pins = ["I"]
+        elif RAMB_RE.match(t) or t == "DSP48E1" or LUTRAM_RE.match(t) or SRL_RE.match(t):
+            pins = [q for q in c["connections"] if d.get(q) == "input" and "CLK" not in q and q not in ("C", "WCLK")]
+        else:
+            continue
+        for q in pins:
+            for x in c["connections"].get(q, []):
+                if isinstance(x, int):
+                    a = arr(x)
+                    if a[4] != "src" or a[0] > 0:
+                        ends.append((a[0], x))
+
+    def carry_share(b):
+        carry = srcd = tot = 0.0
+        while b is not None and b in memo:
+            a = memo[b]
+            tot += a[5]
+            if a[4] == "src":
+                srcd += a[5]
+                break
+            if a[4] == "carry":
+                carry += a[5]
+            b = a[3]
+        return carry / ((tot or 1.0) - srcd or 1.0)
+
+    ends.sort(reverse=True)
+    allends = [memo[x] if x in memo else zero for _, x in ends]
+    shares = [carry_share(x) for _, x in ends[:50]]
+    return {"luts": luts, "levF": max((a[2] for a in allends), default=0),
+            "carry": round(statistics.mean(shares), 3) if shares else 0.0,
+            "arr_w50": round(statistics.mean(e[0] for e in ends[:50]), 3) if ends else 0.0}
+
+
+def select_features(js, top=None):
+    res = {}
+
+    def work():
+        try:
+            res["f"] = _select_features(top_module(js, top))
+        except Exception as e:
+            res["error"] = e
+
+    old, old_stack = sys.getrecursionlimit(), threading.stack_size()
+    sys.setrecursionlimit(max(old, 3000000))
+    threading.stack_size(1024 * 1024 * 1024)
+    try:
+        t = threading.Thread(target=work)
+        t.start()
+        t.join()
+    finally:
+        threading.stack_size(old_stack)
+        sys.setrecursionlimit(old)
+    if "error" in res:
+        raise res["error"]
+    return res["f"]

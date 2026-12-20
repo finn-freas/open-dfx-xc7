@@ -118,10 +118,6 @@ def command(k, tb=None):
 
 
 def prefix_modules(text, top):
-    """Bambu names its library modules generically (register_STD, ADD_EXPR_FU, ...): prefix every module but the
-    top with '<top>__' so that two kernels, or a kernel and the user's RTL, can share a build. The library wraps
-    each module in an include guard (`ifndef _<module>_DEFINED); the guard macro gets the prefix too, or the second
-    kernel read by the same yosys run would lose every library module it shares with the first."""
     text = re.sub(CONFIG["guard_re"], rf"\g<1>_{top}__\g<2>", text, flags=re.M)
     mods = [m for m in re.findall(CONFIG["module_re"], text, re.M) if m != top]
     if not mods:
@@ -132,10 +128,6 @@ def prefix_modules(text, top):
 
 
 def collect(work, top, out):
-    """Bambu's RTL as one file: <top>.v and the library modules it uses (panda_libtech.v), modules prefixed, and
-    the memory initialisation files it names (ROMs of constant arrays, "array_<n>.mem") copied next to `out` and
-    referenced by absolute path. A name with no file is a module's default parameter (yosys elaborates the default
-    too): it gets a one-word placeholder."""
     text = "".join((work / f).read_text() + "\n" for f in (f"{top}.v", CONFIG["libtech"]) if (work / f).exists())
     text = prefix_modules(text, top)
     out = Path(out).resolve()
@@ -167,7 +159,6 @@ def run_bambu(k, work, cmd, log):
 
 
 def generate(proj, out_dir, dry):
-    """Run Bambu for every [[hls]] kernel; return (verilog files, input files)."""
     ks = kernels(proj)
     if not ks:
         return [], []
@@ -212,8 +203,6 @@ def cycles(text):
 
 
 def simulate(proj, out_dir, dry):
-    """Bambu co-simulation of every kernel with a testbench: the C testbench runs against the generated RTL in
-    Verilator. Returns {top: {"rc": exit code, "cycles": simulated cycles or None, "log": path}}."""
     res = {}
     for k in kernels(proj):
         if not k["testbench"]:

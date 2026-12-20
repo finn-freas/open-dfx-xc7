@@ -1,12 +1,3 @@
-"""Pin-aware endpoint model and the selection for the s3.unmap prototype (control signal back into D).
-
-Endpoint figure = synth_depth's model arrival + a pin setup difference against D, taken from Vivado's reports of our
-routed builds (xf_sh_ofxn_*: Setup_fdre_C_D +0.109, C_CE -0.205, Setup_fdse_C_S -0.429 ns): CE +0.31, S / R +0.54.
-
-  python3 build/syn3/sel.py summary DESIGN RECIPE                 pin-aware worst / worst-50, endpoints by pin
-  python3 build/syn3/sel.py select DESIGN RECIPE OUT [--margin M]  FFs whose S/R or CE pin is the binding one and within
-                                                                  M ns of the design's worst pin-aware endpoint
-"""
 import argparse
 import re
 import statistics
@@ -21,7 +12,6 @@ PEN = {"D": 0.0, "CE": 0.31, "S": 0.54, "R": 0.54}
 
 
 def qnames(m):
-    """FF cell -> (wire name, bit index) of a public name of its Q net (deepest hierarchy first)."""
     names = {}
     for nm, nn in m["netnames"].items():
         if nm.startswith("$") or nn.get("hide_name"):

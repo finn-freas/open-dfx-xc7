@@ -1,6 +1,6 @@
 # PROGRESS
 
-## Current status (written 2026-12-15)
+## Current status (written 2026-12-20)
 
 Still nothing has run on a real board. Everything below is only checked on my computer: builds, simulations,
 bitstream decoders, and Vivado as the thing I measure against.
@@ -18,7 +18,7 @@ bitstream decoders, and Vivado as the thing I measure against.
   is a dry run until you add `--run`. Everything it does is in `docs/ofx.md`.
 
 -- The installer (`install/install.sh`) builds the whole toolchain from pinned sources into `~/.local/ofx`, no root
-  needed. On top of the pinned tools go my patches: 77 for nextpnr, 9 for yosys (built as plugins) plus 3 for the
+  needed. On top of the pinned tools go my patches: 85 for nextpnr, 11 for yosys (built as plugins) plus 5 for the
   stock DSP pass, 2 for openFPGALoader (`--partial`), and 5 additions to prjxray-db. The lists are in
   `docs/install.md` and `install/patches/`. The version is still 0.1.
 
@@ -61,30 +61,66 @@ bitstream decoders, and Vivado as the thing I measure against.
   timing, DSP cascade placement, DSP pipelining in yosys, a depth-aware LUT mapping where it helps
   (`synth_depth = "auto"`), ASYNC_REG handling, the static placer with timing data I fitted against Vivado,
   critical-cell re-placement, critical-bel repair, a critical re-route after routing, the `o5-exit` slice rule,
-  and a hold fix that warns about what it couldn't fix. With all of them off you get the plain flow.
+  the routing bundle (`route_bundle`, below) and a hold fix that warns about what it couldn't fix. With all of them
+  off you get the plain flow.
 
--- The fitted timing, placer tuning and hold fix only apply on xc7a35t-1 / xc7a50t-1 parts, since that's the one
-  die I calibrated.
+-- The fitted timing, placer tuning, routing bundle and hold fix only apply on xc7a35t-1 / xc7a50t-1 parts, since
+  that's the one die I calibrated.
 
--- New opt-in nextpnr options (patches 0076 and 0077; no `ofx` key yet, you pass them yourself, see "computed
-  timing, pin exchange and a hold fix that converges" in `docs/ofx.md`): `-o hold-converge=1` keeps the hold fix
-  going until nothing is left below 0 or a pass stops helping.
+-- New default: `route_bundle`. With the hold fix on, `ofx build` now also passes the router passes of patch 0066
+  (`tdNeg`, `pinRoute`), a hold fix that keeps going until nothing is left below 0 (`-o hold-converge=1`, patch 0076;
+  0078-0083 bound its re-routes and keep them off the routing already in place), computed timing for routing
+  (`-o timer-fix=rcon -o timer-fix-parts=route`, 0077), LUT input pin exchange (`-o pin-exchange=1`) and the arc
+  search ported from upstream nextpnr (`upSearch`, 0082). It runs whole or not at all; `route_bundle = false` turns
+  it off. Details in `docs/ofx.md`.
 
--- `-o timer-fix=rc` computes setup timing from the open device database and only reports it; `-o timer-fix=rcon`
-  lets routing (and placement, if you want) use that timing. Only on xc7a50t / xc7a35t.
+-- What it measured, paired on the seed against the default line before it: +10.10 % Fmax on my own computed timer
+  (aes, sha256, vtr_sha, epfl_mult x 6 seeds, 24 of 24 runs better) and +10.67 % on Vivado's timer on 4 full imports
+  (one seed per design, 4 of 4 better). Controls on my timer: or1200 -0.36 %, hft_tick +11.77 %, bram +7.02 %. Hold
+  was left open in 1 of 34 runs, against 10 of 34 before. It costs about 1.2x the nextpnr time. Not measured on DFX
+  builds, other parts, or rv_soc / rv_mul / rv_big.
 
--- `-o pin-exchange=1` swaps LUT input pins after routing so the critical inputs get the fast pins.
+-- The hold fix also passes `-o hold-noclock` now (patch 0084): a clock net no clock reaches (a latch gate decoded
+  from flip-flops, a register-divided clock without a buffer or a generated clock) gets no hold check, like Vivado's
+  `no_clock`. raygentop went from hold open (892 checks the model couldn't bound) to closed at the same Fmax;
+  designs whose clocks all come from clock buffers build exactly as before.
 
--- Those three together, with `timer-fix-parts=route`, on 4 designs x 3 seeds: +3.04 % Fmax on my own timer, 12 of
-  12 runs better. 4 of those runs were checked with Vivado's timer and agree within half a point. It doesn't close
-  hold on every seed (one aes run left 42 endpoints open), so it's not a default.
+-- And `-o hold-shared-pin` (patch 0067): LUT-RAM write-address pins that end on one physical pin get one hold detour
+  instead of one each. Same Fmax in all 48 pairs (16 designs x 3 seeds, my timer); on mkpktmerge (LUT-RAM FIFOs) the
+  hold fix now finishes, where all three seeds without it ran into a 2-hour limit.
 
--- More opt-in options with their numbers (timing-driven global placement, the `tdNeg` / `pinRoute` router passes,
-  `keep_best`, `reset_fold`, ...) are in `docs/ofx.md` too, including some I don't recommend.
+-- Synthesis: `synth_depth = "auto"` has a third stage, `synth_select` (on by default). Where the netlist has few
+  carry chains and another LUT mapping cuts the logic levels by at least 25 % at no more than 1.25x the LUTs, `ofx
+  build` places and routes both netlists and keeps the faster one (a tie keeps the old one). On 21 designs it acts on
+  6; there, 3 seeds each against it off: +12.38 % pooled on my timer (13 pairs up, 0 down, 5 equal), from +26.18 %
+  (axi_xbar) to 0 (epfl_sin). The other 15 build exactly as before. Where it acts the build takes about 1.7x the
+  wall time. `synth_select = false` turns it off.
+
+-- DSP synthesis fixes (yosys patches 0010 and 0011, also in the stock DSP pass the default path uses): an adder in
+  front of a multiplier only goes into the DSP pre-adder when its result can't wrap (a wrapping one gave a wrong
+  product without any warning), and pre-adder input registers are folded in once and keep their fabric init (a shift
+  register into the pre-adder could be moved twice and read the wrong bits).
+
+-- Seeds: with `seeds = "auto"` (the default), when every seed misses timing the best one (hold closed first, then
+  the fastest) is now installed in `build/impl/` and the build still ends failed, instead of installing nothing.
+  Best of 3 seeds is +2.7 % over the first seed on my timer (17 designs, 195 runs at targets most runs miss).
+  `[project] seeds_parallel = true` (opt-in) starts all the seeds at once when there's memory for them; only the wall
+  time changes.
+
+-- XDC (patch 0085): `create_generated_clock` on a register whose net yosys renamed (a divider that clocks other
+  cells, an `output reg`) now finds it by its Vivado name, and every XDC line that matches nothing gets a warning,
+  which `ofx build`, `ofx report` and `ofx timing` print.
+
+-- Opt-in nextpnr options still without an `ofx` key: `-o timer-fix=rc` only reports the computed timing, and
+  `-o hold-casc-entry` (patch 0081) for hold buffers whose pin can only be reached through a block RAM address
+  cascade.
+
+-- More opt-in options with their numbers (timing-driven global placement, `keep_best`, `reset_fold`, ...) are in
+  `docs/ofx.md` too, including some I don't recommend.
 
 -- How far from Vivado: on the Artix-7 QoR scoreboard (`docs/qor-scoreboard.md`, run on 2026-11-24) my default build
-  gets 0.81 of Vivado's Fmax as a geometric mean, timed by Vivado on my placement and routing. So Vivado is still
-  faster on most designs.
+  (before the routing bundle and `synth_select`) gets 0.81 of Vivado's Fmax as a geometric mean, timed by Vivado on
+  my placement and routing. So Vivado is still faster on most designs.
 
 -- `ofx timing` prints a Vivado-style timing summary, `ofx drc` checks 46 of Vivado's DRC rules under Vivado's own
   IDs, and `ofx power` is a vectorless estimate fitted to Vivado's report_power (`docs/timing-reports.md`,
@@ -197,7 +233,6 @@ GO (see docs/phase0-prior-art.md). Phase 1 approved and started 2026-11-04.
 
 ### Phase 1 status
 - Done 2026-11-04, except the hardware load (no board).
-- Phase 2 started on the user's standing instruction to continue through phases.
 
 ## Phase 2: Vivado DFX reference, analysed (done offline)
 - Full write-up with evidence: docs/phase2-vivado-partial.md.
@@ -277,14 +312,14 @@ GO (see docs/phase0-prior-art.md). Phase 1 approved and started 2026-11-04.
   - Negative controls fail.
 - flow/region2v.py: region bits → netlist from prjxray-db only. Sim (3582 vectors) plus Yosys SAT equivalence against the RTL: all builds and byteman results PASS/PROVED; 6/6 corrupted controls detected.
 
-## Drafts for the user (nothing pushed or posted)
+## Drafts (as of 2026-11-05, nothing sent)
 - docs/drafts/prjxray-db-icap-bits.md: issue draft.
 - docs/drafts/nextpnr-router-region.{md,patch}: router confinement (being drafted).
 - docs/drafts/openfpgaloader-partial.{md,patch}: local branch partial-load in upstream/trabucayre_openFPGALoader. It passes a syntax check only.
 - docs/drafts/nextpnr-pblock-xdc.{md,patch}: local branch pblock-xdc in upstream/openXC7_nextpnr. It is not compiled (no boost/eigen); it was syntax-checked against stub headers.
 
-## Blocked on the user
-- A board (Arty A7-35T). The hardware test is deliberately deferred until the offline evidence is complete (user, 2026-11-05).
+## Blocked on hardware
+- A board (Arty A7-35T). The hardware test is deliberately deferred until the offline evidence is complete (decided 2026-11-05).
 
 ## Open questions
 - Board not bought yet (Arty A7-35T planned).

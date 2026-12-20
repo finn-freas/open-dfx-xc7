@@ -1,13 +1,3 @@
-"""LUT-RAM / SRL timing arcs: re-time a finished nextpnr build on its own placement and
-routing (-o preplaced / -o prerouted replay, flow/replay_dump.py) with a chosen binary and chipdb, so that two chipdbs
-are compared on identical placement and routing (the difference is the timer's alone). A copy of the replay script
-without its -o arc-dump (an option of the tmr binary only), with --bin, and with -o lutram-timing-dump when the binary
-has it (--dump). The replay is checked to reproduce placement and routing.
-
-  lram_replay.py TAG CHIPDB.bin NAME... --bin BINARY [--dump] [--run]   NAME = an exact-import name
-                                                   (build/exact/src/NAME/export.json) or a build directory with status.json
-  output: build/lram/replay/TAG/NAME/{npr.sdf,report.json,nextpnr.log,done.json[,lutram_dump.txt]}
-"""
 import argparse, json, os, re, subprocess, sys, time
 from pathlib import Path
 

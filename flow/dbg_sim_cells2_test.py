@@ -224,8 +224,6 @@ CONFIG = {
 
 
 def judge(name, text, compiled, res):
-    """(ok, failed): ok when every checker is clean and no message outside CONFIG["expect"] shows; failed when a check
-    failed or an expected line is missing (a compile error is neither)."""
     if not compiled:
         return False, False, "no result (compile error)"
     bad = {n: v for n, v in res.items() if v[1] or v[0] < 2}
@@ -245,7 +243,6 @@ def judge(name, text, compiled, res):
 
 
 def ipfifo(own, lib, out):
-    """`ofx ip fifo` built-in FIFOs (standard and first-word-fall-through) simulated on the open FIFO18E1 model."""
     from ofx import ip_fifo
     files = []
     for name, perf in (("ipf_std", "Standard_FIFO"), ("ipf_fwft", "First_Word_Fall_Through")):
@@ -263,7 +260,6 @@ def ipfifo(own, lib, out):
 
 
 def binding(own, lib, out):
-    """n2_cells through synthesis and the JSON netlist round trip of `ofx debug`, against its RTL."""
     b = CONFIG["bind"]
     top = b["top"]
     m = re.search(rf"^module {top}\b.*?^endmodule\n", CONFIG["src"].read_text(), re.M | re.S)

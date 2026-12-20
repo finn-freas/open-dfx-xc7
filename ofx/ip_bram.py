@@ -1,11 +1,3 @@
-"""ofx ip bram: Block Memory Generator equivalent (RAMB36E1 / RAMB18E1 instances with INIT from .coe/.mem).
-
-Memory types as Vivado's blk_mem_gen: Single_Port_RAM, Simple_Dual_Port_RAM, True_Dual_Port_RAM,
-Single_Port_ROM, Dual_Port_ROM. Same widths on both ports. The memory is tiled into primitives
-(minimum area: fewest RAMB18 units, then fewest primitives), every primitive gets its INIT_xx/INITP_xx from the
-init file, and the ports are wired the way the 7-series primitives expect (unused low address bits tied to 1,
-parity bits carrying data bits 8, 17, ...). Module and port names follow blk_mem_gen so a design can swap them.
-"""
 import re
 from pathlib import Path
 
@@ -27,7 +19,6 @@ class BramError(Exception):
 
 
 def read_init(path, width, depth):
-    """.coe (memory_initialization_radix / _vector) or .mem ($readmemh-style, @addr allowed). Returns depth ints."""
     text = Path(path).read_text()
     vals = [0] * depth
     if str(path).endswith(".coe"):
@@ -78,14 +69,12 @@ def tile(width, depth, sdp_ok):
 
 
 def bit_layout(w):
-    """data bits / parity bits per word of a primitive port width."""
     if w < 9:
         return w, 0
     return w * 8 // 9, w // 9
 
 
 def slice_bits(width, w):
-    """Columns of the user word: (lo, n) per primitive column of width w."""
     out, lo = [], 0
     while lo < width:
         n = min(w, width - lo)
@@ -95,7 +84,6 @@ def slice_bits(width, w):
 
 
 def prim_init(words, w, prim):
-    """INIT_xx / INITP_xx dicts for one primitive column of width-w words (list of ints, each < 2**w)."""
     D, P = bit_layout(w)
     data, par = 0, 0
     for a, v in enumerate(words):
@@ -110,14 +98,11 @@ def prim_init(words, w, prim):
 
 
 def split_word(v, w):
-    """User bits of one primitive word -> (data part, parity part): as blk_mem_gen, the low D bits go to DI and
-    the top P bits to DIP (an 18-bit word is {DIP[1:0], DI[15:0]})."""
     D, P = bit_layout(w)
     return v & ((1 << D) - 1), v >> D
 
 
 def join_expr(sig, w):
-    """Verilog: the w-bit user slice `sig` -> (data bus, parity bus) for the primitive."""
     D, P = bit_layout(w)
     if not P:
         return sig, None

@@ -1,10 +1,3 @@
-"""
-LUT-RAM / SRL timing arcs: reads nextpnr's -o lutram-timing-dump files and
-  (1) summarises the timing class of every LUT-RAM / SRL port (how many are untimed, before / after), and
-  (2) with --json, checks every arc nextpnr uses against the generator input it was made from (the Vivado values of
-      the cell's configuration and LUT position): clock-to-out and setup at the slow-corner maximum, in ns.
-usage: lram_compare.py DUMP... [--json lutram-timing.json] [--label TEXT]
-"""
 import argparse
 import json
 import re

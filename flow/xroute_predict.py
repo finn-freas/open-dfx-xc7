@@ -127,7 +127,6 @@ def arc_kind(sxy, drv, dpin, snk, spin):
 
 
 def predict(m, kind, off, cal=None):
-    """predictDelay in ps; cal = None is the current code, else the opt-in model {site, tile, alpha, beta}."""
     if kind == "carry":
         return 0
     if kind in ("site_lut", "site_other"):
@@ -187,8 +186,6 @@ def collect(mats):
 
 
 def fit_model(arcs, tag):
-    """Opt-in placer model fitted against Vivado: same-site LUT-input and same-tile constants (mean Vivado delay),
-    and Vivado = alpha + beta * matrix for arcs between tiles (least squares)."""
     tr = [a for a in arcs if a["design"] in CONFIG["train"]]
     mean = lambda xs: sum(xs) / len(xs)
     inter = [a for a in tr if a["kind"] == "inter"]

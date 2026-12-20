@@ -121,6 +121,11 @@ else:
     stats = b2n_bram.patch(bram_models)
     import b2n_lutram
     import fasm2bels.models.clb_models as clb_models
+    orig_srl16_init = clb_models.get_srl16_init
+    def get_srl16_init(site, srl):
+        upper, lower = orig_srl16_init(site, srl)
+        return lower, upper
+    clb_models.get_srl16_init = get_srl16_init
     lstats = b2n_lutram.patch(clb_models, through=b2n_bram.Through)
     sys.argv = ["fasm2bels"] + args
     main()

@@ -67,7 +67,6 @@ def netlist(cells, extra_ports=None):
 
 
 def cases():
-    """name -> (gold, gate, expected proven, what it tests)"""
     c = {}
     c["init01"] = (netlist({"ff": ff("0", 4, 5)}), netlist({"ff": ff("1", 4, 5)}), False,
                    "one flip-flop driving the output, INIT 0 vs 1 (differs in cycle 0 only, gold 0 / gate 1)")

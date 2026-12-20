@@ -1,13 +1,3 @@
-"""ofx ip fifo: FIFO Generator equivalent.
-
-Implementations (Vivado's names): Common_Clock_Block_RAM, Common_Clock_Distributed_RAM,
-Independent_Clocks_Block_RAM, Independent_Clocks_Distributed_RAM (fabric RTL, inferred RAMB or LUTRAM), and
-Common_Clock_Builtin_FIFO / Independent_Clocks_Builtin_FIFO (FIFO18E1/FIFO36E1 primitives).
-Read modes: Standard_FIFO, First_Word_Fall_Through. Optional flags: almost_full/empty, valid, overflow,
-underflow, prog_full/prog_empty (single constant thresholds), data_count / wr_data_count / rd_data_count.
-Port names follow fifo_generator so a design can swap the two. The cycle behaviour of the fabric FIFOs is checked
-against Vivado's fifo_generator_v13_2 behavioural model (flow/ip_compare.py fifo).
-"""
 import math
 
 CONFIG = {
@@ -24,7 +14,6 @@ class FifoError(Exception):
 
 
 def options(p):
-    """Vivado-style property dict -> normalized options."""
     impl = p.get("Fifo_Implementation", "Common_Clock_Block_RAM")
     if impl not in CONFIG["impls"]:
         raise FifoError(f"Fifo_Implementation {impl}: one of {CONFIG['impls']}")
@@ -113,8 +102,6 @@ def fabric(name, o, pl):
 
 
 def sync_core(o, AW, names):
-    """Common clock. Standard: flags and counts registered from the next state; dout registered on a read.
-    FWFT: one output register in front of the memory read (capacity depth + 1)."""
     W, D = o["width"], o["depth"]
     L = [f"    reg [{AW - 1}:0] wp = 0, rp = 0;", f"    reg [{AW}:0] cnt = 0;",
          "    reg full_q = 1'b0, empty_q = 1'b1;",
@@ -196,8 +183,6 @@ def flags_sync(o, occ_n, rd_ok, names):
 
 
 def async_core(o, AW, names):
-    """Independent clocks: binary + Gray pointers, CONFIG sync_stages flip-flops each way, flags from the
-    synchronized Gray pointer of the other side. FWFT adds one output register on the read side."""
     W, D, S = o["width"], o["depth"], CONFIG["sync_stages"]
     L = [f"    function [{AW}:0] g2b(input [{AW}:0] g); integer i; begin g2b[{AW}] = g[{AW}];",
          f"        for (i = {AW - 1}; i >= 0; i = i - 1) g2b[i] = g2b[i + 1] ^ g[i]; end endfunction",

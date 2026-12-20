@@ -1,7 +1,3 @@
-"""Turn an exact-import Vivado run (flow/exact_src.py source + vivado/build_rte.tcl output) into a flow/place_paths.py
-dump: cells.txt from the source's place.txt / macros.txt (the placement is imposed exactly), paths.txt from the run's
-paths_noicap.txt (slack, net, logic, pins). Cell types come from the bel (LUT / FD / CARRY4), enough for place_paths.
-usage: exact_dump.py SRC_DIR RUN_DIR OUT_DIR"""
 import re
 import sys
 from pathlib import Path

@@ -186,7 +186,7 @@ def abc_script_file(name, w, dtarget):
 
 
 def map_luts(o, period_ps):
-    cmds = ["opt_expr -mux_undef -noclkinv", "read_verilog -icells -lib -specify +/xilinx/abc9_model.v"]
+    cmds = ["opt_expr -mux_undef -noclkinv", "read_verilog -icells -lib -specify -DTIMING=1 +/xilinx/abc9_model.v"]
     if o["lutlib"]:
         cmds.append(f"read_verilog -lib -specify -overwrite {lutlib_file(o['lutlib'])}")
     dtarget = int(round(period_ps * o["D_frac"])) if o["D_frac"] else None

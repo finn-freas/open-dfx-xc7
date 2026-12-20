@@ -1,15 +1,3 @@
-"""Which build_rte.tcl / full_import.tcl / mux_group.tcl a Vivado run sourced, from its log: Vivado echoes a sourced
-script line by line with a "# " prefix (a script sourced from it: "## "). The echo of every git version of the three
-files (all branches; stripped, comment and blank lines dropped) is matched against the log's echo.
-
-  python3 flow/tcl_fingerprint.py LOG...            LOG -> md5[:8] of the matching version(s), or NOMATCH
-  python3 flow/tcl_fingerprint.py -f LISTFILE       the same for the logs listed in LISTFILE
-  python3 flow/tcl_fingerprint.py --write RESULT_DIR LOG
-                                                    an inferred RESULT_DIR/tcl_md5.txt (flow/exact_mode.py reads it) for a
-                                                    result made before the per-run Tcl directories (flow/tcl_stage.sh);
-                                                    refused when LOG does not name RESULT_DIR, or when more than one
-                                                    version of a file matches and they are not TCL_EQUIV
-"""
 import hashlib
 import subprocess
 import sys

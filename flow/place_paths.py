@@ -1,8 +1,3 @@
-"""Critical-path breakdown on Vivado's timer for placement dumps (cells.txt + paths.txt, place_dump.tcl format):
-for the K worst paths, mean datapath / logic / net delay, levels (cells on the path), hops (prjxray grid units),
-net delay per hop and per net, and how close the steps sit: share of path steps that stay in one slice / one CLB
-tile, LUT->FF steps in the same slice, CARRY4->CARRY4 steps in the next slice up.
-usage: place_paths.py [-k 100] DUMP_DIR...   (a bare name is looked up in build/place_xtime2, then place_dump)"""
 import argparse, statistics, sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))

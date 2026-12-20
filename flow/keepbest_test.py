@@ -1,12 +1,3 @@
-"""Tests of [build] keep_best (flow/keepbest.py, ofx/project.py, ofx/cli.py, flow/build_openxc7.py --keep-best-seeds).
-
-  python3 flow/keepbest_test.py [--out DIR]                 unit cases (ranking, log parsing, key parsing, refusals)
-  python3 flow/keepbest_test.py --real [--out DIR] [--baseline-repo DIR | --baseline-ref REF]
-      also builds examples/blinky_a50 with keep_best = 2 (seeds only, then with keep_best_synth): the winner is
-      installed at the normal paths and keep_best.json lists every variant; the build without the key must give
-      the same netlist, FASM, frames, report.json and bitstream payload as a build of --baseline-ref (default
-      master) made in the same test with the same toolchain (or of --baseline-repo).
-Exit status 1 on any failure."""
 import argparse
 import json
 import os
@@ -107,7 +98,6 @@ def check_status():
 
 
 def check_synth_fallback(work):
-    """keep_best_synth: a winning mapping whose build failed after place and route is passed over."""
     import argparse as ap_
     from ofx import cli
     from ofx import project as P
@@ -236,8 +226,6 @@ def build_copy(repo, work, name, build_table):
 
 
 def make_baseline(work, ref):
-    """A copy of git ref (default master) of this repository whose toolchain links point at this checkout's, so the
-    baseline build uses the same nextpnr, chipdb and yosys as the build under test."""
     base = work / "baseline_repo"
     base.mkdir()
     r = subprocess.run(f"git -C '{ROOT}' archive {ref} | tar -x -C '{base}'", shell=True, capture_output=True, text=True)

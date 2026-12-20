@@ -1,6 +1,4 @@
 #!/usr/bin/env python3
-"""The clock-edge pairs of a nextpnr --report JSON written with --detailed-timing-report: per (launch event, capture
-event) the number of endpoints and the longest net-sink arrival seen. usage: edge_pairs.py report.json"""
 import json
 import sys
 from collections import defaultdict

@@ -1,14 +1,3 @@
-"""[build] ctl2d (opt-in): late synchronous set / reset / enable folded back into D for selected flip-flops.
-
-After synthesis, a placement-free pin-aware model (the arrival model of ofx/depth_model's source, flow/synth_depth.py,
-plus a pin setup difference against D: CE +0.31 ns, S / R +0.54 ns) finds the flip-flops whose binding pin is CE / S
-/ R and lies within `margin` of the design's worst pin-aware endpoint. yosys runs again with `dffunmap -srst-only` /
-`-ce-only` on those flip-flops between synth_xilinx's map_cells and map_ffs steps, so the LUT mapper takes the set /
-reset / enable into the D cone. Before that, each selected Q wire gets an explicit init equal to the power-up value of
-the flip-flop the first synthesis mapped it to (an FDSE without INIT comes up 1; the FDRE that replaces it would come
-up 0 without it). A flip-flop is kept only if its pin-aware figure drops by more than `keep`; the result is used only
-if the pin-aware worst does not rise and the worst-50 mean rises by at most `accept`; otherwise the first netlist
-stays. Rule and evidence: docs/drafts/synth-ctl2d.md."""
 import json
 import re
 import statistics
@@ -60,7 +49,6 @@ def top_module(js, top=None):
 
 
 def _pin_ends(m):
-    """flip-flop cell -> {pin: model arrival + pin difference} for its D / CE / R / S pins."""
     M = MODEL
     cells = m["cells"]
     driver = {}
@@ -179,7 +167,6 @@ def _pin_ends(m):
 
 
 def _deep(fn, *args):
-    """fn(*args) in a thread with a large stack: the arrival recursion is as deep as the longest path."""
     res = {}
 
     def work():
@@ -204,7 +191,6 @@ def _deep(fn, *args):
 
 
 def qnames(m):
-    """flip-flop cell -> (public wire name, bit) of its Q net, the deepest hierarchy name first."""
     names = {}
     for nm, nn in m["netnames"].items():
         if nm.startswith("$") or nn.get("hide_name"):
@@ -230,9 +216,6 @@ def truthy(v):
 
 
 def protected(m, qn):
-    """(wires never selected, wires never selected for CE): a wire that carries a flip-flop with one of
-    PROTECT_ATTRS (on the cell or on its Q wire; a synchronizer stage must not get a LUT in front of it), and a wire
-    that carries an asynchronous flip-flop (FDCE / FDPE: folding its enable into D has no proven case)."""
     wattr = {}
     for nm, nn in m["netnames"].items():
         if any(k.lower() in PROTECT_ATTRS and truthy(v) for k, v in nn.get("attributes", {}).items()):
@@ -272,8 +255,6 @@ class Netlist:
         return out
 
     def select(self):
-        """{"srst": wires, "ce": wires}: flip-flops whose binding pin is S / R or CE and within margin of the worst;
-        the flip-flop's other control pin too when it is also within the margin."""
         vals = [max(v.values()) for v in self.per.values() if v]
         pick = {"srst": set(), "ce": set()}
         if not vals:
@@ -296,8 +277,6 @@ class Netlist:
         return pick
 
     def inits(self, names):
-        """wire -> power-up bits (MSB first) of the flip-flops driving it: INIT when 0 / 1, else the primitive's
-        power-up value (FDSE / FDPE 1, FDRE / FDCE 0); x on bits without a flip-flop driver."""
         ff = {}
         for c in self.m["cells"].values():
             if FF_RE.match(c["type"]):
@@ -312,7 +291,6 @@ class Netlist:
         return out
 
     def moved(self, other):
-        """flip-flops (by name) whose type or S / R / CE connection differs in netlist `other`."""
         def pins(c):
             return c["type"], tuple(tuple(b if isinstance(b, str) else "net" for b in c["connections"].get(p, []))
                                     for p in ("S", "R", "CE"))
@@ -346,8 +324,6 @@ def unmap_cmds(pick, inits):
 
 
 def splice(script, cmds):
-    """The synthesis script with cmds run between synth_xilinx's map_cells and map_ffs steps: the one
-    `synth_xilinx ... -run A:B` call whose range holds map_ffs is split there."""
     sx = re.escape(SYNTH)
     hits = []
     for mm in re.finditer(sx + r" -run (\w*):(\w*)", script):
@@ -367,7 +343,6 @@ def pick_lines(pick):
 
 
 def keep_check(before, after, pick):
-    """(kept pick, per-wire lines): a wire stays only if its pin-aware figure dropped by more than RULE["keep"]."""
     b, a = before.per_wire(), after.per_wire()
     kept = {"srst": set(), "ce": set()}
     lines = []
@@ -382,8 +357,6 @@ def keep_check(before, after, pick):
 
 
 def accept(base, cands):
-    """The candidate (name, Netlist) with the lowest worst-50 mean among those whose pin-aware worst does not rise
-    and whose worst-50 mean rises by at most RULE["accept"]; None when none qualifies."""
     s0 = base.summary()
     ok = []
     for name, nl in cands:

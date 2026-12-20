@@ -1,8 +1,3 @@
-"""Timer agent: source edits of the timer-cal2 draft on the tmr worktree (idempotent). The arc-dump option was added
-by hand before this script (xilinx.cc); this adds
-  1. xilinx: routed delay of a LUT input after fixup_routing (SDF / final reports showed the placement estimate)
-  2. xilinx: Vivado's default system jitter (0.050 ns) as clock uncertainty, -o system-jitter=NS (0 = off)
-  3. gen: SITE_CARRY site-pip class (COUT -> CIN hop), --lut-pin-delay may go down to -20"""
 from pathlib import Path
 
 S = Path.home() / "open-dfx-xc7/build/src/nextpnr-tmr/himbaechel/uarch/xilinx"

@@ -1,11 +1,3 @@
-"""Tests of [build] reset_fold (ofx/defaults.py rfold_cmds / rfold_split / options).
-
-  python3 flow/reset_fold_test.py [--yosys BIN] [--keep DIR]
-      key checks (reset_fold_ce alone and reset_fold + ctl2d are refused, bad values refused, key absent gives no
-      script change) and a synthesis of an edge design with reset_fold = 1 and 4: flip-flops with ASYNC_REG, keep
-      or dont_touch, the stage after an ASYNC_REG flip-flop and the head of a shift chain keep their set / reset pin;
-      logic-driven set / reset of other flip-flops is folded; the SRL count does not change.
-Exit status 1 on any failure."""
 import argparse
 import collections
 import json

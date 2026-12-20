@@ -11,6 +11,11 @@ CONFIG = {
                           "hold-model: not modelled:"),
     "unsigned_re": r"Info: (Max delay|Max frequency|Min delay \(hold\)) for (.+?) -> (.+?)(?: \(worst at [^)]*\))?: "
                    r".*\(NOT SIGNED OFF at ([^,)]*)(?:, slack ([^)]*))?\)",
+    "xdc_warning_re": r"\(on line \d+\)|\(line \d+\)|^XDC: |^create_(generated_)?clock|none of this design's clocks|"
+                      r"has no timing constraint and will be timed at the default",
+    "xdc_critical_re": r"match(es|ed)? no|no \w+ matched|matched nothing|none of this design's clocks|NOT created|"
+                       r"NOT applied|gone after packing|has no timing constraint",
+    "xdc_warning_max": 12,
 }
 
 
@@ -30,10 +35,6 @@ def timing(d):
 
 
 def crossings(d):
-    """nextpnr's clock-crossing lines of a build: the warnings (MMCM / PLL crossings not signed off; with the hold model,
-    crossings it cannot bound), the crossings the design declares asynchronous with their reason (by constraint / by
-    attribute, ASYNC_REG), and the per-pair slack lines that say NOT SIGNED OFF (the last report's value per pair).
-    Returns (warnings, declared, unsigned) as lists of strings."""
     text = nextpnr_log(d)
     if text is None:
         return [], [], []
@@ -52,6 +53,32 @@ def crossings(d):
             slack = f"slack {m.group(5)}, " if m.group(5) else ""
             unsigned[(kind, m.group(2).strip(), m.group(3).strip())] = f"{slack}at {m.group(4)}"
     return warnings, declared, [f"{k[0]} {k[1]} -> {k[2]}: NOT SIGNED OFF ({v})" for k, v in unsigned.items()]
+
+
+def xdc_warnings(d):
+    text = nextpnr_log(d)
+    if text is None:
+        return []
+    out, seen = [], set()
+    for line in text.splitlines():
+        if not line.startswith("Warning: "):
+            continue
+        body = line[len("Warning: "):].strip()
+        if body in seen or not re.search(CONFIG["xdc_warning_re"], body):
+            continue
+        seen.add(body)
+        out.append((bool(re.search(CONFIG["xdc_critical_re"], body)), body))
+    return out
+
+
+def print_xdc_warnings(d, indent="   "):
+    w = xdc_warnings(d)
+    n = CONFIG["xdc_warning_max"]
+    for critical, body in w[:n]:
+        print(f"{indent}{'CRITICAL WARNING' if critical else 'WARNING'}: XDC: {body}")
+    if len(w) > n:
+        print(f"{indent}... {len(w) - n} more XDC warning(s) in {Path(d) / 'nextpnr.log'}")
+    return sum(c for c, _ in w)
 
 
 def print_crossings(d, indent="   "):
@@ -103,13 +130,12 @@ def print_timing(dirs):
             bad += v["status"] != "PASS"
             print(f"{d.name:24s} {clk:28s} Fmax {v['fmax_mhz']:8.2f} MHz  target {v['target_mhz']:7.2f} MHz  "
                   f"{v['status']}  ({d / 'nextpnr.log'})")
+        print_xdc_warnings(d)
         print_crossings(d)
     return bad
 
 
 def partition_utilization(d, insts):
-    """Cells of each reconfigurable partition instance in a build's routed json, by cell type (the counterpart of
-    Vivado's report_utilization -pblocks)."""
     f = next(iter(sorted(Path(d).glob("*_routed.json"))), None)
     if f is None or not insts:
         return None
@@ -124,8 +150,6 @@ def partition_utilization(d, insts):
 
 
 def hold_fix_summary(d):
-    """The hold fix's closing summary line of <d>/nextpnr.log (seconds, detours, buffers, flags left, unbounded), or
-    None when the build ran without the fix."""
     log = Path(d) / "nextpnr.log"
     if not log.exists():
         return None
@@ -147,6 +171,7 @@ def print_report(dirs, insts=()):
             print(f"   {name:22s} {v['used']:7d} / {v['total']:7d}  {v['pct']:3d}%")
         for clk, v in (timing(d) or {}).items():
             print(f"   clock {clk}: {v['fmax_mhz']:.2f} MHz ({v['status']} at {v['target_mhz']:.2f} MHz)")
+        print_xdc_warnings(d)
         h = hold_fix_summary(d)
         if h:
             print(f"   hold fix: {h}")

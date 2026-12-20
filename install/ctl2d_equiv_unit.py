@@ -1,8 +1,3 @@
-"""flow/ctl2d_equiv.py shift-register pass, unit cases on hand-made netlists (checker items 63 / 76): a 3-flip-flop
-chain on the gold side against one SRL16E (address 2) named like a chain flip-flop on the gate side must prove; the
-same with the SRL shortened by one (--mutant srl) must not; the pass must refuse (UNPROVEN) a non-constant address,
-a chain of another length, and an SRLC32E with address 31 whose Q31 is used.
-Exit 0 when every case holds.   python3 install/ctl2d_equiv_unit.py [REPO]"""
 import json
 import sys
 import tempfile
@@ -26,7 +21,6 @@ def ff(d, q, init="0"):
 
 
 def gold(n=3, inits="010"):
-    """a -> ff0 -> ff1 -> ... -> q, enable en, INIT per stage"""
     cells, d = {}, 2
     for i in range(n):
         q = 5 if i == n - 1 else 20 + i
@@ -40,7 +34,6 @@ def gold(n=3, inits="010"):
 
 
 def srl16(addr, inits="010", name="ff0"):
-    """the gate side: one SRL16E named like the gold head flip-flop; INIT bit i = stage i"""
     init = "".join(reversed(inits)).rjust(16, "0")
     abits = [str((addr >> i) & 1) for i in range(4)] if isinstance(addr, int) else [2, "0", "0", "0"]
     c = {"type": "SRL16E", "parameters": {"INIT": init}, "attributes": {},
@@ -53,7 +46,6 @@ def srl16(addr, inits="010", name="ff0"):
 
 
 def srlc32_q31(addr):
-    """SRLC32E with Q31 used (output q31) and Q on q; the gold side for the refusal only needs the same name"""
     c = {"type": "SRLC32E", "parameters": {"INIT": "0" * 32}, "attributes": {},
          "port_directions": {"CLK": "input", "CE": "input", "D": "input", "A": "input", "Q": "output", "Q31": "output"},
          "connections": {"CLK": [3], "CE": [4], "D": [2], "A": [str((addr >> i) & 1) for i in range(5)], "Q": [5],

@@ -1,8 +1,3 @@
-"""Tests of `ofx timing` -n / --max-paths and --through (ofx/timing.py), and of the report options of `ofx dfx build`
-(ofx/cli.py dfx_argv, ofx/_native_run.py).
-
-  python3 flow/timing_cli_test.py          cases on a synthetic report.json (no build, no nextpnr)
-Exit status 1 on any failure."""
 import contextlib
 import io
 import json

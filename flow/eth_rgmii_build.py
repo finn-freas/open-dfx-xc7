@@ -53,9 +53,6 @@ def setup(name):
 
 
 def last_wins(xdc):
-    """nextpnr stops on a second set_property of the same property on one port (LiteX's Nexys Video platform gives
-    eth_rst_n IOSTANDARD LVCMOS25 from its group and LVCMOS33 from the pin). Vivado applies them in order, so the last
-    one wins; keep only the last for nextpnr and report what was dropped."""
     lines = xdc.read_text().splitlines()
     rx = re.compile(r"^\s*set_property\s+(\S+)\s+\S+\s+\[get_ports\s+\{?([^}\]]+)\}?\]\s*$")
     last = {}

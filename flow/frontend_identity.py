@@ -47,7 +47,6 @@ def sh(cmd, **kw):
 
 
 def export(rev, dst, toolchain):
-    """dst = the tracked files of REV, toolchain/ linked to the prefix or to this checkout's toolchain."""
     if dst.exists():
         shutil.rmtree(dst)
     dst.mkdir(parents=True)
@@ -94,14 +93,12 @@ def example_project(name, out):
 
 
 def stage_sources(repo, proj):
-    """ofx's staging for real (generated sources: [debug] insert wrappers, VHDL conversion, HLS)."""
     code = ("import sys; sys.path.insert(0, sys.argv[1]); from ofx import project as P; from ofx.stage import stage; "
             "stage(P.Project(sys.argv[2]), False)")
     return sh([sys.executable, "-c", code, repo, proj / "ofx.toml"], cwd=repo)
 
 
 def build_cmd(repo, proj):
-    """The build_openxc7.py command `ofx build` (dry run) prints for proj, run with repo's ofx."""
     r = sh([sys.executable, repo / "bin" / "ofx", "-p", proj, "build"], cwd=repo)
     lines = [ln for ln in r.stdout.splitlines() if "build_openxc7.py" in ln and re.match(r"\[(run|dry)\] ", ln)]
     if not lines:
@@ -127,9 +124,6 @@ def yosys_only(cmd, out, synth=None):
 
 
 def redo(repo, proj, js, cmd, base):
-    """ofx's synth_depth "auto" decision on this netlist, made by repo's own ofx (defaults.auto_mapping: synth_redo,
-    then the timing gate; an older ofx without it: synth_redo alone). Every further synthesis runs through synth()
-    below into <base>_<mapping>. Returns {"json": final netlist or None (= js), "mapping", "why"}."""
     code = ("import json,sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); sys.path.insert(0, sys.argv[5]); "
             "from ofx import project as P, defaults, stage; import frontend_identity as fi; "
             "p = P.Project(sys.argv[2]); st = stage.stage(p, True); dp = defaults.plan(p, st['xdc']); "
@@ -155,8 +149,6 @@ def redo(repo, proj, js, cmd, base):
 
 
 def synth(repo, cmd, out, synth_script=None):
-    """Synthesize into one fixed directory (net/run: the same command text on both sides; yosys' output can depend
-    on the length of its command line, e.g. through the order of pointer-keyed containers), then move it to out."""
     run_dir = out.parent.parent / "run"
     for d in (run_dir, out):
         if d.exists():

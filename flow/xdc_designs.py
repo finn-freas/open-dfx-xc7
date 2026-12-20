@@ -133,6 +133,69 @@ for nm, extra in [
     design(nm, gen_rtl(nm), GEN_XDC + ("\n" + extra if extra else ""))
 
 
+def gen_reg_rtl(name):
+    return f"""
+module {name}_sub (input wire clk, input wire [3:0] sw, output reg [3:0] cnt, output wire [3:0] o);
+    initial cnt = 4'd0;
+    always @(posedge clk) cnt <= cnt + 4'd1;
+    reg [15:0] z = 16'd0;
+    always @(posedge cnt[3]) z <= (z ^ {{z[11:0], z[15:12]}}) + {{12'd0, sw}} + 16'd7;
+    assign o = z[15:12];
+endmodule
+
+module {name} (input wire clk, input wire [3:0] sw, output wire [3:0] led, output reg sclk);
+    wire clk_g;
+    BUFG ub (.I(clk), .O(clk_g));
+    reg div = 1'b0;
+    always @(posedge clk_g) div <= ~div;
+    reg [3:0] cnt = 4'd0;
+    always @(posedge clk_g) cnt <= cnt + 4'd1;
+    initial sclk = 1'b0;
+    always @(posedge clk_g) sclk <= ~sclk;
+    reg [15:0] a = 16'd0;
+    always @(posedge clk_g) a <= a + {{12'd0, sw}} + 16'd1;
+    reg [15:0] x = 16'd0;
+    always @(posedge div) x <= (x ^ {{x[12:0], x[15:13]}}) + a + 16'd3;
+    reg [15:0] w = 16'd0;
+    always @(posedge cnt[3]) w <= (w ^ {{w[9:0], w[15:10]}}) + x + 16'd5;
+    wire [3:0] uo, ucnt;
+    {name}_sub u0 (.clk(clk_g), .sw(sw), .cnt(ucnt), .o(uo));
+    reg [15:0] y = 16'd0;
+    always @(posedge clk_g) y <= (x + w) ^ {{y[14:0], y[15]}};
+    assign led = y[15:12] ^ y[3:0] ^ uo;
+endmodule
+"""
+
+
+GEN_REG_XDC = "\n".join([clk_xdc(10.0), SW_XDC, LED_XDC,
+                         f"set_property -dict {{ PACKAGE_PIN {CONFIG['ja'][0]} IOSTANDARD LVCMOS33 }} [get_ports sclk]"])
+design("x_gen_reg", gen_reg_rtl("x_gen_reg"), GEN_REG_XDC + "\n" + "\n".join([
+    "create_generated_clock -name cdiv -source [get_ports clk] -divide_by 2 [get_pins div_reg/Q]",
+    "create_generated_clock -name ccnt -source [get_pins {cnt_reg[0]/C}] -divide_by 16 [get_pins {cnt_reg[3]/Q}]",
+    "create_generated_clock -name cu0 -source [get_pins ub/O] -multiply_by 2 -divide_by 32 [get_pins {u0/cnt_reg[3]/Q}]",
+    "create_generated_clock -name csclk -source [get_nets clk_g] -divide_by 2 [get_pins sclk_reg/Q]",
+    "set_false_path -from [get_cells {a_reg[*]}] -to [get_cells {sclk_reg}]",
+    "set_false_path -from [get_clocks cdiv] -to [get_clocks ccnt]",
+]))
+design("x_xdc_nomatch", gen_reg_rtl("x_xdc_nomatch"), GEN_REG_XDC + "\n" + "\n".join([
+    "create_generated_clock -name cbad -source [get_ports clk] -divide_by 2 [get_pins dvi_reg/Q]",
+    "create_generated_clock -name cbad2 -source [get_ports clck] -divide_by 2 [get_pins div_reg/Q]",
+    "create_clock -period 8.000 [get_ports nosuch_port]",
+    "set_property IOSTANDARD LVCMOS33 [get_ports nosuch_port2]",
+    "set_false_path -from [get_cells nosuch_reg] -to [get_cells {y_reg[*]}]",
+    "set_false_path -from [get_cells {a_reg[*] nosuch2_reg}] -to [get_cells {y_reg[*]}]",
+    "set_max_delay 5.000 -from [get_pins nosuch_reg/C] -to [get_pins {y_reg[0]/D}]",
+    "set_multicycle_path 2 -setup -through [get_nets nosuch_net] -to [get_cells {y_reg[*]}]",
+    "set_false_path -from [get_clocks nosuch_clk] -to [get_clocks clk]",
+    "set_clock_groups -asynchronous -group [get_clocks nosuch_clk2] -group [get_clocks clk]",
+    "set_property ASYNC_REG TRUE [get_cells nosuch3_reg]",
+    "set_input_delay -clock [get_clocks clk] 2.000 [get_ports nosuch_in]",
+    "set_property MARK_DEBUG TRUE [get_nets nosuch_net2]",
+    "set_false_path -from [get_ports {sw[0] nosuch_in2}] -to [get_cells {y_reg[*]}]",
+    "set_false_path -from [get_cells -quiet {a_reg[0] nosuch4_reg}] -to [get_cells {y_reg[*]}]",
+]))
+
+
 def mcp_rtl(name, stages=8):
     body, last = chain("s", stages)
     return f"""

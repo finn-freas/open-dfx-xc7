@@ -1,6 +1,3 @@
-"""Shape of a nextpnr placement, from the routed JSON (no Vivado needed): spread and density of the logic cells in
-prjxray grid units (one CLB column is 2 in x), as flow/place_diag.py measures Vivado's dumps, plus slices and RAMB
-sites. usage: place_shape.py [--seeds 1 2 3] --designs rv_soc bram --variants pl_base pl11_anc20ipw_stub"""
 import argparse, json, re, statistics, sys
 from collections import Counter
 from pathlib import Path

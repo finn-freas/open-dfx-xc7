@@ -26,7 +26,6 @@ LUT_IN = re.compile(r"CLBL[LM]_(L|LL|M)_[A-D][1-6]$")
 
 
 def lut_routethru(nodes):
-    """A LUT input pin node before the arc's last node: the route passes through an unused LUT."""
     return any(LUT_IN.search(n.split("/")[-1]) for n in nodes[:-1])
 
 
@@ -148,7 +147,6 @@ def compare(npr, k):
 
 
 def bucket_report(rows):
-    """Where the extra delay sits: delta split by feature difference."""
     groups = defaultdict(list)
     for p, a, b, da, db in rows:
         ca, na, ta, ma = feats(a)

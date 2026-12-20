@@ -1,4 +1,3 @@
-"""Regenerate docs/dreamplace-eval.md from flow/dpf_summary.py and the text parts in docs/drafts/dreamplacefpga/eval/."""
 import json, subprocess, sys
 from pathlib import Path
 R = Path.home() / "open-dfx-xc7"

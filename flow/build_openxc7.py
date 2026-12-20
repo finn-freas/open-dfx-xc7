@@ -25,6 +25,8 @@ CONFIG = {
     "nextpnr": None,
     "chipdb": None,
     "seed_jobs": int(os.environ.get("OFX_SEED_JOBS") or 4),
+    "seed_mem_kb": 2 * 1024 * 1024,
+    "seed_mem_reserve_kb": 2 * 1024 * 1024,
     "fmax_re": r"Max frequency for clock '([^']+)': ([\d.]+) MHz \((?:PASS|FAIL) at ([\d.]+) MHz\)",
     "drop": (".fasm", "_routed.json", "delay_matrix.txt"),
     "rc_file": "nextpnr.rc",
@@ -51,10 +53,6 @@ def tool(name):
 
 
 def stage(name, out, cmd, log, dry, cwd=None, done=None, rc_file=None, fatal=True):
-    """Run cmd for out unless done (default: out exists). With rc_file the exit code is written there and out stays
-    when the run fails (nextpnr: its outputs show why); otherwise a failed run's out is removed, so a tool that
-    wrote it before failing does not leave a file the next run skips on. fatal=False: a failed run returns False
-    (out removed the same way) instead of ending the build; True when out is there (run or skipped)."""
     if out.exists() if done is None else done:
         print(f"[skip] {name}: {out.name} exists")
         return True
@@ -79,8 +77,6 @@ def stage(name, out, cmd, log, dry, cwd=None, done=None, rc_file=None, fatal=Tru
 
 
 def crossing_warnings(log):
-    """nextpnr's clock-crossing warnings (MMCM / PLL crossings not signed off; crossings the hold model cannot bound),
-    repeated when a build stops on a nextpnr failure (a build that finishes shows them in its summary)."""
     keys = ("clock crossings through an MMCM / PLL", "clock crossings between clock buffers",
             "hold is not checked across clock buffers",
             "hold-model: not modelled:")
@@ -92,8 +88,6 @@ def crossing_warnings(log):
 
 
 def nextpnr_done(out, fasm):
-    """Whether fasm in out comes from a nextpnr run that exited 0: CONFIG["rc_file"], or without it the end of
-    nextpnr.log (CONFIG["log_done"])."""
     if not fasm.exists():
         return False
     try:
@@ -116,7 +110,6 @@ def nextpnr_done(out, fasm):
 
 
 def seed_score(log):
-    """Worst routed Fmax / target over the clocks (last report per clock), or None without a timing report."""
     try:
         text = Path(log).read_text(errors="ignore")
     except OSError:
@@ -127,10 +120,17 @@ def seed_score(log):
     return min(f / t for f, t in clocks.values()), {c: f for c, (f, _) in clocks.items()}
 
 
-def keep_best_finish(res, out, names, show):
-    """--keep-best-seeds: rank every seed that wrote its outputs (also one that missed timing) with flow/keepbest.py,
-    install the winner's nextpnr outputs in out, write out/keep_best.json. A winner that failed nextpnr (misses its
-    clocks, hold violations) leaves nextpnr.rc non-zero and ends the build as a single failed seed does."""
+def mem_available_kb():
+    try:
+        for ln in Path("/proc/meminfo").read_text().splitlines():
+            if ln.startswith("MemAvailable:"):
+                return int(ln.split()[1])
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+def seed_variants(res, out, names):
     variants = []
     for s, done, score, clk, rc in res:
         d = out / "seeds" / f"s{s}"
@@ -141,6 +141,11 @@ def keep_best_finish(res, out, names, show):
         variants.append({"name": f"s{s}", "seed": s, "ok": ok, "met": met or (sc is None and rc == 0), "score": sc,
                          "fmax_mhz": fm or None, "hold_violations": hold, "rc": rc, "dir": f"seeds/s{s}",
                          "status": keepbest.status(text, rc)})
+    return variants
+
+
+def keep_best_finish(res, out, names, show):
+    variants = seed_variants(res, out, names)
     order = keepbest.rank(variants)
     if not order:
         keepbest.write_report(out / "keep_best.json", variants, None)
@@ -169,10 +174,6 @@ def keep_best_finish(res, out, names, show):
 
 
 def best_of_seeds(a, npnr, js, xdc, top, out, extra, dm_key, dry):
-    """Place and route seeds a.seed .. a.seed+a.seeds-1 in parallel (out/seeds/s<N>), keep the one with the best
-    worst-clock routed Fmax / target, and copy its nextpnr outputs into out. Measured on the exact placement import
-    (Vivado routes our placement): best of 3 +2.8 % mean Fmax over rv_soc/bram/rv_big/rv_mul, best of 4 +3.7 %.
-    With a.seeds_auto, a.seed runs alone first and the other seeds only run when it misses timing or fails."""
     seeds = list(a.keep_best_seeds) if a.keep_best_seeds else list(range(a.seed, a.seed + a.seeds))
     batches = [seeds[:1], seeds[1:]] if a.seeds_auto else [seeds]
     names = (f"{top}_routed.json", f"{top}.fasm", "report.json", "nextpnr.log")
@@ -208,13 +209,29 @@ def best_of_seeds(a, npnr, js, xdc, top, out, extra, dm_key, dry):
                    ("; nextpnr reports a hold violation" if hold else "") + ")")
         return txt
 
-    def record(best):
-        (out / "seeds.json").write_text(json.dumps({"kept": best, "auto": bool(a.seeds_auto), "max": a.seeds, "runs": [
+    def record(best, missed=False):
+        doc = {"kept": best, "auto": bool(a.seeds_auto), "max": a.seeds, "runs": [
             {"seed": s, "ok": done, "score": score, "fmax_mhz": clk or None, "rc": rc}
-            for s, done, score, clk, rc in res]}, indent=1) + "\n")
+            for s, done, score, clk, rc in res]}
+        if missed:
+            doc["missed"] = True
+        (out / "seeds.json").write_text(json.dumps(doc, indent=1) + "\n")
 
     how = "the others only if it misses timing" if a.seeds_auto else "keeping the best routed Fmax"
     print(f"[{'dry' if dry else 'run'}] nextpnr: seeds {seeds[0]}..{seeds[-1]}, {how}")
+    if a.seeds_auto and getattr(a, "seeds_parallel", False) and len(seeds) > 1:
+        need = len(seeds) * CONFIG["seed_mem_kb"] + CONFIG["seed_mem_reserve_kb"]
+        ma = mem_available_kb()
+        if dry:
+            print(f"[dry] seeds_parallel: all {len(seeds)} seeds start at once when MemAvailable >= {need // 1024} MB "
+                  f"(seed {seeds[0]} is kept when it meets timing)")
+        elif ma is not None and ma >= need:
+            batches = [seeds]
+            print(f"        seeds_parallel: all {len(seeds)} seeds at once (MemAvailable {ma // 1024} MB); seed "
+                  f"{seeds[0]} is kept when it meets timing")
+        else:
+            print(f"        seeds_parallel: MemAvailable {'unknown' if ma is None else f'{ma // 1024} MB'} < "
+                  f"{need // 1024} MB, seed {seeds[0]} runs alone first")
     t0 = time.time()
     res = []
     for i, batch in enumerate(batches):
@@ -237,42 +254,44 @@ def best_of_seeds(a, npnr, js, xdc, top, out, extra, dm_key, dry):
         keep_best_finish(res, out, names, show)
         return
     ok = [r for r in res if r[1]]
+    if a.seeds_auto and ok and ok[0] is res[0] and (res[0][2] is None or res[0][2] >= 1.0):
+        ok = ok[:1]
+    missed = None
     if not ok:
-        for r in res:
-            print(f"        seed {r[0]}: {show(r)}")
-        record(None)
-        crossing_warnings(out / "seeds" / f"s{res[0][0]}" / names[3])
-        sys.exit(f"nextpnr failed for every seed, see {out / 'seeds'}/s*/nextpnr.log and {out / 'seeds.json'}")
-    best = max(ok, key=lambda r: (r[2] if r[2] is not None else float("-inf"), -r[0]))[0]
+        order = keepbest.rank(seed_variants(res, out, names))
+        if not order:
+            for r in res:
+                print(f"        seed {r[0]}: {show(r)}")
+            record(None)
+            crossing_warnings(out / "seeds" / f"s{res[0][0]}" / names[3])
+            sys.exit(f"nextpnr failed for every seed, see {out / 'seeds'}/s*/nextpnr.log and {out / 'seeds.json'}")
+        missed = order[0]
+    best = missed["seed"] if missed else max(ok, key=lambda r: (r[2] if r[2] is not None else float("-inf"), -r[0]))[0]
     for r in res:
         print(f"        seed {r[0]}: {show(r)}" + ("  <- kept" if r[0] == best else ""))
     src = out / "seeds" / f"s{best}"
     for n in names:
+        if missed and not (src / n).exists():
+            (out / n).unlink(missing_ok=True)
+            continue
         shutil.copyfile(src / n, out / n)
-    (out / CONFIG["rc_file"]).write_text("0\n")
+    (out / CONFIG["rc_file"]).write_text(f"{missed['rc'] if missed else 0}\n")
     for s, *_ in res:
         if s != best:
             for p in (out / "seeds" / f"s{s}").iterdir():
                 if p.name.endswith(CONFIG["drop"]):
                     p.unlink()
-    record(best)
+    record(best, missed is not None)
     print(f"        {time.time() - t0:.1f}s, kept seed {best}")
+    if missed:
+        crossing_warnings(out / names[3])
+        hold = f", {missed['hold_violations']} hold violation(s) left" if missed["hold_violations"] else ""
+        sc = "no timing report" if missed["score"] is None else f"{missed['score']:.3f} of the target"
+        sys.exit(f"nextpnr: no seed met timing; kept seed {best}, the best of {len(res)} ({sc}{hold}), "
+                 f"see {out / names[3]} and {out / 'seeds.json'}")
 
 
 def rtl_root_differs(rtl, rel, root, reads, top, out, name="rtl_root_check", cwd_relative=False):
-    """Why yosys reading the sources by their path relative to the rtl root, in it (--rtl-root), may elaborate another
-    design than reading them by their absolute paths in this process's directory (the way without --rtl-root), or None.
-    The two differ only in a file yosys looks up by a relative name: an `include or a $readmemh / $readmemb file, which
-    yosys searches in its working directory first. Without either in the sources nothing is looked up; otherwise both
-    frontends run (read + hierarchy) and their RTLIL must be equal once the source paths are mapped to the relative
-    names (an include in a source directory shadowed by one in the rtl root, a memory file found relative to the old
-    directory: the RTLIL differs, or one side fails). The sources are searched for the word "include", "readmem" and
-    the macro token-paste operator anywhere, so a directive or system task spelled through a macro (`RM($read, memh))
-    does not skip the check. reads gives the commands of the front end that will read the sources (yosys-slang looks
-    up an `include next to the including file first, read_verilog in its working directory first; both look up a
-    $readmem file in the working directory first), name the directory of the logs under out. cwd_relative: the front
-    end writes source paths relative to its working directory (yosys-slang: `../src/a.sv` for /abs/src/a.sv), so
-    those forms are mapped to the relative names too."""
     if not any(re.search(r"\binclude\b|readmem|``", Path(p).read_text(errors="replace")) for p in rtl):
         return None
     d = out / name
@@ -309,8 +328,6 @@ def rtl_root_differs(rtl, rel, root, reads, top, out, name="rtl_root_check", cwd
 
 
 def is_error_line(line):
-    """Whether a yosys log line is an error message (CONFIG["error_re"]), not a line that merely contains the word
-    (yosys echoes the command and the source paths: a path like .../ERROR_CORR/top.v is not an error)."""
     return re.match(CONFIG["error_re"], line) is not None
 
 
@@ -322,10 +339,6 @@ def first_error(text):
 
 
 def failed_in_frontend(text):
-    """Whether a failed yosys run stopped while reading or elaborating the sources: the last step yosys announced in
-    its log is one of CONFIG["frontend_steps"] (or none was announced). yosys stops at the error, so the last step is
-    the one that failed; an error-looking line before it (a design's own `$display("ERROR: ...")`, printed while the
-    sources are read) does not decide it, nor does where yosys' stderr lands among its buffered stdout."""
     step = None
     for line in text.splitlines():
         m = re.match(r"\d+(?:\.\d+)*\. Executing (.+)", line)
@@ -335,9 +348,6 @@ def failed_in_frontend(text):
 
 
 def slang_plugin():
-    """The yosys-slang plugin file `plugin -i` loads: CONFIG["slang_plugin"] when it is a path (absolute: yosys may run
-    in the rtl root), else <name>.so in the plugin directory of the yosys this script runs (ofx/defaults.py
-    slang_plugin follows the same rule for the build key)."""
     p = CONFIG["slang_plugin"]
     if "/" in p:
         return Path(p).resolve()
@@ -352,8 +362,6 @@ def slang_sha256():
 
 
 def read_cmd(fe, slang_args, rtl, top, a):
-    """The yosys commands that read the sources; --incdir / --define go to either front end (none given: the
-    commands are the ones before those options existed)."""
     if fe == "slang":
         opts = [x for d in a.incdir for x in ("-I", d)] + [x for d in a.define for x in ("-D", d)]
         sargs = " ".join(["-DSYNTHESIS", "--top", top] + opts + slang_args)
@@ -372,8 +380,6 @@ def sources_digest(rtl):
 
 
 def frontend_record(rec):
-    """frontend.json as written by yosys_stage, or None when it is missing, unreadable or lacks a field this version
-    reads (an older layout)."""
     try:
         r = json.loads(rec.read_text())
     except (OSError, ValueError):
@@ -384,12 +390,6 @@ def frontend_record(rec):
 
 
 def yosys_stage(a, rtl, where, top, synth, js, out, dry):
-    """The yosys stage with the front end of --frontend; returns (frontend, read_slang arguments, why, the directory
-    yosys ran in). Every run asks where(frontend, read_slang arguments, quiet) for the directory and the source names
-    of that front end (the rtl root check runs with the front end that reads). auto: the stage runs exactly as with
-    --frontend builtin (same command, same netlist); only when that run fails while reading or elaborating the sources
-    (failed_in_frontend) does it run again with yosys-slang, the built-in run's log kept as yosys_builtin.log. The
-    choice is recorded in frontend.json; a later run on the same sources goes to yosys-slang directly."""
     log, rec = out / "yosys.log", out / "frontend.json"
 
     def run(fe, sargs, fatal=True, quiet=False):
@@ -474,6 +474,8 @@ def main():
                          "seeds that miss timing), install the best and write keep_best.json")
     ap.add_argument("--seeds-auto", action="store_true", help="with --seeds N: run --seed alone first, and the "
                     "other N-1 seeds only if it misses timing (or fails)")
+    ap.add_argument("--seeds-parallel", action="store_true", help="with --seeds-auto: start all N seeds at once when "
+                    "memory allows; --seed is still kept when it meets timing, so only the wall time changes")
     ap.add_argument("--rtl", nargs="+", help="source files relative to the design dir (default: all .v/.sv)")
     ap.add_argument("--rtl-root", help="run yosys in this directory and give it the source files relative to it: "
                                        "yosys names cells after the source file name, and ABC's mapping follows "
@@ -523,10 +525,6 @@ def main():
         rel = [os.path.relpath(Path(p).resolve(), root) for p in rtl]
 
     def where(fe, sargs, quiet=False):
-        """(directory, source names) for yosys reading the sources with front end fe: the rtl root and the names
-        relative to it, unless rtl_root_differs finds that this front end elaborates another design there; then this
-        process's directory and the absolute paths, as without --rtl-root. quiet: no line when the front end cannot read
-        the sources at all (auto's built-in attempt: the frontend line that follows says why)."""
         if not a.rtl_root:
             return None, rtl
         why = None if dry or js.exists() else rtl_root_differs(

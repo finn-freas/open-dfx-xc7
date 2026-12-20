@@ -1,5 +1,3 @@
-"""Table of Vivado's timer on DFX builds (flow/dfx_exact_vivado.sh outputs, slack.txt): Fmax overall and without
-ICAPE2 paths, at the export period, per name. Usage: dfx_exact_table.py [NAME...] (default: every result)."""
 import re
 import sys
 from pathlib import Path
