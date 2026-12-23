@@ -15,8 +15,6 @@ for d in x_neg_half x_neg_none; do
   mkdir -p $d
   E=negedge; [ $d = x_neg_none ] && E=posedge
   cat > $d/$d.v <<V
-// Falling-edge registers between rising-edge ones: a -> b and b -> c are half-period paths (x_neg_half). x_neg_none
-// is the same logic with every register on the rising edge (whole-period paths), the control.
 module $d (input wire clk, input wire [3:0] sw, output wire [3:0] led);
     reg [7:0] a = 8'd0, b = 8'd0, c = 8'd0;
     always @(posedge clk) a <= {sw, sw} + a;
@@ -30,7 +28,6 @@ V
 done
 mkdir -p x_neg_srl
 cat > x_neg_srl/x_neg_srl.v <<V
-// A shift register on the falling edge (an SRL with an inverted clock) between rising-edge registers.
 module x_neg_srl (input wire clk, input wire [3:0] sw, output wire [3:0] led);
     reg [3:0] a = 4'd0;
     always @(posedge clk) a <= sw + a;

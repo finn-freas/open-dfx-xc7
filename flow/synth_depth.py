@@ -7,6 +7,8 @@ import sys
 from collections import Counter
 from pathlib import Path
 
+from winpath import WIN_WORK
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import qor_bench
 import synth_timing as st
@@ -17,7 +19,7 @@ ROOT = qor_bench.ROOT
 
 CONFIG = {
     "out": ROOT / "build" / "qor" / "syndepth",
-    "win": Path("/mnt/c/Users/user/open-dfx-xc7-vivado"),
+    "win": WIN_WORK,
     "designs": {"rv_soc": 5, "bram": 5, "rv_big": 5, "rv_mul": 5, "hft_tick": 4},
     "extra_designs": {"hft_tick": {"src": "designs/hft/hft_tick", "top": "hft_tick"}},
     "dspq_default": {"rv_mul"},

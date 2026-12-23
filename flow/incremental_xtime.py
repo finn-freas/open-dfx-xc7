@@ -13,6 +13,8 @@ import re
 import sys
 from pathlib import Path
 
+from winpath import WIN_WORK
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import qor_xtime
 import xdc_xtime
@@ -20,7 +22,7 @@ import xdc_xtime
 ROOT = qor_xtime.ROOT
 CONFIG = {
     "out": ROOT / "build" / "incr" / "xtime" / "src",
-    "vivado_out": Path("/mnt/c/Users/user/open-dfx-xc7-vivado/build/incr_xtime"),
+    "vivado_out": WIN_WORK / "build/incr_xtime",
     "wns": re.compile(r"WNS\(ns\).*?\n[-\s]+\n\s*(-?\d+\.\d+)\s+(-?\d+\.\d+)\s+\d+\s+\d+\s+(-?\d+\.\d+)", re.S),
 }
 

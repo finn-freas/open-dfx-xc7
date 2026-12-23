@@ -135,6 +135,10 @@ class Project:
             raise ProjectError(f"{self.file}: [timing] report_paths needs [timing] nextpnr, a build with "
                                f"docs/drafts/nextpnr-timing-report.patch (e.g. {CONFIG['timing_nextpnr']})")
         self.build_opts = dict(self.raw.get("build", {}))
+        self.bitstream_on_miss = self.build_opts.pop("bitstream_on_miss", True)
+        if not isinstance(self.bitstream_on_miss, bool):
+            raise ProjectError(f"{self.file}: [build] bitstream_on_miss must be true or false, "
+                               f"not {self.bitstream_on_miss!r}")
         try:
             self.keep_best = keepbest.parse_keys(self.build_opts, self.seed)
         except ValueError as e:

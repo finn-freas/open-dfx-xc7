@@ -1,0 +1,747 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Finn Freas <215077526+finn-freas@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 15:35:33 -0600
+Subject: [PATCH] xilinx: opt-in -o lut-perm (after placement, per slice,
+ permute the LUT letters so that critical short LUT input arcs get the fast
+ bel pairs)
+
+The pass runs at the end of postPlace, after sa-refine, crit-bel-repair and lut6-first, before fixup_placement. It judges with the sa-refine arc model and its timing analysis, where a LUT input arc from a LUT output or a flip-flop Q at most 2 tiles away takes its delay from a bel-pair table: the cheapest path the routing graph has onto each physical pin of the sink bel, the pins of a sink LUT dealt to its inputs by criticality, A6 not available where both LUTs of the letter are in use. Per round, the slices at either end of such an arc within win ns of the worst slack are tried worst first; every permutation of the used letters of a slice (each letter's LUTs and flip-flops together, so every cell keeps its bel kind and its letter mates) is bound, checked with isBelLocationValid and the cluster placement and scored; kept per slice when the bound on the slack of the slice's cells is no worse and the timing cost lower; a round whose worst or 0.5 % slack gets worse is put back whole. Slices with a carry, an F7 / F8 mux, LUT RAM, SRL, a fixed cell or a cluster reaching outside are left alone. The table and its flags are set only inside the pass. Also -o short-arc=SAME,NEAR[,PINS], the table in predictDelay and the sa-refine arc model (opt-in, not used by -o lut-perm). Options absent: unchanged.
+---
+ himbaechel/uarch/xilinx/CMakeLists.txt |   1 +
+ himbaechel/uarch/xilinx/sa_refine.cc   | 274 ++++++++++++++++++++++
+ himbaechel/uarch/xilinx/short_arc.cc   | 304 +++++++++++++++++++++++++
+ himbaechel/uarch/xilinx/xilinx.cc      |  18 ++
+ himbaechel/uarch/xilinx/xilinx.h       |  20 ++
+ 5 files changed, 617 insertions(+)
+ create mode 100644 himbaechel/uarch/xilinx/short_arc.cc
+
+diff --git a/himbaechel/uarch/xilinx/CMakeLists.txt b/himbaechel/uarch/xilinx/CMakeLists.txt
+index b035406..b5a69b5 100644
+--- a/himbaechel/uarch/xilinx/CMakeLists.txt
++++ b/himbaechel/uarch/xilinx/CMakeLists.txt
+@@ -8,6 +8,7 @@ set(SOURCES
+     crit_bel.cc
+     delay_matrix.cc
+     sa_refine.cc
++    short_arc.cc
+     extra_data.h
+     fasm.cc
+     hardblock_timing.cc
+diff --git a/himbaechel/uarch/xilinx/sa_refine.cc b/himbaechel/uarch/xilinx/sa_refine.cc
+index d70565c..dc1e2ec 100755
+--- a/himbaechel/uarch/xilinx/sa_refine.cc
++++ b/himbaechel/uarch/xilinx/sa_refine.cc
+@@ -158,6 +158,11 @@ struct SARefine
+ 
+     delay_t arc_delay(BelId sb, IdString sp, BelId db, IdString dp) const
+     {
++        if (impl->sarc_on) {
++            const delay_t s = impl->short_arc_delay(sb, sp, db, dp);
++            if (s >= 0)
++                return s;
++        }
+         delay_t d = arc_delay_base(sb, sp, db, dp);
+ 
+         if (impl->timer_fix_mode == 4 && impl->tf3_place && sb != BelId() && db != BelId() && !(dp == id_CIN && sp == id_CO3))
+@@ -371,6 +376,9 @@ struct SARefine
+                 CellPortKey k(usr);
+                 float cr = tmg.get_criticality(k);
+                 arc_w[n][ue.index.idx()] = weight(cr);
++                if (impl->sarc_on && impl->sarc_pins && usr.cell->type == id_SLICE_LUTX &&
++                    usr.port.in(id_A1, id_A2, id_A3, id_A4, id_A5, id_A6))
++                    sarc_arcs.emplace_back(usr.cell->name, usr.port, cr);
+                 delay_t sl = tmg.get_setup_slack(k);
+                 if (sl > -1000000000 && sl < 1000000000)
+                 {
+@@ -386,8 +394,13 @@ struct SARefine
+                 }
+             }
+         }
++        if (impl->sarc_on && impl->sarc_pins) {
++            impl->short_arc_set_ranks(sarc_arcs);
++            sarc_arcs.clear();
++        }
+         totals();
+     }
++    std::vector<std::tuple<IdString, IdString, float>> sarc_arcs;
+ 
+ 
+     std::vector<std::pair<CellInfo *, BelId>> mv_old;
+@@ -1236,6 +1249,253 @@ struct SARefine
+                  total, crp_eval, crp_sta, ctx->getDelayNS(ws0), ctx->getDelayNS(worst_slack), q0, slack_q(0.005));
+     }
+ 
++
++
++
++
++
++
++
++
++
++
++    double lp_win = 1.0;
++    int lp_rounds = 2;
++    bool lp_ff = true, lp_far = true;
++    long lp_tried = 0, lp_illegal = 0;
++
++    bool lp_cluster_ok(const std::vector<std::pair<CellInfo *, BelId>> &target)
++    {
++        std::vector<std::pair<CellInfo *, BelId>> plc;
++        for (auto &t : target) {
++            CellInfo *c = t.first;
++            if (c->cluster == ClusterId() || ctx->getClusterRootCell(c->cluster) != c)
++                continue;
++            plc.clear();
++            if (!ctx->getClusterPlacement(c->cluster, c->bel, plc))
++                return false;
++            for (auto &p : plc)
++                if (p.first->bel != p.second)
++                    return false;
++        }
++        return true;
++    }
++
++    bool lp_slice(int x, int y, int s, std::vector<std::pair<CellInfo *, BelId>> &kept)
++    {
++        std::vector<std::pair<CellInfo *, int>> sc;
++        if (!slice_cells(x, y, s, sc) || sc.empty())
++            return false;
++        bool used[4] = {false, false, false, false};
++        for (auto &e : sc) {
++            const int f = e.second & 0xF;
++            if (!(f == BEL_6LUT || f == BEL_5LUT || f == BEL_FF || f == BEL_FF2) ||
++                !e.first->type.in(id_SLICE_LUTX, id_SLICE_FFX))
++                return false;
++            used[(e.second >> 4) & 3] = true;
++        }
++        int perm[4] = {0, 1, 2, 3};
++        pool<int> seen;
++        std::vector<std::pair<CellInfo *, BelId>> target, best;
++        delay_t best_gain = 0;
++        double best_dt = 0;
++        do {
++            int code = 0;
++            bool ident = true;
++            for (int l = 0; l < 4; l++) {
++                code = code * 5 + (used[l] ? perm[l] + 1 : 0);
++                if (used[l] && perm[l] != l)
++                    ident = false;
++            }
++            if (ident || !seen.insert(code).second)
++                continue;
++            target.clear();
++            for (auto &e : sc)
++                target.emplace_back(e.first, ctx->getBelByLocation(Loc(x, y, (s << 6) | (perm[(e.second >> 4) & 3] << 4) |
++                                                                                     (e.second & 0xF))));
++            lp_tried++;
++            if (!rebind(target)) {
++                lp_illegal++;
++                continue;
++            }
++            if (!lp_cluster_ok(target)) {
++                lp_illegal++;
++                undo();
++                continue;
++            }
++            double dwl, dt;
++            delta(dwl, dt);
++            delay_t b, a;
++            crp_estimate(b, a);
++            undo();
++            const delay_t gain = a - b;
++            if (gain < 0 || !(dt < -1e-9))
++                continue;
++            if (best.empty() || gain > best_gain || (gain == best_gain && dt < best_dt)) {
++                best = target;
++                best_gain = gain;
++                best_dt = dt;
++            }
++        } while (std::next_permutation(perm, perm + 4));
++        if (best.empty())
++            return false;
++        if (!rebind(best))
++            log_error("lut-perm: cannot bind a permutation that was legal\n");
++        double dwl, dt;
++        delta(dwl, dt);
++        commit();
++        kept = mv_old;
++        return true;
++    }
++
++    void lperm(const std::string &sa_opts, const std::string &v)
++    {
++        if (!sa_opts.empty())
++            parse(sa_opts);
++        if (impl->timer_fix_mode == 4 && impl->tf3_place) {
++            alpha_ps = int(std::lround(impl->tf3_alpha));
++            beta = impl->tf3_beta;
++            site_lut_ps = site_other_ps = int(impl->tf3_site);
++            tile_ps = int(impl->tf3_tile);
++        }
++        if (v != "1") {
++            size_t p = 0;
++            while (p < v.size()) {
++                size_t e = v.find(':', p);
++                std::string kv = v.substr(p, e == std::string::npos ? std::string::npos : e - p);
++                p = e == std::string::npos ? v.size() : e + 1;
++                auto eq = kv.find('=');
++                if (eq == std::string::npos)
++                    log_error("-o lut-perm: expected 0, 1 or key=value:..., got '%s'\n", kv.c_str());
++                const std::string k = kv.substr(0, eq);
++                const double xv = std::stod(kv.substr(eq + 1));
++                if (k == "win")
++                    lp_win = xv;
++                else if (k == "rounds")
++                    lp_rounds = std::max(1, int(xv));
++                else if (k == "ff")
++                    lp_ff = xv != 0;
++                else if (k == "far")
++                    lp_far = xv != 0;
++                else
++                    log_error("-o lut-perm: unknown key '%s' (win, rounds, ff, far)\n", k.c_str());
++            }
++        }
++        auto t_start = std::chrono::steady_clock::now();
++        const bool was_on = impl->sarc_on, was_pins = impl->sarc_pins;
++        const delay_t was_same = impl->sarc_add_same, was_near = impl->sarc_add_near;
++        const auto was_rank = impl->sarc_rank;
++        impl->sarc_on = true;
++        impl->sarc_pins = true;
++        impl->sarc_add_same = impl->sarc_add_near = 0;
++        impl->sarc_free_far = lp_far;
++        impl->sarc_ff_src = lp_ff;
++        impl->sarc_rank.clear();
++        slicemask = 0;
++        init();
++        tmg.setup_only = true;
++        tmg.crit_quantile = quant;
++        tmg.setup();
++        analyse();
++        analyse();
++        const delay_t ws0 = worst_slack;
++        const double q0 = slack_q(0.005);
++        const double t0c = t_total;
++        int slices_kept = 0, luts_moved = 0, ffs_moved = 0, rounds_done = 0, cand_total = 0;
++        for (int round = 1; round <= lp_rounds; round++) {
++            const delay_t ws_b = worst_slack;
++            const double q_b = slack_q(0.005);
++            const delay_t limit = worst_slack + ctx->getDelayFromNS(lp_win);
++
++            dict<std::tuple<int, int, int>, delay_t> cand;
++            for (auto *ni : nets) {
++                if (!net_tm[ni->udata])
++                    continue;
++                const CellInfo *drv = ni->driver.cell;
++                if (!(drv->type == id_SLICE_LUTX && ni->driver.port.in(id_O6, id_O5)) &&
++                    !(lp_ff && drv->type == id_SLICE_FFX && ni->driver.port == id_Q))
++                    continue;
++                const Loc dl = ctx->getBelLocation(drv->bel);
++                for (auto &usr : ni->users) {
++                    if (!usr.cell || usr.cell->bel == BelId() || usr.cell->type != id_SLICE_LUTX ||
++                        !usr.port.in(id_A1, id_A2, id_A3, id_A4, id_A5, id_A6))
++                        continue;
++                    const delay_t sl = tmg.get_setup_slack(CellPortKey(usr));
++                    if (!slack_ok(sl) || sl > limit)
++                        continue;
++                    const Loc ul = ctx->getBelLocation(usr.cell->bel);
++                    if (std::abs(ul.x - dl.x) + std::abs(ul.y - dl.y) > 2)
++                        continue;
++                    for (const Loc &l : {dl, ul}) {
++                        auto key = std::make_tuple(l.x, l.y, l.z >> 6);
++                        auto f = cand.find(key);
++                        if (f == cand.end())
++                            cand[key] = sl;
++                        else
++                            f->second = std::min(f->second, sl);
++                    }
++                }
++            }
++            std::vector<std::pair<delay_t, std::tuple<int, int, int>>> order;
++            for (auto &c : cand)
++                order.emplace_back(c.second, c.first);
++            std::sort(order.begin(), order.end());
++            std::vector<std::vector<std::pair<CellInfo *, BelId>>> journal;
++            int r_luts = 0, r_ffs = 0;
++            for (auto &o : order) {
++                std::vector<std::pair<CellInfo *, BelId>> kept;
++                if (!lp_slice(std::get<0>(o.second), std::get<1>(o.second), std::get<2>(o.second), kept))
++                    continue;
++                for (auto &k : kept)
++                    if (k.first->bel != k.second)
++                        (k.first->type == id_SLICE_LUTX ? r_luts : r_ffs)++;
++                journal.push_back(kept);
++            }
++            analyse();
++            analyse();
++            rounds_done = round;
++            cand_total += int(order.size());
++            const bool worse = worst_slack < ws_b || slack_q(0.005) < q_b - 1e-9;
++            log_info("  lut-perm round %d: %d slices at short arcs within %.2f ns of the worst slack, %d permuted (%d "
++                     "LUTs, %d flip-flops moved); model slack worst/0.5%% %.3f/%.3f -> %.3f/%.3f ns%s\n",
++                     round, int(order.size()), lp_win, int(journal.size()), r_luts, r_ffs, ctx->getDelayNS(ws_b), q_b,
++                     ctx->getDelayNS(worst_slack), slack_q(0.005), worse ? ": worse, round put back" : "");
++            if (worse) {
++                for (auto it = journal.rbegin(); it != journal.rend(); ++it)
++                    if (!rebind(*it))
++                        log_error("lut-perm: cannot restore a round\n");
++                analyse();
++                analyse();
++                break;
++            }
++            slices_kept += int(journal.size());
++            luts_moved += r_luts;
++            ffs_moved += r_ffs;
++            if (journal.empty())
++                break;
++        }
++        int bad = 0;
++        for (auto *c : cells)
++            if (c->bel != BelId() && !ctx->isBelLocationValid(c->bel))
++                bad++;
++        if (bad)
++            log_error("lut-perm left %d cells on invalid bels\n", bad);
++        const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
++        log_info("lut-perm done: %d slice(s) permuted, %d LUTs and %d flip-flops moved, %ld permutations tried (%ld "
++                 "not legal), %d candidate slices in %d round(s); model slack worst %.3f -> %.3f ns, 0.5%% %.3f -> %.3f "
++                 "ns, timing cost %.0f -> %.0f; %.2f s\n",
++                 slices_kept, luts_moved, ffs_moved, lp_tried, lp_illegal, cand_total, rounds_done, ctx->getDelayNS(ws0),
++                 ctx->getDelayNS(worst_slack), q0, slack_q(0.005), t0c, t_total, secs);
++        impl->sarc_on = was_on;
++        impl->sarc_pins = was_pins;
++        impl->sarc_add_same = was_same;
++        impl->sarc_add_near = was_near;
++        impl->sarc_free_far = false;
++        impl->sarc_ff_src = false;
++        impl->sarc_rank = was_rank;
++        restore();
++    }
++
+     double total_hpwl()
+     {
+         double h = 0;
+@@ -1482,4 +1742,18 @@ void XilinxImpl::sa_refine()
+     SARefine(ctx, this).run(ctx->args.options.at("sa-refine").as<std::string>());
+ }
+ 
++void XilinxImpl::lut_perm()
++{
++    if (!ctx->args.options.count("lut-perm"))
++        return;
++    const std::string v = ctx->args.options.at("lut-perm").as<std::string>();
++    const bool replay = (ctx->args.options.count("preplaced") && std::getenv("NPNR_ORACLE_PIN") == nullptr) ||
++                        ctx->args.options.count("prerouted");
++    if (v == "0" || replay)
++        return;
++    SARefine(ctx, this).lperm(ctx->args.options.count("sa-refine") ? ctx->args.options.at("sa-refine").as<std::string>()
++                                                                 : std::string(),
++                              v);
++}
++
+ NEXTPNR_NAMESPACE_END
+diff --git a/himbaechel/uarch/xilinx/short_arc.cc b/himbaechel/uarch/xilinx/short_arc.cc
+new file mode 100644
+index 0000000..bb5e1e7
+--- /dev/null
++++ b/himbaechel/uarch/xilinx/short_arc.cc
+@@ -0,0 +1,304 @@
++/*
++ *  nextpnr -- Next Generation Place and Route
++ *
++ *  Permission to use, copy, modify, and/or distribute this software for any
++ *  purpose with or without fee is hereby granted, provided that the above
++ *  copyright notice and this permission notice appear in all copies.
++ *
++ *  THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
++ *  WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
++ *  MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
++ *  ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
++ *  WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
++ *  ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
++ *  OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
++ *
++ */
++
++
++
++
++
++
++
++
++
++
++
++
++
++
++
++
++
++
++
++
++#include <queue>
++#include "log.h"
++#include "nextpnr.h"
++#include "timing.h"
++#include "xilinx.h"
++
++#define HIMBAECHEL_CONSTIDS "uarch/xilinx/constids.inc"
++#include "himbaechel_constids.h"
++
++NEXTPNR_NAMESPACE_BEGIN
++
++void XilinxImpl::init_short_arc()
++{
++    sarc_on = false;
++    if (!ctx->args.options.count("short-arc"))
++        return;
++    const std::string v = ctx->args.options.at("short-arc").as<std::string>();
++    int a = 0, b = 0, c = 0;
++    if (sscanf(v.c_str(), "%d,%d,%d", &a, &b, &c) < 2)
++        log_error("-o short-arc expects SAME,NEAR[,PINS] (ps, ps, 0 | 1), got '%s'\n", v.c_str());
++    sarc_add_same = a;
++    sarc_add_near = b;
++    sarc_pins = c != 0;
++    sarc_on = true;
++    log_info("short-arc: LUT -> LUT arcs within 2 tiles by bel pair, + %d ps inside a tile, + %d ps between tiles%s\n",
++             a, b, sarc_pins ? ", pins dealt by criticality" : "");
++}
++
++namespace {
++inline uint64_t sarc_key(int st, int sb, int o5, int dx, int dy, int dt, int db)
++{
++    return (uint64_t(st) << 40) | (uint64_t(sb & 0x3FF) << 30) | (uint64_t(o5) << 29) | (uint64_t(dx + 2) << 26) |
++           (uint64_t(dy + 2) << 23) | (uint64_t(dt & 0xFFF) << 10) | uint64_t(db & 0x3FF);
++}
++const int16_t sarc_none = 32767;
++}
++
++
++void XilinxImpl::short_arc_fill(BelId sb, IdString sp) const
++{
++    const delay_t cap = 1500;
++    int sx, sy;
++    tile_xy(ctx->chip_info, sb.tile, sx, sy);
++    const WireId src = ctx->getBelPinWire(sb, sp);
++    dict<WireId, delay_t> dist;
++    std::vector<WireId> wires;
++    typedef std::pair<delay_t, int> QE;
++    std::priority_queue<QE, std::vector<QE>, std::greater<QE>> queue;
++    if (src != WireId()) {
++        dist[src] = 0;
++        wires.push_back(src);
++        queue.push(QE(0, 0));
++    }
++    while (!queue.empty()) {
++        const QE top = queue.top();
++        queue.pop();
++        const WireId w = wires[top.second];
++        if (top.first > dist.at(w))
++            continue;
++        for (PipId pip : ctx->getPipsDownhill(w)) {
++            int px, py;
++            tile_xy(ctx->chip_info, pip.tile, px, py);
++            if (std::abs(px - sx) > 4 || std::abs(py - sy) > 3)
++                continue;
++            const delay_t nd = top.first + ctx->getPipDelay(pip).maxDelay();
++            if (nd > cap)
++                continue;
++            const WireId dst = ctx->getPipDstWire(pip);
++            auto f = dist.find(dst);
++            if (f != dist.end() && f->second <= nd)
++                continue;
++            dist[dst] = nd;
++            wires.push_back(dst);
++            queue.push(QE(nd, int(wires.size()) - 1));
++        }
++    }
++    const int st = ctx->chip_info->tile_insts[sb.tile].type, o5 = sp == id_O5 ? 1 : 0;
++    for (int dx = -2; dx <= 2; dx++)
++        for (int dy = -2; dy <= 2; dy++) {
++            const int x = sx + dx, y = sy + dy;
++            if (std::abs(dx) + std::abs(dy) > 2 || x < 0 || y < 0 || x >= ctx->getGridDimX() || y >= ctx->getGridDimY())
++                continue;
++            for (BelId bel : ctx->getBelsByTile(x, y)) {
++                if (!is_logic_tile(bel))
++                    continue;
++                const int kind = ctx->getBelLocation(bel).z & 0xF;
++                if (kind != BEL_6LUT && kind != BEL_5LUT)
++                    continue;
++                SarcEntry e;
++                for (int i = 0; i < 6; i++)
++                    e.pin[i] = sarc_none;
++
++
++                for (IdString lp : {id_A1, id_A2, id_A3, id_A4, id_A5, id_A6}) {
++                    const WireId lw = ctx->getBelPinWire(bel, lp);
++                    if (lw == WireId())
++                        continue;
++                    for (PipId pp : ctx->getPipsUphill(lw)) {
++                        const WireId pw = ctx->getPipSrcWire(pp);
++                        auto f = dist.find(pw);
++                        if (f == dist.end())
++                            continue;
++                        const auto &pd = chip_pip_info(ctx->chip_info, pp);
++                        const std::string n =
++                                IdString(chip_tile_info(ctx->chip_info, pp.tile).wires[pd.src_wire].name).str(ctx);
++                        if (n.empty() || n.back() < '1' || n.back() > '6')
++                            continue;
++                        const delay_t d = f->second + ctx->getPipDelay(pp).maxDelay();
++                        int16_t &slot = e.pin[n.back() - '1'];
++                        if (d < slot)
++                            slot = int16_t(d);
++                    }
++                }
++                sarc_table.emplace(sarc_key(st, sb.index, o5, dx, dy, ctx->chip_info->tile_insts[bel.tile].type, bel.index),
++                                   e);
++            }
++        }
++}
++
++
++bool XilinxImpl::short_arc_entry(BelId sb, IdString sp, BelId db, SarcEntry &e, bool &same_tile) const
++{
++    const bool ff_src = sarc_ff_src && sp == id_Q;
++    if (sb == BelId() || db == BelId() || (!sp.in(id_O6, id_O5) && !ff_src))
++        return false;
++    int sx, sy, dx, dy;
++    tile_xy(ctx->chip_info, sb.tile, sx, sy);
++    tile_xy(ctx->chip_info, db.tile, dx, dy);
++    dx -= sx;
++    dy -= sy;
++    if (std::abs(dx) + std::abs(dy) > 2 || !is_logic_tile(sb) || !is_logic_tile(db))
++        return false;
++    const int sk = ctx->getBelLocation(sb).z & 0xF, dk = ctx->getBelLocation(db).z & 0xF;
++    if (ff_src ? (sk != BEL_FF && sk != BEL_FF2) : (sk != BEL_6LUT && sk != BEL_5LUT))
++        return false;
++    if (dk != BEL_6LUT && dk != BEL_5LUT)
++        return false;
++    same_tile = dx == 0 && dy == 0;
++    const uint64_t key = sarc_key(ctx->chip_info->tile_insts[sb.tile].type, sb.index, sp == id_O5 ? 1 : 0, dx, dy,
++                                  ctx->chip_info->tile_insts[db.tile].type, db.index);
++    std::lock_guard<std::mutex> lock(sarc_mutex);
++    auto f = sarc_table.find(key);
++    if (f == sarc_table.end()) {
++        short_arc_fill(sb, sp);
++        f = sarc_table.find(key);
++        if (f == sarc_table.end()) {
++            SarcEntry none;
++            for (int i = 0; i < 6; i++)
++                none.pin[i] = sarc_none;
++            f = sarc_table.emplace(key, none).first;
++        }
++    }
++    e = f->second;
++    return true;
++}
++
++
++delay_t XilinxImpl::short_arc_delay(BelId sb, IdString sp, BelId db, IdString dp) const
++{
++    if (!sarc_on || !dp.in(id_A1, id_A2, id_A3, id_A4, id_A5, id_A6))
++        return -1;
++    SarcEntry e;
++    bool same_tile = false;
++    if (!short_arc_entry(sb, sp, db, e, same_tile))
++        return -1;
++    bool free_pin[6] = {true, true, true, true, true, true};
++    const CellInfo *cell = sarc_pins ? ctx->getBoundBelCell(db) : nullptr;
++    if (cell != nullptr && cell->type == id_SLICE_LUTX) {
++
++        Loc other = ctx->getBelLocation(db);
++        other.z ^= 1;
++        const BelId ob = ctx->getBelByLocation(other);
++        if (ob != BelId() && ctx->getBoundBelCell(ob) != nullptr)
++            free_pin[5] = false;
++        auto rank_of = [&](IdString port) {
++            auto f = sarc_rank.find(std::make_pair(cell->name, port));
++            return f == sarc_rank.end() ? 0 : int(f->second);
++        };
++        const int mine = rank_of(dp);
++
++        std::pair<int, IdString> before[6];
++        int n_before = 0;
++        if (mine > 0)
++            for (IdString port : {id_A1, id_A2, id_A3, id_A4, id_A5, id_A6}) {
++                if (port == dp)
++                    continue;
++                auto pf = cell->ports.find(port);
++                if (pf == cell->ports.end() || pf->second.net == nullptr || pf->second.net->driver.cell == nullptr)
++                    continue;
++                const int r = rank_of(port);
++                if (r < mine)
++                    before[n_before++] = std::make_pair(r, port);
++            }
++        std::sort(before, before + n_before);
++        for (int i = 0; i < n_before; i++) {
++            const PortRef &drv = cell->ports.at(before[i].second).net->driver;
++            SarcEntry se;
++            bool st = false;
++            int take = -1;
++            if (!drv.cell->isPseudo() && short_arc_entry(drv.cell->bel, drv.port, db, se, st)) {
++                for (int p = 0; p < 6; p++)
++                    if (free_pin[p] && se.pin[p] != sarc_none && (take < 0 || se.pin[p] < se.pin[take]))
++                        take = p;
++            }
++            if (take < 0 && !drv.cell->isPseudo() && !sarc_free_far)
++                for (int p = 5; p >= 0; p--)
++                    if (free_pin[p]) {
++                        take = p;
++                        break;
++                    }
++            if (take >= 0)
++                free_pin[take] = false;
++        }
++    }
++    int best = -1;
++    for (int p = 0; p < 6; p++)
++        if (free_pin[p] && e.pin[p] != sarc_none && (best < 0 || e.pin[p] < e.pin[best]))
++            best = p;
++    if (best < 0)
++        return -1;
++    return delay_t(e.pin[best]) + (same_tile ? sarc_add_same : sarc_add_near);
++}
++
++
++void XilinxImpl::short_arc_set_ranks(std::vector<std::tuple<IdString, IdString, float>> &arcs)
++{
++    sarc_rank.clear();
++    if (!sarc_on || !sarc_pins)
++        return;
++    std::sort(arcs.begin(), arcs.end(), [](const std::tuple<IdString, IdString, float> &a,
++                                           const std::tuple<IdString, IdString, float> &b) {
++        if (std::get<0>(a) != std::get<0>(b))
++            return std::get<0>(a).index < std::get<0>(b).index;
++        if (std::get<2>(a) != std::get<2>(b))
++            return std::get<2>(a) > std::get<2>(b);
++        return std::get<1>(a).index < std::get<1>(b).index;
++    });
++    int rank = 0;
++    for (size_t i = 0; i < arcs.size(); i++) {
++        rank = (i > 0 && std::get<0>(arcs[i]) == std::get<0>(arcs[i - 1])) ? rank + 1 : 0;
++        sarc_rank[std::make_pair(std::get<0>(arcs[i]), std::get<1>(arcs[i]))] = uint8_t(rank);
++    }
++}
++
++
++
++void XilinxImpl::short_arc_ranks_from_timing()
++{
++    sarc_rank.clear();
++    if (!sarc_on || !sarc_pins)
++        return;
++    TimingAnalyser tmg(ctx);
++    tmg.setup_only = true;
++    tmg.setup();
++    std::vector<std::tuple<IdString, IdString, float>> arcs;
++    for (auto &np : ctx->nets) {
++        const NetInfo *ni = np.second.get();
++        if (ni->driver.cell == nullptr)
++            continue;
++        for (auto &usr : ni->users)
++            if (usr.cell != nullptr && usr.cell->type == id_SLICE_LUTX &&
++                usr.port.in(id_A1, id_A2, id_A3, id_A4, id_A5, id_A6))
++                arcs.emplace_back(usr.cell->name, usr.port, tmg.get_criticality(CellPortKey(usr)));
++    }
++    short_arc_set_ranks(arcs);
++}
++
++NEXTPNR_NAMESPACE_END
+diff --git a/himbaechel/uarch/xilinx/xilinx.cc b/himbaechel/uarch/xilinx/xilinx.cc
+index 3b5e078..1e100f8 100644
+--- a/himbaechel/uarch/xilinx/xilinx.cc
++++ b/himbaechel/uarch/xilinx/xilinx.cc
+@@ -79,6 +79,12 @@ po::options_description XilinxImpl::getUArchOptions()
+                            "after routing, write every routed net arc with its pips and their delays (ps): "
+                            "'A net driver_cell driver_port sink_cell sink_port total' then one 'P pip intrinsic total' "
+                            "per pip from sink to source; a diagnostic for calibrating the routing delays");
++    specific.add_options()("short-arc", po::value<std::string>(),
++                           "SAME,NEAR[,PINS]: at placement time, the delay of a LUT -> LUT arc between bels at most 2 "
++                           "tiles apart is the fastest path the routing graph has between the two bels (by bel "
++                           "pair, not by tile offset) + SAME ps inside a tile, + NEAR ps between tiles; PINS 1: "
++                           "the pins of the sink LUT dealt to its inputs by criticality; seen by placer1 and -o "
++                           "sa-refine");
+     specific.add_options()("timer-dump", po::value<std::string>(),
+                            "after routing, write the setup view of the timer to this file (report only): cells, cell "
+                            "arcs, route delays, every setup endpoint with its slack and longest path");
+@@ -99,6 +105,11 @@ po::options_description XilinxImpl::getUArchOptions()
+     specific.add_options()("tf4-search", "diagnosis: rcon, the search stays on the chipdb pip delays");
+     specific.add_options()("tf4-timer", "diagnosis: rcon, the router's timer on plain sums");
+     specific.add_options()("tf4-no-exit", "diagnosis: rcon, the search does not see the xMUX exit site routing (as tmr3)");
++    specific.add_options()("lut-perm", po::value<std::string>(),
++                           "1 or key=value:... (win, rounds, ff, far): after placement, per slice without carry / F7 / F8 "
++                           "/ LUT RAM / SRL, permute the LUT letters (each letter's LUTs and flip-flops together) so "
++                           "that critical short LUT input arcs get the fast bel pairs, judged with the bel-pair table "
++                           "of -o short-arc on the sa-refine arc model; 0: off (default)");
+     specific.add_options()("pin-exchange", po::value<std::string>(),
+                            "1: after routing, before the hold fix, exchange the physical pins among the inputs of every "
+                            "LUT with an input near the worst slack so that its critical inputs get the fast pins, judged "
+@@ -1232,6 +1243,7 @@ void XilinxImpl::prePlace()
+     apply_loc_constraints();
+     init_clock_tree();
+     init_timer_fix();
++    init_short_arc();
+     init_hold_model();
+     assign_cell_tags();
+     index_control_sets();
+@@ -1433,6 +1445,7 @@ void XilinxImpl::postPlace()
+     crit_bel_repair();
+     if (ctx->args.options.count("lut6-first"))
+         lut6_first();
++    lut_perm();
+     fixup_placement();
+     ctx->assignArchInfo();
+     o5x_reindex();
+@@ -3069,6 +3082,11 @@ delay_t XilinxImpl::estimateDelay(WireId src, WireId dst) const
+ 
+ delay_t XilinxImpl::predictDelay(BelId src_bel, IdString src_pin, BelId dst_bel, IdString dst_pin) const
+ {
++    if (sarc_on && !timer_fix_nested) {
++        const delay_t s = short_arc_delay(src_bel, src_pin, dst_bel, dst_pin);
++        if (s >= 0)
++            return s;
++    }
+     delay_t d = (timer_fix_mode == 4 && tf3_place && !timer_fix_nested) ? timer_fix3_predict(src_bel, src_pin, dst_bel, dst_pin)
+                                                              : predict_delay_base(src_bel, src_pin, dst_bel, dst_pin);
+     if (o5x_charge && !o5x_nested && o5x_slow_exit(src_bel, dst_bel, dst_pin))
+diff --git a/himbaechel/uarch/xilinx/xilinx.h b/himbaechel/uarch/xilinx/xilinx.h
+index 7fddd33..0d10e75 100644
+--- a/himbaechel/uarch/xilinx/xilinx.h
++++ b/himbaechel/uarch/xilinx/xilinx.h
+@@ -24,6 +24,7 @@
+ #include <mutex>
+ #include <functional>
+ #include <mutex>
++#include <unordered_map>
+ #include "extra_data.h"
+ #include "himbaechel_api.h"
+ #include "log.h"
+@@ -597,6 +598,25 @@ struct XilinxImpl : HimbaechelAPI
+     int timer_fix2_pin_cost(const CellInfo *cell, PipId perm, int phys) const;
+ 
+     void pin_exchange();
++
++    struct SarcEntry
++    {
++        int16_t pin[6];
++    };
++    bool sarc_on = false, sarc_pins = false;
++
++    bool sarc_free_far = false, sarc_ff_src = false;
++    void lut_perm();
++    delay_t sarc_add_same = 0, sarc_add_near = 0;
++    mutable std::unordered_map<uint64_t, SarcEntry> sarc_table;
++    mutable std::mutex sarc_mutex;
++    dict<std::pair<IdString, IdString>, uint8_t> sarc_rank;
++    void init_short_arc();
++    void short_arc_fill(BelId sb, IdString sp) const;
++    bool short_arc_entry(BelId sb, IdString sp, BelId db, SarcEntry &e, bool &same_tile) const;
++    void short_arc_set_ranks(std::vector<std::tuple<IdString, IdString, float>> &arcs);
++    void short_arc_ranks_from_timing();
++    delay_t short_arc_delay(BelId sb, IdString sp, BelId db, IdString dp) const;
+     bool timer_fix_on = false;
+ 
+ 

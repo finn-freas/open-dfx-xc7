@@ -7,6 +7,8 @@ import sys
 from collections import Counter, defaultdict
 from pathlib import Path
 
+from winpath import WIN_WORK
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import edif_lib_fix
 import qor_bench
@@ -20,7 +22,7 @@ CONFIG = {
                            "PRIMITIVE_SUBGROUP", "PRIMITIVE_LEVEL", "IS_PRIMITIVE", "IS_SEQUENTIAL", "IS_LEAF",
                            "IS_BLACKBOX", "IS_FIXED", "IS_BEL_FIXED", "IS_LOC_FIXED", "BEL", "LOC", "PARENT",
                            "LIB_CELL", "DIRECTION", "TYPE", "CLASS", "STATUS", "DONT_TOUCH", "KEEP_HIERARCHY"},
-    "vivado_out": Path("/mnt/c/Users/user/open-dfx-xc7-vivado/build"),
+    "vivado_out": WIN_WORK / "build",
     "vivado_tag": "xroute",
     "dry_run": True,
     "npwait": ROOT / "ofx" / "npwait.sh",

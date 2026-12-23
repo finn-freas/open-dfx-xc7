@@ -423,6 +423,11 @@ endmodule
 """
 
 
+def dfx_dir(d):
+    pr = P.Project(d / "ofx.toml")
+    return pr.build / "dfx" / pr.dfx["variant"]
+
+
 def dfx_build(out, name, rm_sv=False, frontend=None, prep=None):
     d = out / "dfx" / name
     if d.exists():
@@ -430,6 +435,7 @@ def dfx_build(out, name, rm_sv=False, frontend=None, prep=None):
     shutil.copytree(ROOT / "examples" / "dfx_a50", d, ignore=shutil.ignore_patterns("build"))
     if rm_sv:
         (d / "rm" / "rm_core_andn.v").write_text(DFX_RM_SV)
+    o = dfx_dir(d)
     if prep:
         prep(d)
     if frontend:
@@ -437,7 +443,7 @@ def dfx_build(out, name, rm_sv=False, frontend=None, prep=None):
         (d / "ofx.toml").write_text(t)
     r = subprocess.run([sys.executable, str(ROOT / "bin" / "ofx"), "-p", str(d), "dfx", "build", "--run"],
                        capture_output=True, text=True)
-    return d, r, d / "build" / "dfx" / "router"
+    return d, r, o
 
 
 def norm(p, d):
@@ -475,8 +481,8 @@ def t_dfx_forced_builtin_fails(out):
 
 def t_dfx_missing_source_no_fallback(out):
     def prep(d):
+        old = dfx_dir(d)
         (d / "rm" / "rm_core_andn.v").unlink()
-        old = d / "build" / "dfx" / "router"
         old.mkdir(parents=True)
         (old / "rm_xor_synth.json").write_text("{}")
     d, r, o = dfx_build(out, "missing_src", prep=prep)

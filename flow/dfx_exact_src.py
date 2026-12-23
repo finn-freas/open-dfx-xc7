@@ -5,12 +5,14 @@ import shutil
 import sys
 from pathlib import Path
 
+from winpath import WIN_WORK
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import xroute
 
 ROOT = Path(__file__).resolve().parent.parent
 CONFIG = {
-    "win_src": Path("/mnt/c/Users/user/open-dfx-xc7-vivado/designs/dfx_exact"),
+    "win_src": WIN_WORK / "designs/dfx_exact",
     "tmp": ROOT / "build" / "dfx_exact",
 }
 

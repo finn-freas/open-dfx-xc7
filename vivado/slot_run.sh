@@ -3,7 +3,7 @@ set -uo pipefail
 TAG=$1; SCRIPT=$2; SRCREL=$3; shift 3
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 VIVADO_BAT="/mnt/c/AMDDesignTools/2025.2/Vivado/bin/vivado.bat"
-W=/mnt/c/Users/user/open-dfx-xc7-vivado
+W="${OFX_WIN_HOME:-/mnt/c/Users/${HOME##*/}}/open-dfx-xc7-vivado"
 SRC_ROOT=$W/designs/$TAG; OUT_ROOT=$W/build/$TAG
 source "$ROOT/vivado/vivado_slot.sh"
 trap 'exit 143' INT TERM

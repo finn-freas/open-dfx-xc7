@@ -5,7 +5,7 @@ given next to it. Matrix item 14 in `docs/dfx-vs-vivado.md`.
 
 - Reference: Vivado v2025.2 (SW Build 6299465), xc7a35tcsg324-1. One Vivado job at a time.
 - Analysis: flow/bitparse.py, flow/partial.py, flow/partial_compare.py, the new flow/vivado_2rp_compare.py.
-- Vivado outputs are copied from `C:\Users\user\open-dfx-xc7-vivado\build\<design>` to `build/vivado/<design>/`.
+- Vivado outputs are copied from `%USERPROFILE%\open-dfx-xc7-vivado\build\<design>` to `build/vivado/<design>/`.
 
 ## 1. Vivado two-RP reference `designs/dfx_2rp`
 

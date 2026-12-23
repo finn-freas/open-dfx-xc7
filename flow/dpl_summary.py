@@ -5,11 +5,13 @@ import re
 import sys
 from pathlib import Path
 
+from winpath import WIN_WORK
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import dpl_metrics
 
 ROOT = Path(__file__).resolve().parent.parent
-DUMP = Path("/mnt/c/Users/user/open-dfx-xc7-vivado/build/" + os.environ.get("DPL_XTIME", "dpl_xtime2"))
+DUMP = Path(f"{WIN_WORK}/build/" + os.environ.get("DPL_XTIME", "dpl_xtime2"))
 XSRC = ROOT / "build" / "qor" / "dpl" / "xsrc"
 CACHE = ROOT / "build" / "qor" / "dpl" / "metrics"
 

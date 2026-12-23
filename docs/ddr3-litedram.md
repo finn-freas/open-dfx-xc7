@@ -73,7 +73,7 @@ digilent_arty.py lines 106-134: DQ/DQS `IN_TERM=UNTUNED_SPLIT_40`, `SLEW=FAST`);
   and `--freq 100`; it derives the PLL output constraints itself from the 10 ns clk100 constraint (nextpnr.log
   "Derived frequency constraint").
 - Vivado: `vivado/run_ddr3.ps1 -Run` runs the unchanged vivado/build_gap.tcl (synth, opt, place, route, bitstream;
-  default directives) on designs/ddr3/<name>. Outputs C:\Users\user\open-dfx-xc7-vivado\build\ddr3\, copied to
+  default directives) on designs/ddr3/<name>. Outputs %USERPROFILE%\open-dfx-xc7-vivado\build\ddr3\, copied to
   build/ddr3/arty_ddr3/viv_ddr3/ by flow/ddr_compare.py.
 
 | flow | synth | pnr | fasm | bitstream | seconds (synth + pnr + fasm + bit) | log |

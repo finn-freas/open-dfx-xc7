@@ -5,7 +5,7 @@ param(
 )
 $Names = @($Names | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
 $CONFIG = @{
-    WslProject = "\wsl.localhost\Ubuntu\home\user\open-dfx-xc7"
+    WslProject = "\\wsl.localhost\Ubuntu\home\$env:USERNAME\open-dfx-xc7"
     WinWork    = "$HOME\open-dfx-xc7-vivado"
     Vivado     = "C:\AMDDesignTools\2025.2\Vivado\bin\vivado.bat"
 }
@@ -14,7 +14,7 @@ $outRoot = Join-Path $CONFIG.WinWork "build\runtime"
 $tcl = Join-Path $CONFIG.WinWork "vivado\build_runtime.tcl"
 New-Item -ItemType Directory -Force $srcRoot, $outRoot, (Split-Path $tcl) | Out-Null
 Copy-Item -Force "$($CONFIG.WslProject)\vivado\build_runtime.tcl" $tcl
-$fwd = { param($p) $p -replace '\', '/' }
+$fwd = { param($p) $p -replace '\\', '/' }
 foreach ($n in $Names) {
     $s = Join-Path $srcRoot $n
     if (Test-Path $s) { Remove-Item -Recurse -Force $s }

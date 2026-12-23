@@ -1,6 +1,6 @@
 # PROGRESS
 
-## Current status (written 2026-12-20)
+## Current status (written 2026-12-20, build defaults updated 2026-12-23)
 
 Still nothing has run on a real board. Everything below is only checked on my computer: builds, simulations,
 bitstream decoders, and Vivado as the thing I measure against.
@@ -18,7 +18,7 @@ bitstream decoders, and Vivado as the thing I measure against.
   is a dry run until you add `--run`. Everything it does is in `docs/ofx.md`.
 
 -- The installer (`install/install.sh`) builds the whole toolchain from pinned sources into `~/.local/ofx`, no root
-  needed. On top of the pinned tools go my patches: 85 for nextpnr, 11 for yosys (built as plugins) plus 5 for the
+  needed. On top of the pinned tools go my patches: 90 for nextpnr, 11 for yosys (built as plugins) plus 5 for the
   stock DSP pass, 2 for openFPGALoader (`--partial`), and 5 additions to prjxray-db. The lists are in
   `docs/install.md` and `install/patches/`. The version is still 0.1.
 
@@ -101,22 +101,53 @@ bitstream decoders, and Vivado as the thing I measure against.
   product without any warning), and pre-adder input registers are folded in once and keep their fabric init (a shift
   register into the pre-adder could be moved twice and read the wrong bits).
 
--- Seeds: with `seeds = "auto"` (the default), when every seed misses timing the best one (hold closed first, then
-  the fastest) is now installed in `build/impl/` and the build still ends failed, instead of installing nothing.
-  Best of 3 seeds is +2.7 % over the first seed on my timer (17 designs, 195 runs at targets most runs miss).
+-- Seeds: with `seeds = "auto"` (the default) the first seed runs alone, and only when it misses timing two more runs
+  follow and the fastest is kept. Those two aren't plain seeds anymore (switches `reset_fold_member2` and
+  `tdgp_member` in `ofx/defaults.py`, both on):
+  - the folded member: seed 1 again on a netlist where synchronous sets / resets that drive just one flip-flop are
+    folded into the logic in front of it. A second yosys process has to prove the fold first, otherwise it isn't used.
+  - the tdgp member: a seed placed with timing-driven global placement (`--placer-static-tdgp ...:blk=1`, patches 0064
+    and 0089), on the folded netlist when there is one. Best-of-3 with it: +1.74 % on my timer (17 designs, 3 fresh
+    seeds), +0.29 % on the designs I held out. It only runs with the static placer, the routing bundle and the hold
+    fix, so on xc7a35t-1 / xc7a50t-1.
+  - where nothing folds, the tdgp member takes the second run and the third is the plain second seed. Without the tdgp
+    member the third run is the plain second seed too, and where neither applies it's seeds 2 and 3 like before.
+
+  A build that meets timing on seed 1 is the same as without them. `[build] reset_fold = 0` turns the folded member
+  off for a project (`docs/ofx.md`, "The folded member" and "The tdgp placer member").
+
+-- When every one of those runs misses timing, the best one (hold closed first, then the fastest) is now installed in
+  `build/impl/`, instead of installing nothing (how the build then ends is the next point). Best of 3 plain seeds is
+  +2.7 % over the first seed on my timer (17 designs, 195 runs at targets most runs miss).
   `[project] seeds_parallel = true` (opt-in) starts all the seeds at once when there's memory for them; only the wall
   time changes.
+
+-- A build that misses setup timing with hold closed now still writes its bitstream, with a
+  `CRITICAL WARNING: timing not met` line and exit status 3 (`[build] bitstream_on_miss = false` goes back to no
+  bitstream and exit 1). A build with hold violations left, or one that crashed, gets no bitstream.
+
+-- A design with no clock constraint (no `[clocks]` entry and no `create_clock`) is built for speed: a nominal
+  500 MHz target, all three runs (the same members as above) from the start, the fastest kept, exit 0 when hold is
+  closed, and the achieved Fmax per clock in the report. Before, it was timed at 100 MHz and a design below that failed. The 500 MHz target is no faster than
+  the 100 MHz one (+0.6 % on 6 designs x 2 seeds, my timer, which is noise); the gain is from the three runs, and
+  it costs three place and route runs.
+
+-- Two more things go along with the hold fix now: `-o hold-reuse` (patch 0086), which reuses detours when a hold pass
+  runs again (24-27 % less hold-fix time where passes run again, same result), and `--router2-opt timeAll=1` (patch
+  0088), so the router already sees the LUT-RAM / SRL and block RAM endpoints that only the final report timed before.
+  That one is a correctness fix, not a speedup: bgm went from 43.07 to 49.92 MHz, bram lost 1.2 %.
 
 -- XDC (patch 0085): `create_generated_clock` on a register whose net yosys renamed (a divider that clocks other
   cells, an `output reg`) now finds it by its Vivado name, and every XDC line that matches nothing gets a warning,
   which `ofx build`, `ofx report` and `ofx timing` print.
 
--- Opt-in nextpnr options still without an `ofx` key: `-o timer-fix=rc` only reports the computed timing, and
-  `-o hold-casc-entry` (patch 0081) for hold buffers whose pin can only be reached through a block RAM address
-  cascade.
+-- Opt-in nextpnr options still without an `ofx` key: `-o timer-fix=rc` only reports the computed timing,
+  `-o hold-casc-entry` (patch 0081) is for hold buffers whose pin can only be reached through a block RAM address
+  cascade, and `-o lut-perm` (patch 0087) reorders the LUTs of a slice (+3 to +6 % on epfl_mult, about zero on aes,
+  sha256 and vtr_sha).
 
--- More opt-in options with their numbers (timing-driven global placement, `keep_best`, `reset_fold`, ...) are in
-  `docs/ofx.md` too, including some I don't recommend.
+-- More opt-in options with their numbers (timing-driven global placement for every run, `keep_best`, `reset_fold = N`
+  to fold the first netlist too, ...) are in `docs/ofx.md`, including some I don't recommend.
 
 -- How far from Vivado: on the Artix-7 QoR scoreboard (`docs/qor-scoreboard.md`, run on 2026-11-24) my default build
   (before the routing bundle and `synth_select`) gets 0.81 of Vivado's Fmax as a geometric mean, timed by Vivado on
@@ -153,8 +184,17 @@ bitstream decoders, and Vivado as the thing I measure against.
   the example projects (build, timing, drc, power, equiv, debug capture in simulation, DFX build and verify), and
   then the smoke tests, the DFX rebuilds and the `.frames` identity checks.
 
--- Upstream: I haven't sent any of my patches upstream yet. They're drafts in `docs/drafts/`, listed in
-  `docs/drafts/README.md`.
+-- Upstream: fixes I found while working on this, sent as pull requests against current Yosys and nextpnr
+  (states as of 2026-12-20):
+  - Yosys #6683 (merged): `xilinx_dsp` no longer puts an add or subtract that wraps into the DSP48E1 pre-adder.
+  - Yosys #6697 (open): `xilinx_dsp` no longer takes the pre-adder when its register also drives other logic.
+  - nextpnr #2007 (merged): the static placer sets up its FFT tables before the parallel density solve (a data race).
+  - nextpnr #2021 (merged): the static placer gives an error for a cell it can't place (issue #2005) instead of an
+    assert.
+  - nextpnr #2022 and #2023 (open): the static placer no longer loops forever in strict legalisation, and xilinx DSP
+    cascades can step over the HCLK and BRKH rows (issue #2006).
+  The larger patches (the series in `install/patches/` and the drafts in `docs/drafts/`, listed in
+  `docs/drafts/README.md`) are not upstream.
 
 ## Status on 2026-11-05
 - Everything is offline; nothing has run on hardware (as of 2026-11-05).
@@ -179,7 +219,7 @@ bitstream decoders, and Vivado as the thing I measure against.
   - whether the pad frame is committed;
   - the meaning of the RAR mask and pass-1 minors 24/25;
   - board current during reconfiguration.
-- **Upstream:** every patch is a local draft in docs/drafts/. Nothing has been posted.
+- **Upstream:** six small fixes are posted (three merged, see the status section above); the patch series and the drafts in docs/drafts/ are still local.
 
 ## Done
 - Phase 0 prior-art gate. Full findings with evidence: `docs/phase0-prior-art.md`.

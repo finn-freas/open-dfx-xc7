@@ -12,7 +12,7 @@ The names are proposals; prjxray-db a8b09269 has no feature on any of these bits
 
 ## Method
 - Vivado v2025.2, xc7a35tcsg324-1, non-project flow `vivado/build_gap.tcl` (batch `prim`, `vivado/run_gap.ps1 -Tag prim`).
-  Designs from `flow/prim_designs.py` (new) and `flow/gap_designs.py`. Outputs `C:\Users\user\open-dfx-xc7-vivado\build\prim\<d>\`,
+  Designs from `flow/prim_designs.py` (new) and `flow/gap_designs.py`. Outputs `%USERPROFILE%\open-dfx-xc7-vivado\build\prim\<d>\`,
   copied to `build/gap/<d>/viv/`.
 - Decode: `flow/bit2fasm.py --verbose` with the stock database; unknown bits mapped to tile and tile-relative
   segbit by `flow/gap_report.py` (`unknown_bits`). Decode with the draft database: `flow/prim_eval.py`

@@ -54,8 +54,10 @@ been on real hardware either. Everything `ofx` can do is in `docs/ofx.md`.
 `docs/ofx.md` has the numbers and which timer they're from): DSP pipelining and a depth-aware LUT mapping in yosys
 (where another mapping looks faster it places and routes both and keeps the faster one), the static placer with
 timing I fitted against Vivado, a few critical-path passes, a routing bundle that routes on computed timing, a hold
-fix, and a second and third seed when the first one misses timing. Most of that only applies on the xc7a35t / xc7a50t
-die for now, and with all of it off you get the plain flow.
+fix, and up to two more runs when the first one misses timing: usually one on a netlist with some resets folded into
+the logic and one with timing-driven placement, or a plain second or third seed where one of those doesn't apply. The
+fastest run is kept. Most of that only applies on the xc7a35t / xc7a50t die for now, and with all of it off you get the
+plain flow.
 
 The install gets a bunch of stuff: nextpnr (openXC7, with my patches on top), the Project X-Ray tools and
 database, the chipdbs, byteman, openFPGALoader with `--partial`, and a pinned yosys (oss-cad-suite) with my
@@ -74,8 +76,9 @@ Here's what's in the repo:
 
 -- `docs/phase*.md`: the details, one file per phase
 
--- `docs/drafts/`: my patches for nextpnr, openFPGALoader, prjxray-db and yosys. I haven't sent any of them
-  upstream yet. `docs/drafts/README.md` lists them
+-- `docs/drafts/`: my patches for nextpnr, openFPGALoader, prjxray-db and yosys. `docs/drafts/README.md` lists
+  them. A few fixes have gone upstream as their own pull requests (as of 2026-12-20): Yosys #6683 and nextpnr #2007
+  and #2021 are merged, Yosys #6697 and nextpnr #2022 and #2023 are open
 
 -- `flow/`: the actual tools. `build_pr_native.py` is the normal flow (it needs the patched nextpnr), `build_pr.py`
   works with stock nextpnr, `partial.py` writes the partials, and `full_check.sh` / `full_check_native.sh` run all

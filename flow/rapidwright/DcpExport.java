@@ -11,12 +11,6 @@ import java.nio.file.Files;
 import java.nio.file.Paths;
 import java.util.Map;
 
-// Dumps the exact physical implementation of a DCP: every placed cell
-// (site, BEL, site type, physical->logical pin map), every net's PIPs
-// (tile/wire0/wire1, '<' marks a reversed bidirectional PIP), its site pins,
-// and every used site PIP with the net on it.
-//
-// usage: DcpExport <in.dcp> <outdir>
 public class DcpExport {
     public static void main(String[] args) throws Exception {
         Design d = args.length > 2 ? Design.readCheckpoint(args[0], args[2]) : Design.readCheckpoint(args[0]);

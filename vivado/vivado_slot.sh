@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 _VIV_LB=${VIV_LOCK_BASE:-vivado.lock}
-_viv_mkdir() { (cd /mnt/c && MSYS_NO_PATHCONV=1 cmd.exe /c "mkdir C:\\Users\\user\\${1}" >/dev/null 2>&1); }
+_VIV_WH=${OFX_WIN_HOME:-/mnt/c/Users/${HOME##*/}}
+_VIV_WHW=${_VIV_WH#/mnt/}; _VIV_WHW=${_VIV_WHW%%/*}:/${_VIV_WHW#*/}; _VIV_WHW=${_VIV_WHW^}; _VIV_WHW=${_VIV_WHW//\//\\}
+_viv_mkdir() { (cd /mnt/c && MSYS_NO_PATHCONV=1 cmd.exe /c "mkdir $_VIV_WHW\\${1}" >/dev/null 2>&1); }
 _viv_rmdir() {
-  (cd /mnt/c && MSYS_NO_PATHCONV=1 timeout "${VIV_RMDIR_TIMEOUT:-60}" cmd.exe /c "rmdir C:\\Users\\user\\${1}" >/dev/null 2>&1)
-  [ ! -d "/mnt/c/Users/user/$1" ]
+  (cd /mnt/c && MSYS_NO_PATHCONV=1 timeout "${VIV_RMDIR_TIMEOUT:-60}" cmd.exe /c "rmdir $_VIV_WHW\\${1}" >/dev/null 2>&1)
+  [ ! -d "$_VIV_WH/$1" ]
 }
 win_avail_mb() { (cd /mnt/c && timeout 30 powershell.exe -NoProfile -Command "[int](Get-Counter '\Memory\Available MBytes').CounterSamples.CookedValue" 2>/dev/null | tr -d '\r'); }
 viv_win_state() {
@@ -20,8 +22,8 @@ viv_win_state() {
   r=$(cd /mnt/c && timeout "${VIV_QTIMEOUT:-30}" powershell.exe -NoProfile -Command "$f" 2>/dev/null | tr -d '\r' | tail -1)
   case "$r" in TOOL*|SHELL*|NONE) echo "$r" ;; *) echo FAIL ;; esac
 }
-_VIV_TDIR=${VIV_TICKET_DIR:-/home/user/open-dfx-xc7/build/vivwd/tickets}
-_VIV_ODIR=${VIV_OWNER_DIR:-/home/user/open-dfx-xc7/build/vivwd/owners}
+_VIV_TDIR=${VIV_TICKET_DIR:-$HOME/open-dfx-xc7/build/vivwd/tickets}
+_VIV_ODIR=${VIV_OWNER_DIR:-$HOME/open-dfx-xc7/build/vivwd/owners}
 _viv_rank() {
   local f pid r=0 now; now=$(date +%s)
   for f in $(ls "$_VIV_TDIR" 2>/dev/null | sort); do
@@ -82,7 +84,7 @@ _viv_free_held() {
   _viv_rmdir "$VIV_HELD" && rm -f "$o" 2>/dev/null
 }
 vivado_lock_status() {
-  local l=$1 d=/mnt/c/Users/user/$1 o=$_VIV_ODIR/$1 pid t age ev keys
+  local l=$1 d=$_VIV_WH/$1 o=$_VIV_ODIR/$1 pid t age ev keys
   [ -d "$d" ] || { echo "FREE $l"; return; }
   age=$(( $(date +%s) - $(stat -c %Y "$d") ))
   if [ ! -f "$o" ]; then echo "UNKNOWN $l age ${age}s: no owner record"; return; fi
@@ -104,7 +106,7 @@ vivado_reclaim_stale() {
     flock -w 600 9 || { echo "reclaim: mutex busy, nothing done"; exit 1; }
     local l s o d m1 h1
     for l in $(_viv_slots); do
-      o=$_VIV_ODIR/$l; d=/mnt/c/Users/user/$l
+      o=$_VIV_ODIR/$l; d=$_VIV_WH/$l
       m1=$(stat -c %Y "$d" 2>/dev/null); h1=$(md5sum "$o" 2>/dev/null | cut -c1-32)
       s=$(vivado_lock_status "$l"); case "$s" in STALE*) ;; *) continue ;; esac
       sleep "${VIV_RECLAIM_HOLD:-0}"

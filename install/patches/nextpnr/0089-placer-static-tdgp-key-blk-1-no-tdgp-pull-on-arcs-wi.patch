@@ -1,0 +1,199 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Finn Freas <215077526+finn-freas@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 03:10:16 -0600
+Subject: [PATCH] placer static: tdgp key blk=1, no tdgp pull on arcs with a
+ movable DSP / block RAM end until the block step
+
+With --placer-static-tdgp ...:blk=1 the timing-driven arcs of the global
+placer whose driver or sink is a movable DSP48E1 / RAMB18E1 / RAMB36E1
+(a placer cell of a group >= logic_groups, not fixed) add no gradient and
+no preconditioner weight until the DSP / BRAM legalisation step has run;
+after it they are pulled as before. One log line counts the arcs held
+out. Every run with DSP / BRAM cells also logs one report-only line at
+the block step (movable block cells, their displacement, the mean length
+of block-logic arcs on nets of up to 16 users before and after the step,
+HPWL change); it reads positions only. Without blk=1 the placement is
+unchanged.
+---
+ common/place/placer_static.cc | 96 ++++++++++++++++++++++++++++++++++-
+ common/place/placer_static.h  |  3 ++
+ 2 files changed, 98 insertions(+), 1 deletion(-)
+
+diff --git a/common/place/placer_static.cc b/common/place/placer_static.cc
+index dc89a02..3f9cb83 100644
+--- a/common/place/placer_static.cc
++++ b/common/place/placer_static.cc
+@@ -1167,6 +1167,8 @@ class StaticPlacer
+             for (auto &a : td_arcs) {
+                 if (a.s < 1e-3f)
+                     continue;
++                if (a.blk && !td_blk_seated)
++                    continue;
+                 float w = ramp * std::min(cfg.tdgp_cap, cfg.tdgp_w * a.s);
+                 RealPair pd = cell_loc(a.drv, ref), ps = cell_loc(a.usr, ref);
+                 float gx = w * td_ax * std::tanh(wl_coeff.x * (pd.x - ps.x));
+@@ -1492,10 +1494,49 @@ class StaticPlacer
+         CellInfo *drv, *usr;
+         CellPortKey key;
+         float s;
++        bool blk;
+     };
+     std::vector<TdArc> td_arcs;
+     std::vector<float> td_wsum;
+     bool td_built = false, td_active = false;
++
++    bool td_blk_seated = false;
++    bool movable_block(const CellInfo *ci) const
++    {
++        if (ci->udata == -1)
++            return false;
++        auto &mc = mcells.at(ci->udata);
++        return mc.group >= cfg.logic_groups && !mc.is_fixed;
++    }
++
++
++    std::pair<double, int> block_arc_length()
++    {
++        double sum = 0;
++        int n = 0;
++        auto is_blk = [&](const CellInfo *ci) {
++            return ci->udata != -1 && mcells.at(ci->udata).group >= cfg.logic_groups;
++        };
++        auto is_logic = [&](const CellInfo *ci) {
++            return ci->udata != -1 && mcells.at(ci->udata).group < cfg.logic_groups;
++        };
++        for (auto &net : nets) {
++            NetInfo *ni = net.ni;
++            if (ni->driver.cell == nullptr || int(ni->users.entries()) > 16)
++                continue;
++            CellInfo *d = ni->driver.cell;
++            for (auto usr : ni->users) {
++                if (usr.cell == d)
++                    continue;
++                if (!((is_blk(d) && is_logic(usr.cell)) || (is_logic(d) && is_blk(usr.cell))))
++                    continue;
++                RealPair a = cell_loc(d, false), b = cell_loc(usr.cell, false);
++                sum += std::abs(a.x - b.x) + std::abs(a.y - b.y);
++                n++;
++            }
++        }
++        return {n > 0 ? sum / n : 0.0, n};
++    }
+     int td_updates = 0, td_active_updates = 0;
+     float td_ax = 1.0f, td_ay = 1.0f, td_mref = 1.0f;
+ 
+@@ -1524,11 +1565,28 @@ class StaticPlacer
+                     continue;
+                 if (usr.cell->udata == ni->driver.cell->udata)
+                     continue;
+-                td_arcs.push_back({ni->driver.cell, usr.cell, CellPortKey(usr), 0.0f});
++                bool blk = cfg.tdgp_blk && (movable_block(ni->driver.cell) || movable_block(usr.cell));
++                td_arcs.push_back({ni->driver.cell, usr.cell, CellPortKey(usr), 0.0f, blk});
+             }
+         }
+         log_info("tdgp: %d arcs, delay slopes x %.1f y %.1f ps per unit, lambda %.4f per ps.\n", int(td_arcs.size()),
+                  mx, my, cfg.tdgp_w / td_mref);
++        if (cfg.tdgp_blk) {
++            int nb = 0, nbb = 0;
++            for (auto &a : td_arcs)
++                if (a.blk) {
++                    nb++;
++                    if (movable_block(a.drv) && movable_block(a.usr))
++                        nbb++;
++                }
++            if (td_blk_seated)
++                log_info("tdgp blk: %d arcs touch a movable DSP / block RAM, built after the block step: all pulled\n",
++                         nb);
++            else
++                log_info("tdgp blk: %d of %d arcs touch a movable DSP / block RAM (%d block to block); no pull on "
++                         "them until the block step\n",
++                         nb, int(td_arcs.size()), nbb);
++        }
+     }
+ 
+     void td_update()
+@@ -1735,6 +1793,22 @@ class StaticPlacer
+                     td_prio.at(a.usr->udata) += a.s;
+             }
+         }
++
++
++        std::vector<int> snap_blocks;
++        std::vector<RealPair> snap_pos;
++        double snap_l0 = 0;
++        int snap_n0 = 0;
++        if (dsp_bram) {
++            for (int i = 0; i < int(ccells.size()); i++) {
++                auto &mc = mcells.at(i);
++                if (mc.group >= cfg.logic_groups && !mc.is_fixed) {
++                    snap_blocks.push_back(i);
++                    snap_pos.push_back(mc.pos);
++                }
++            }
++            std::tie(snap_l0, snap_n0) = block_arc_length();
++        }
+         if (dsp_bram)
+             assign_legalise();
+ 
+@@ -1803,6 +1877,21 @@ class StaticPlacer
+         update_nets(true);
+         float post_hpwl = system_hpwl();
+         log_info("HPWL after legalise: %f (delta: %f)\n", post_hpwl, post_hpwl - pre_hpwl);
++        if (dsp_bram) {
++            double dsum = 0, dmax = 0;
++            for (int k = 0; k < int(snap_blocks.size()); k++) {
++                auto &mc = mcells.at(snap_blocks.at(k));
++                double d = std::abs(mc.pos.x - snap_pos.at(k).x) + std::abs(mc.pos.y - snap_pos.at(k).y);
++                dsum += d;
++                dmax = std::max(dmax, d);
++            }
++            auto l1 = block_arc_length();
++            log_info("block step: %d movable DSP / BRAM cells, displacement mean %.2f max %.2f; block arcs %d mean "
++                     "length %.2f -> %.2f; HPWL %.0f -> %.0f (%+.1f%%) at iteration %d\n",
++                     int(snap_blocks.size()), snap_blocks.empty() ? 0.0 : dsum / snap_blocks.size(), dmax, snap_n0,
++                     snap_l0, l1.first, pre_hpwl, post_hpwl, pre_hpwl > 0 ? 100.0 * (post_hpwl / pre_hpwl - 1) : 0.0,
++                     iter);
++        }
+         if (ctx->verbose) {
+             std::vector<float> disp_by_group(cfg.cell_groups.size());
+             for (int i = 0; i < int(ccells.size()); i++) {
+@@ -2230,6 +2319,7 @@ class StaticPlacer
+                     if (ip_overlap < 0.15 && logic_overlap < cfg.ip_legalise_logic_overlap) {
+                         legalise_step(true);
+                         legalised_ip = true;
++                        td_blk_seated = true;
+                         for (int i = cfg.logic_groups; i < int(groups.size()); i++)
+                             groups.at(i).enabled = false;
+                     }
+@@ -2321,6 +2411,8 @@ PlacerStaticCfg::PlacerStaticCfg(Context *ctx)
+                     tdgp_pre = v != 0;
+                 else if (k == "lord")
+                     tdgp_lord = v != 0;
++                else if (k == "blk")
++                    tdgp_blk = v != 0;
+                 else
+                     log_error("--placer-static-tdgp: unknown key '%s'\n", k.c_str());
+             }
+@@ -2330,6 +2422,8 @@ PlacerStaticCfg::PlacerStaticCfg(Context *ctx)
+                      "lord %d\n",
+                      tdgp_w, tdgp_te, tdgp_tau, tdgp_mom, tdgp_cap, tdgp_start, tdgp_every, tdgp_ramp,
+                      int(tdgp_netw), int(tdgp_pre), int(tdgp_lord));
++            if (tdgp_blk)
++                log_info("tdgp: blk 1 (no pull on arcs with a movable DSP / block RAM end until the block step)\n");
+         }
+     }
+     crit_quantile = ctx->setting_or<float>("placerStatic/critQuantile", 0.0f);
+diff --git a/common/place/placer_static.h b/common/place/placer_static.h
+index ea19b5c..5fb5d3a 100644
+--- a/common/place/placer_static.h
++++ b/common/place/placer_static.h
+@@ -89,6 +89,9 @@ struct PlacerStaticCfg
+     float tdgp_te = 500.0f, tdgp_tau = 200.0f, tdgp_mom = 0.5f, tdgp_cap = 64.0f, tdgp_start = 10.0f;
+     int tdgp_every = 0, tdgp_ramp = 0;
+     bool tdgp_netw = true, tdgp_pre = true, tdgp_lord = false;
++
++
++    bool tdgp_blk = false;
+ 
+ 
+     float crit_quantile = 0;

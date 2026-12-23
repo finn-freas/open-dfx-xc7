@@ -6,12 +6,14 @@ import sys
 import time
 from pathlib import Path
 
+from winpath import WIN_WORK
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import gap_build
 from qor_area import nextpnr_area, vivado_util
 
 ROOT = gap_build.ROOT
-VIV = Path("/mnt/c/Users/user/open-dfx-xc7-vivado/build")
+VIV = WIN_WORK / "build"
 NPR = "build/nextpnr-build/qorarea/nextpnr-himbaechel"
 YS = "build/yosys-build/yosys-area/yosys"
 YS_SYNX = "build/yosys-build/yosys-synx/yosys"

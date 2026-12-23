@@ -5,10 +5,12 @@ import subprocess
 import sys
 from pathlib import Path
 
+from winpath import WIN_WORK
+
 CONFIG = {
     "root": Path(__file__).resolve().parent.parent,
     "open": "build/xdc",
-    "vivado": Path("/mnt/c/Users/user/open-dfx-xc7-vivado/build/xdc"),
+    "vivado": WIN_WORK / "build/xdc",
     "variants": ("base", "xdc", "xdc2"),
     "io_feature": re.compile(r"^[LR]IOB33\S*\.IOB_Y\d\.\S+|^[LR]IOI3\S*\.(?:OLOGIC|ILOGIC)_Y\d\.\S*(?:FF|OQUSED|ZINV_D|IFF)\S*"),
     "wns": re.compile(r"^\s*(-?[\d.]+)\s+(-?[\d.]+)\s+(\d+)\s+(\d+)\s+(-?[\d.]+)\s+(-?[\d.]+)\s+(\d+)\s+(\d+)"),

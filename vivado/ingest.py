@@ -3,8 +3,11 @@ import shutil
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "flow"))
+from winpath import WIN_WORK
+
 CONFIG = {
-    "win_work": Path("/mnt/c/Users/user/open-dfx-xc7-vivado/build"),
+    "win_work": WIN_WORK / "build",
     "dest": Path(__file__).resolve().parent.parent / "build" / "vivado",
     "keep": ("*.bit", "*.ll", "*.rpt", "vivado.log", "version.txt"),
 }

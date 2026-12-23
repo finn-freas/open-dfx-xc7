@@ -9,7 +9,7 @@ Date: 2026-11-06. No hardware was used. Every number below comes from a run whos
   - `base` is `build/nextpnr-build/router` (router-region stack e62fafd1; its XDC reader is upstream ce3f7c18 plus pblocks).
   - `xdc` is the same stack plus `docs/drafts/nextpnr-xdc-timing.patch`.
   - Logs: `build/xdc/<name>/<variant>/{yosys,nextpnr}.log` and `status.json`. Parsed summary: `build/xdc/summary.json` (`summary_base.json` holds the base run).
-- **Vivado:** `vivado/run_xdc.ps1 -Run` runs `vivado/build_xdc.tcl` (synth, opt, place, route, bitstream). Outputs are in `C:\Users\user\open-dfx-xc7-vivado\build\xdc\<name>\`:
+- **Vivado:** `vivado/run_xdc.ps1 -Run` runs `vivado/build_xdc.tcl` (synth, opt, place, route, bitstream). Outputs are in `%USERPROFILE%\open-dfx-xc7-vivado\build\xdc\<name>\`:
   - `timing.rpt`, `clock_interaction.rpt`, `exceptions.rpt`, `check_timing.rpt`, `io.rpt`;
   - `pairs.txt`: the worst setup path per clock pair, with Vivado's EXCEPTION, REQUIREMENT and DATAPATH_DELAY;
   - `synth_cells.txt`, `placed_cells.txt`, and the `.bit` file.
@@ -24,7 +24,7 @@ Legend:
 ## Coverage table
 
 Abbreviations:
-- **V** = Vivado's result. Its directory is `C:\Users\user\open-dfx-xc7-vivado\build\xdc\<design>\`; x_syn_cont and x_loc2 are in `...\build\xdc2\`.
+- **V** = Vivado's result. Its directory is `%USERPROFILE%\open-dfx-xc7-vivado\build\xdc\<design>\`; x_syn_cont and x_loc2 are in `...\build\xdc2\`.
 - **base / xdc** = nextpnr's log, `build/xdc/<design>/{base,xdc}/nextpnr.log`.
 - **Frames** = configuration frames that differ between the base and xdc bitstreams of the same design (`bitparse`).
 
@@ -233,7 +233,7 @@ The jitter model (sqrt(TSJ² + TIJ²)/2) is applied only when the XDC has set_in
 - lets place_design add only the cells nextpnr's netlist does not have;
 - routes with Vivado's router.
 
-**Outputs:** `C:\Users\user\open-dfx-xc7-vivado\build\xdc_xtime\<d>_xdc3\`, holding `pairs.txt`, `in_setup*.rpt`, `in_hold*.rpt`, `out_setup*.rpt` and `place_missed.txt`. `flow/xdc_xtime.py --collect` compares them with nextpnr's results.
+**Outputs:** `%USERPROFILE%\open-dfx-xc7-vivado\build\xdc_xtime\<d>_xdc3\`, holding `pairs.txt`, `in_setup*.rpt`, `in_hold*.rpt`, `out_setup*.rpt` and `place_missed.txt`. `flow/xdc_xtime.py --collect` compares them with nextpnr's results.
 
 **What is ours and what is Vivado's:**
 - Every flip-flop, LUT and CARRY4 of the netlist got our site and BEL.
@@ -412,7 +412,7 @@ asserts, all pass; `--io-bin build/xdc5/bin/nextpnr-io` (release + the `-o io-ti
 x_ddr_in / x_fwdclk, all pass. `--base <binary>` prints the before-state of a binary without the patch.
 
 **Vivado references** (V, Vivado 2025.2, one invocation: `bash flow/xdc5_tools/vivado_ref.sh`, script
-`vivado/build_xdc5.tcl`; results `C:\Users\user\open-dfx-xc7-vivado\build\xdc5ref\<design>\`: `paths.txt` with one
+`vivado/build_xdc5.tcl`; results `%USERPROFILE%\open-dfx-xc7-vivado\build\xdc5ref\<design>\`: `paths.txt` with one
 line per path (clocks, clock edges, requirement, exception), `clocks.rpt`, `clock_pins.txt`, `exceptions.rpt`,
 `methodology.rpt`, `in_/out_ setup/hold.rpt`; summary `python3 flow/xdc5_tools/vivado_summary.py`). Requirement and
 edge pair are compared; slack is not (different placements, and Vivado packs the port registers into the I/O logic).
@@ -616,8 +616,7 @@ nextpnr does since xdc5c.
 
 ## xdc5c: multicycle hold, one setup-side and one hold-side exception per point (2026-12-03)
 
-Two corrections made after reference measurements (the numbers are in `build/xdcref/RESULT.txt` and
-`build/xdcref/ref/<design>/res.txt`; no reference run was made for this change).
+Two corrections made after reference measurements (no reference run was made for this change).
 
 ### 1. Multicycle hold
 

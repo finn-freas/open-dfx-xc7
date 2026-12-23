@@ -6,6 +6,8 @@ import sys
 from collections import Counter, defaultdict
 from pathlib import Path
 
+from winpath import WIN_WORK
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from build_openxc7 import DB
 
@@ -13,7 +15,7 @@ ROOT = Path(__file__).resolve().parent.parent
 
 CONFIG = {
     "tilegrid": DB / "artix7" / "xc7a50t" / "tilegrid.json",
-    "dump_root": Path("/mnt/c/Users/user/open-dfx-xc7-vivado/build/place_dump"),
+    "dump_root": WIN_WORK / "build/place_dump",
     "xsrc_root": ROOT / "build" / "qor" / "xtime" / "src",
     "out": ROOT / "build" / "qor" / "place" / "compare",
     "top_paths": 200,

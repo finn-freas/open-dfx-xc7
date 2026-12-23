@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 cd ~/open-dfx-xc7
 WORKERS=${1:-2}
-OUT=/mnt/c/Users/user/open-dfx-xc7-vivado/build/dpl_xtime
+OUT="${OFX_WIN_HOME:-/mnt/c/Users/${HOME##*/}}/open-dfx-xc7-vivado/build/dpl_xtime"
 Q=build/qor/dpl/queue
 log=build/qor/dpl_queue.log
 mkdir -p $Q

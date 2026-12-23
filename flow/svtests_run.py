@@ -10,6 +10,8 @@ import tempfile
 import time
 from pathlib import Path
 
+from winpath import WIN_WORK, win_path
+
 ROOT = Path(__file__).resolve().parent.parent
 CONFIG = {
     "svtests": ROOT / "upstream" / "chipsalliance_sv-tests",
@@ -17,8 +19,8 @@ CONFIG = {
     "out": Path(os.environ.get("SVT_OUT") or ROOT / "build" / "svtests"),
     "slang_plugin": os.environ.get("SVT_SLANG") or "slang",
     "jobs": 6,
-    "win_root": "C:/Users/user/open-dfx-xc7-vivado/svtests",
-    "win_mnt": Path("/mnt/c/Users/user/open-dfx-xc7-vivado/svtests"),
+    "win_root": win_path(WIN_WORK / "svtests"),
+    "win_mnt": WIN_WORK / "svtests",
     "part": "xc7a35tcsg324-1",
 }
 PARAMS = ["name", "tags", "description", "files", "incdirs", "top_module", "timeout", "type", "should_fail",

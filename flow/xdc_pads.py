@@ -12,8 +12,10 @@ import re
 from collections import defaultdict
 from pathlib import Path
 
+from winpath import WIN_WORK
+
 CONFIG = {
-    "vivado": Path("/mnt/c/Users/user/open-dfx-xc7-vivado/build/xdc4"),
+    "vivado": WIN_WORK / "build/xdc4",
     "designs": ["x_pad_a", "x_pad_b"],
     "line": re.compile(r"port (\S+) cell (\S+) ref (\S+) site (\S*) iostd (\S*) drive (\S*) slew (\S*) from (\S+) to (\S+) (.*)"),
 }

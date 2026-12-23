@@ -5,6 +5,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+from winpath import WIN_WORK
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import edif_lib_fix
 import qor_bench
@@ -14,7 +16,7 @@ ROOT = qor_bench.ROOT
 
 CONFIG = {
     "out": ROOT / "build" / "qor" / "xtime",
-    "vivado_out": Path("/mnt/c/Users/user/open-dfx-xc7-vivado/build"),
+    "vivado_out": WIN_WORK / "build",
     "vivado_tag": "qor_xtime",
     "dry_run": True,
     "skip_types": {"PAD", "IOB33_INBUF_EN", "IOB33_OUTBUF", "IOB33M_INBUF_EN", "IOB33M_OUTBUF", "IOB33S_INBUF_EN",

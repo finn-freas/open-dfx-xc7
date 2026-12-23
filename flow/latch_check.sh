@@ -3,7 +3,8 @@ set -u
 R="$(cd "$(dirname "$0")/.." && pwd)"
 NEXTPNR="${NEXTPNR:?nextpnr-himbaechel with LDCE/LDPE support}"
 OUT="${OUT:-$R/build/latch_check}"
-VIV="${VIV:-/mnt/c/Users/user/open-dfx-xc7-vivado/build/gap}"
+WIN_HOME="${OFX_WIN_HOME:-/mnt/c/Users/${HOME##*/}}"
+VIV="${VIV:-$WIN_HOME/open-dfx-xc7-vivado/build/gap}"
 T="$R/toolchain/openxc7"
 export OFX_NEXTPNR_BIN="$NEXTPNR" OFX_MAX_NEXTPNR="${OFX_MAX_NEXTPNR:-1}"
 FEAT='\.(LATCH|CLKINV|NOCLKINV|FFSYNC|[A-D]FF\.ZRST|[A-D]FF\.ZINI|SRUSEDMUX|CEUSEDMUX)$'

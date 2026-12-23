@@ -8,6 +8,8 @@ import sys
 import time
 from pathlib import Path
 
+from winpath import WIN_WORK
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from build_openxc7 import CONFIG as OXC7_CONFIG, DB, OXC7, tool
 
@@ -37,7 +39,7 @@ CONFIG = {
     "family": OXC7_CONFIG["family"],
     "out": ROOT / "build" / "qor",
     "doc": ROOT / "docs" / "qor-vivado.md",
-    "vivado_out": Path("/mnt/c/Users/user/open-dfx-xc7-vivado/build"),
+    "vivado_out": WIN_WORK / "build",
     "vivado_tag": "qor",
     "dry_run": True,
     "timeout_s": 3600,

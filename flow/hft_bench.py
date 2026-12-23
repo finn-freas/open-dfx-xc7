@@ -3,6 +3,8 @@ import shutil
 import sys
 from pathlib import Path
 
+from winpath import WIN_WORK
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import place_bench as pb
 import exact_mode
@@ -22,7 +24,7 @@ CONFIG = {
         "cb2_crc_t": "set_max_delay 1.500 -from [get_cells {*u_core/crc_reg[*]}]\n",
         "cb2_crc_l": "set_max_delay 20.000 -from [get_cells {*u_core/crc_reg[*]}]\n",
     },
-    "win": Path("/mnt/c/Users/user/open-dfx-xc7-vivado"),
+    "win": WIN_WORK,
 }
 
 

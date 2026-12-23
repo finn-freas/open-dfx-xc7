@@ -22,6 +22,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+from winpath import WIN_WORK
+
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from ofx import ip_bram, ip_clk, ip_fifo
@@ -36,8 +38,8 @@ CONFIG = {
     "glbl": VIV / "verilog" / "src" / "glbl.v",
     "fifo_model": VIV / "ip" / "xilinx" / "fifo_generator_v13_2" / "simulation" / "fifo_generator_vlog_beh.v",
     "fifo_rfs": VIV / "ip" / "xilinx" / "fifo_generator_v13_2" / "hdl" / "fifo_generator_v13_2_rfs.v",
-    "vivado_clk": Path("/mnt/c/Users/user/open-dfx-xc7-vivado/ip/clk/out"),
-    "vivado_fb": [Path("/mnt/c/Users/user/open-dfx-xc7-vivado/ip") / d / "out" for d in ("ff", "fb1", "fb2", "fb")],
+    "vivado_clk": WIN_WORK / "ip/clk/out",
+    "vivado_fb": [WIN_WORK / "ip" / d / "out" for d in ("ff", "fb1", "fb2", "fb")],
     "clk_requests": ROOT / "designs" / "ip" / "clk_requests.txt",
     "bram_configs": ROOT / "designs" / "ip" / "bram_configs.txt",
     "fifo_configs": ROOT / "designs" / "ip" / "fifo_configs.txt",

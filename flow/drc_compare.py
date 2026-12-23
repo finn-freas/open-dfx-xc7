@@ -5,12 +5,14 @@ import sys
 from collections import defaultdict
 from pathlib import Path
 
+from winpath import WIN_WORK
+
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from ofx import drc
 
 CONFIG = {
-    "viv": Path("/mnt/c/Users/user/open-dfx-xc7-vivado/build"),
+    "viv": WIN_WORK / "build",
     "viv_order": ("drcpow", "drcpow_b2", "drcpow_b1", "drcpow2", "gap5", "gap4", "gap3", "prim", "gap2", "gap", "xdc2", "xdc", "ddr3", "eth"),
     "out": ROOT / "build" / "drc" / "compare.json",
     "md": ROOT / "build" / "drc" / "compare.md",

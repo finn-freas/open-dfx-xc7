@@ -73,7 +73,7 @@ Caveat: RapidWright's own ReportRouteStatus reports every net as "unrouted" on t
 
 ## Exact next steps
 1. Take the Vivado lock and run the rv_mul check: `vivado/rw_check.tcl` on `build/rapidwright/xdcp/rv_mul_p5_dspq_cal_s1/rv_mul_p5_dspq_cal_s1.dcp`.
-   - Copy the DCP to `C:\Users\user\open-dfx-xc7-vivado\build\rapidwright\r1\rv_mul_p5_dspq_cal_s1\in.dcp`.
+   - Copy the DCP to `%USERPROFILE%\open-dfx-xc7-vivado\build\rapidwright\r1\rv_mul_p5_dspq_cal_s1\in.dcp`.
    - Run `vivado -mode batch -source rw_check.tcl -tclargs <in.dcp> <outdir>`.
    - It writes route_status.rpt, bad_nets.txt, route_diag.txt, vpips.txt, drc.rpt and timing.rpt.
    - Success means 2603 of 2603 routable nets fully routed and 0 with routing errors, against 294 errors today.

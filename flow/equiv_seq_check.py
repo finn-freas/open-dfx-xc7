@@ -120,6 +120,43 @@ def cases():
     return c
 
 
+def bounded_cases(d):
+    import dsp_pipeline_check as dpc
+    cs = cases()
+    timeout_s, run = eq.CONFIG["timeout_s"], eq.run
+    sides = {}
+    for n in ("equiv_recode", "init01"):
+        s = d / n
+        s.mkdir(parents=True, exist_ok=True)
+        for side, j in zip(("gold", "gate"), cs[n]):
+            (s / f"{side}.in.json").write_text(json.dumps(j))
+        sides[n] = (s, *(eq.prep_side(s / f"{side}.in.json", side, s) for side in ("gold", "gate")))
+    see = lambda r, k: (r[k]["state"], r[k]["failed"], bool(r.get("timeout")))
+    try:
+        r = eq.check_seq_bounded(*sides["equiv_recode"], 10, sim_frames=20, sim_words=1, sim_rounds=2)
+        got = [see(r, "bmc"), see(r, "sim")]
+        yield "bd_clean", got == [("clean", False, False)] * 2, got
+        r = eq.check_seq_bounded(*sides["init01"], 10, sim_frames=20, sim_words=1, sim_rounds=2)
+        got = [see(r, "bmc"), see(r, "sim")]
+        yield "bd_failed", got == [("failed", True, False)] * 2, got
+        eq.CONFIG["timeout_s"] = 1
+        r = eq.check_seq_bounded(*sides["equiv_recode"], 10, sim_frames=500, sim_words=64, sim_rounds=1000000)
+        got = [see(r, "bmc"), see(r, "sim")]
+        yield "bd_sim_timeout", got == [("clean", False, True), ("timeout", None, True)], got
+        eq.CONFIG["timeout_s"] = timeout_s
+        for n, text, state in (("bd_bmc_timeout", "   9 + : Var = 6.\nRuntime:  CNF = 0.0 sec\nNo output asserted in 10 frames. "
+                                "Resource limit reached (timeout 900 sec). Time =   900.03 sec\n", "timeout"),
+                               ("bd_bmc_killed", "   9 + : Var = 6.\n", "incomplete")):
+            eq.run = lambda cmd, log, cwd=None, text=text: Path(log).write_text(text) and 0
+            r = eq.check_seq_bounded(*sides["equiv_recode"], 16)
+            (sides["equiv_recode"][0] / "bmc_strict_16.log").unlink()
+            lab = dpc.seq_label({"undecided": True, "failed": False, "bmc": r["bmc"]})
+            got = [see(r, "bmc"), lab]
+            yield n, got == [(state, None, state == "timeout"), "timeout10" if state == "timeout" else "undecided"], got
+    finally:
+        eq.CONFIG["timeout_s"], eq.run = timeout_s, run
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--run", action="store_true")
@@ -168,6 +205,9 @@ def main():
             u = eq.check_seq(d, gi, hi, UNSOUND_ignore_gold_zero=True)
             line += f"; old check: {'proven' if u.get('dprove_equivalent') else 'not proven'}"
         print(line, flush=True)
+    for n, ok, got in bounded_cases(out / "bounded"):
+        ok_all.append(ok)
+        print(f"{'PASS' if ok else 'FAIL'} {n}: check_seq_bounded (state, failed, timeout) {got}", flush=True)
     print(f"== {sum(ok_all)}/{len(ok_all)} checks pass")
     if not a.keep:
         shutil.rmtree(out, ignore_errors=True)

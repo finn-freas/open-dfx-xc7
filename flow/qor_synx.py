@@ -7,6 +7,8 @@ import statistics
 import sys
 from pathlib import Path
 
+from winpath import WIN_WORK
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import qor_bench
 import qor_xtime
@@ -16,7 +18,7 @@ ROOT = qor_bench.ROOT
 
 CONFIG = {
     "out": ROOT / "build" / "qor" / "synx",
-    "vivado_out": Path("/mnt/c/Users/user/open-dfx-xc7-vivado/build"),
+    "vivado_out": WIN_WORK / "build",
     "vivado_tag": "qor_synx",
     "dry_run": True,
     "period_ns": 5,

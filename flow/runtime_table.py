@@ -3,11 +3,13 @@ import json
 import statistics
 from pathlib import Path
 
+from winpath import WIN_WORK
+
 ROOT = Path(__file__).resolve().parent.parent
 
 CONFIG = {
     "runs": ROOT / "build" / "runtime",
-    "vivado": Path("/mnt/c/Users/user/open-dfx-xc7-vivado/build/runtime"),
+    "vivado": WIN_WORK / "build/runtime",
     "designs": ["blinky", "rv_soc", "litex_ddr3", "mc12_a100"],
     "main_clock": {"blinky": None, "rv_soc": "u_bridge.clk", "litex_ddr3": "sys_clk", "mc12_a100": "g_core[0].u_core.clk"},
     "rows": [

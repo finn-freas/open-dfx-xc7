@@ -56,7 +56,7 @@ optimistic (coordinator: by 7-21 %), so none are used here.
 
 ### Vivado's timer, exact import, 5 ns, seeds 1-3
 
-Source: flow/vpr_report.py. Vivado runs are in C:\Users\user\open-dfx-xc7-vivado\build\exact\<design>_p5_{pl14_off_stub,vpr_imp}_s<n>_exact.
+Source: flow/vpr_report.py. Vivado runs are in %USERPROFILE%\open-dfx-xc7-vivado\build\exact\<design>_p5_{pl14_off_stub,vpr_imp}_s<n>_exact.
 - Fmax = 1000 / (5 - WNS).
 - HPWL is over non-clock nets on the tile grid, from the routed nextpnr JSON, for both rows.
 - Hops, net ns, net ps / step and LUT->FF come from flow/place_paths.py on the 100 worst ICAP-excluded Vivado paths

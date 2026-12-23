@@ -44,7 +44,7 @@ python3 flow/prim_eval.py <designs> --run
   build/gap/<d>/{ofx,ofx-prim}/nextpnr.log.
 - Designs: the gap designs plus 20 new ones from `flow/prim_designs.py`; Vivado batch `prim` (vivado/run_gap.ps1).
 - Vivado pin maps of placed FIFOs (`vivado/prim_pinmap.tcl`: get_bel_pins / get_site_pins / net per cell pin):
-  C:\Users\user\open-dfx-xc7-vivado\build\prim_pinmap\<d>.pinmap.txt.
+  %USERPROFILE%\open-dfx-xc7-vivado\build\prim_pinmap\<d>.pinmap.txt.
 
 ## io-buffer-params (G10)
 - Cause: pack_io copied only the top-level port's attributes (XDC) to the PAD cell; fasm.cc reads DRIVE, SLEW,

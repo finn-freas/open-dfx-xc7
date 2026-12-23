@@ -38,6 +38,7 @@ EXT_LANG = {
     ".tcl": "tcl", ".xdc": "tcl", ".sdc": "tcl",
     ".ps1": "ps1", ".psm1": "ps1",
     ".c": "c", ".h": "c", ".cc": "c", ".cpp": "c", ".cxx": "c", ".hpp": "c", ".hh": "c", ".inc": "c", ".pmg": "c",
+    ".java": "java",
     ".S": "asm_S", ".s": "asm_s", ".ld": "ld",
     ".toml": "toml", ".yaml": "yaml", ".yml": "yaml", ".cfg": "ini", ".ini": "ini", ".cmake": "cmake",
     ".patch": "patch", ".diff": "patch",
@@ -324,6 +325,35 @@ def lex_c(text, line_comments=True, hash_line=False, at_comments=False, raw_stri
     return spans
 
 
+def lex_java(text):
+    spans, i, n = [], 0, len(text)
+    while i < n:
+        two = text[i:i + 2]
+        if two == "//":
+            e = _to_eol(text, i)
+            spans.append(Span(i, e, kind="line"))
+            i = e
+            continue
+        if two == "/*":
+            j = text.find("*/", i + 2)
+            if j < 0:
+                raise LexError(f"unterminated /* at {i}")
+            spans.append(Span(i, j + 2, kind="block"))
+            i = j + 2
+            continue
+        if text[i] in "\"'":
+            q = '"""' if text.startswith('"""', i) else text[i]
+            j = i + len(q)
+            while not text.startswith(q, j):
+                if j >= n or (len(q) == 1 and text[j] == "\n"):
+                    raise LexError(f"unterminated {q} at {i}")
+                j += 2 if text[j] == "\\" else 1
+            i = j + len(q)
+            continue
+        i += 1
+    return spans
+
+
 def lex_ld(text):
     return lex_c(text, line_comments=False, raw_strings=False, char_lits=False)
 
@@ -601,7 +631,7 @@ class ShLexer:
 
     def read_heredocs(self, i):
         t = self.t
-        for delim, strip_tabs, quoted in self.pending:
+        for delim, strip_tabs, quoted, where in self.pending:
             body_start = i
             while True:
                 if i >= self.n:
@@ -610,7 +640,7 @@ class ShLexer:
                 e = self.n if e < 0 else e
                 ln = t[i:e].rstrip("\r")
                 if (ln.lstrip("\t") if strip_tabs else ln) == delim:
-                    self.heredocs.append((body_start, i, delim, quoted))
+                    self.heredocs.append((body_start, i, delim, quoted, heredoc_lang(where, t[body_start:i])))
                     i = e + 1 if e < self.n else e
                     break
                 i = e + 1
@@ -623,6 +653,7 @@ class ShLexer:
         case_depth = 0
         word = ""
         cmd_pos = True
+        cstart = i
         while i < n:
             c = t[i]
             if c == "\n":
@@ -634,6 +665,7 @@ class ShLexer:
                     i = self.read_heredocs(i)
                 word_start = True
                 cmd_pos = True
+                cstart = i
                 continue
             if c in " \t\r":
                 if word:
@@ -665,6 +697,7 @@ class ShLexer:
                 word_start = True
                 cmd_pos = True
                 i += 1
+                cstart = i
                 continue
             if c == "(":
                 if word:
@@ -687,7 +720,7 @@ class ShLexer:
                     word_start = True
                     continue
                 if t[i:i + 2] == "<<":
-                    i = self.heredoc_op(i + 2)
+                    i = self.heredoc_op(i + 2, cstart)
                     word_start = True
                     continue
                 if t[i + 1:i + 2] == "(":
@@ -745,8 +778,9 @@ class ShLexer:
             raise LexError(f"expected {ch} at {i}")
         return i + 1
 
-    def heredoc_op(self, i):
+    def heredoc_op(self, i, cstart):
         t = self.t
+        op = i - 2
         strip = False
         if i < self.n and t[i] == "-":
             strip = True
@@ -773,7 +807,8 @@ class ShLexer:
             j += 1
         if not delim:
             raise LexError(f"heredoc without delimiter at {i}")
-        self.pending.append((delim, strip, quoted))
+        eol = t.find("\n", j)
+        self.pending.append((delim, strip, quoted, (t[cstart:op], t[j:self.n if eol < 0 else eol])))
         return j
 
     def dquote(self, i):
@@ -870,11 +905,79 @@ class ShLexer:
         raise LexError("unterminated $((")
 
 
+HEREDOC_LANGS = ("py", "sh", "tcl", "verilog", "vhdl", "c", "java")
+
+
+def heredoc_lang(where, body):
+    before, after = where
+    after = re.split(r"[;&|]", after)[0]
+    m = re.search(r"(?<![0-9&<>])>>?\s*(\"[^\"]*\"|'[^']*'|[^\s;&|<>]+)", before + " " + after)
+    words = [w.strip("\"'") for w in re.sub(r"[0-9&]*[<>]+&?\s*\S+", " ", before).split()]
+    while words and (re.match(r"\w+=", words[0]) or words[0] in ("{", "!", "if", "then", "do", "else", "while", "time", "exec",
+                                                                "env", "nice", "sudo")):
+        words.pop(0)
+    if words:
+        cmd, args = os.path.basename(words[0]), words[1:]
+        plain = [a for a in args if not a.startswith("-")]
+        if re.match(r"(python|pypy)[0-9.]*$|\$\{?(PY|PYTHON)\d*\}?$", cmd):
+            head = args[:args.index("-")] if "-" in args else args
+            script = "-" in args or not plain
+            return "py" if script and not any(a in ("-c", "-m") or a.endswith(".py") for a in head) else None
+        if cmd in ("bash", "sh", "dash") and "-c" not in args and ("-s" in args or not plain):
+            return "sh"
+        if re.match(r"tclsh[0-9.]*$", cmd) and not plain:
+            return "tcl"
+        if cmd != "cat":
+            return None
+    if m:
+        lang = classify(m.group(1).strip("\"'"), body.encode())
+        return lang if lang in HEREDOC_LANGS else None
+    return None
+
+
+def shell_masked(body):
+    lx, out, i = ShLexer(body), [], 0
+    while i < len(body):
+        c, nx, j = body[i], body[i + 1:i + 2], i + 1
+        if c == "\\" and nx and nx in "$`\\":
+            out.append(" \\" if nx == "\\" else "  ")
+            j = i + 2
+        elif c == "`" or (c == "$" and nx and (nx.isalnum() or nx in "({_@*#?-$!")):
+            j = lx.dollar(i) if c == "$" else lx.backtick(i + 1)
+            out.append(re.sub(r"[^\n]", "x", body[i:j]))
+        else:
+            out.append(c)
+        i = j
+    return "".join(out)
+
+
+def heredoc_spans(text, b, e, quoted, lang):
+    body = text[b:e]
+    if quoted:
+        masked = ""
+        spans = BASE_LEXERS[lang](body)
+    else:
+        masked = re.sub(r"\\[$`\\]", "  ", body)
+        spans = (lex_py_lite if lang == "py" else BASE_LEXERS[lang])(shell_masked(body))
+    for sp in spans:
+        if sp.kind == "docstring, only statement of its body":
+            raise LexError(f"heredoc at {b}: a docstring is the only statement of its body")
+        if not quoted and not sp.keep and re.search(r"[$`\\]", masked[sp.s:sp.e]):
+            raise LexError(f"heredoc at {b}: the shell expands part of a comment: {body[sp.s:sp.e][:60]!r}")
+        sp.s += b
+        sp.e += b
+    return spans
+
+
 def lex_sh(text):
     lx = ShLexer(text)
     spans = lx.run()
-    lex_sh.last_heredocs = lx.heredocs
-    return spans
+    heredocs = lx.heredocs
+    for b, e, _, quoted, lang in heredocs:
+        if lang:
+            spans += heredoc_spans(text, b, e, quoted, lang)
+    lex_sh.last_heredocs = heredocs
+    return sorted(spans, key=lambda sp: sp.s)
 
 
 lex_sh.last_heredocs = []
@@ -1007,6 +1110,31 @@ class TclLexer:
             if 0 < k < len(words) and words[k][2] == "brace":
                 a, b, _ = words[k]
                 self.script(a + 1, b - 1, None)
+        for k in self.expr_args(name, texts, idx):
+            if 0 < k < len(words) and words[k][2] == "brace":
+                a, b, _ = words[k]
+                self.expr(a + 1, b - 1)
+
+    @staticmethod
+    def expr_args(name, texts, scripts):
+        if name == "if":
+            return [k for k in range(1, len(texts)) if k not in scripts and texts[k] not in ("elseif", "then", "else")]
+        return {"while": [1], "for": [2], "expr": range(1, len(texts))}.get(name, [])
+
+    def expr(self, i, end):
+        t = self.t
+        while i < end:
+            c = t[i]
+            if c == "\\":
+                i += 2
+            elif c == "{":
+                i = self.brace(i)
+            elif c == '"':
+                i = self.quote(i + 1, end)
+            elif c == "[":
+                i = self.script(i + 1, end, "]") + 1
+            else:
+                i += 1
 
     def switch_body(self, a, b):
         t = self.t
@@ -1086,7 +1214,7 @@ def lex_tcl(text):
 
 BASE_LEXERS = {
     "py": lex_py_doc, "sh": lex_sh, "verilog": lex_verilog, "vhdl": lex_vhdl, "tcl": lex_tcl, "ps1": lex_ps1,
-    "c": lex_c, "asm_S": lex_asm_S, "asm_s": lex_asm_s, "ld": lex_ld, "toml": lex_toml, "yaml": lex_yaml,
+    "c": lex_c, "java": lex_java, "asm_S": lex_asm_S, "asm_s": lex_asm_s, "ld": lex_ld, "toml": lex_toml, "yaml": lex_yaml,
     "ini": lex_ini, "cmake": lex_cmake, "make": lex_make, "docker": lex_docker, "gitignore": lex_gitignore,
 }
 
@@ -1765,13 +1893,68 @@ def proof_verilog(rel, orig_tree, strip_tree, work):
     return None, "not-standalone: " + "; ".join(f"{k}: {v}" for k, v in res.items())
 
 
+C_TOKEN = re.compile(r'"""(?:\\.|[^\\])*?"""|"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])+\'|(?P<c>//[^\n]*|/\*.*?\*/)|\w+|[^\w\s]', re.S)
+
+
+def c_tokens(text):
+    toks, coms = [], []
+    for m in C_TOKEN.finditer(text):
+        (coms if m.group("c") else toks).append(m.group())
+    return toks, coms
+
+
+def proof_java(orig, out):
+    a, b = c_tokens(orig), c_tokens(out)
+    if a[0] != b[0]:
+        return "Java tokens differ"
+    left = [c for c in b[1] if not LICENCE.search(c)]
+    return f"comment left: {left[0][:60]!r}" if left else None
+
+
+def split_heredocs(text):
+    lex_sh(text)
+    out, bodies, at = [], [], 0
+    for b, e, _, _, lang in sorted(lex_sh.last_heredocs):
+        if lang:
+            out.append(text[at:b])
+            bodies.append((lang, text[b:e]))
+            at = e
+    return "".join(out) + text[at:], bodies
+
+
+def proof_heredocs(a, b):
+    if [x[0] for x in a] != [x[0] for x in b]:
+        return "code heredocs differ in number or language"
+    for (lang, x), (_, y) in zip(a, b):
+        if x == y:
+            continue
+        if lang == "py":
+            err = proof_python(x, y)
+        elif lang in ("verilog", "java", "c"):
+            err = None if c_tokens(x)[0] == c_tokens(y)[0] else "tokens differ"
+        else:
+            err = f"no proof for a changed {lang} heredoc"
+        if err:
+            return f"heredoc: {err}"
+    return None
+
+
 def proof_shell(orig_path, strip_path):
     for p in (orig_path, strip_path):
         r = run(["bash", "-n", str(p)])
         if r.returncode != 0:
             return f"bash -n fails on {'original' if p == orig_path else 'stripped'}: {r.stderr.strip()[:200]}"
-    a = run(["bash", "--pretty-print", str(orig_path)])
-    b = run(["bash", "--pretty-print", str(strip_path)])
+    sa, ha = split_heredocs(orig_path.read_text())
+    sb, hb = split_heredocs(strip_path.read_text())
+    err = proof_heredocs(ha, hb)
+    if err:
+        return err
+    with tempfile.TemporaryDirectory() as td:
+        pa, pb = Path(td) / "a.sh", Path(td) / "b.sh"
+        pa.write_text(sa)
+        pb.write_text(sb)
+        a = run(["bash", "--pretty-print", str(pa)])
+        b = run(["bash", "--pretty-print", str(pb)])
     if a.returncode != 0 or b.returncode != 0:
         return "bash --pretty-print failed"
     def nonblank(s):
@@ -1861,6 +2044,51 @@ proc bodies {w} {
     }
     return {}
 }
+proc exprargs {w bodies} {
+    set n [llength $w]
+    switch -- [lindex $w 0] {
+        while { return {1} }
+        for { return {2} }
+        expr { set r {}; for {set k 1} {$k < $n} {incr k} { lappend r $k }; return $r }
+        if {
+            set r {}
+            for {set k 1} {$k < $n} {incr k} {
+                if {$k ni $bodies && [lindex $w $k] ni {elseif then else}} { lappend r $k }
+            }
+            return $r
+        }
+    }
+    return {}
+}
+proc closing {x i ch} {
+    for {set j [expr {$i + 1}]} {$j < [string length $x]} {incr j} {
+        if {[string index $x $j] eq $ch && [info complete [string range $x $i $j]]} { return $j }
+    }
+    error "unbalanced expression: [string range $x $i $i+60]"
+}
+proc exprparts {x} {
+    set text ""
+    set cmds {}
+    set inq 0
+    for {set i 0} {$i < [string length $x]} {incr i} {
+        set c [string index $x $i]
+        if {$c eq "\\"} { append text [string range $x $i $i+1]; incr i; continue }
+        if {$c eq "\""} { set inq [expr {!$inq}] }
+        if {$c eq "\[" || ($c eq "\{" && !$inq)} {
+            set j [closing $x $i [expr {$c eq "\[" ? "\]" : "\}"}]]
+            if {$c eq "\["} {
+                lappend cmds [string range $x $i+1 $j-1]
+                append text "<cmd>"
+            } else {
+                append text [string range $x $i $j]
+            }
+            set i $j
+            continue
+        }
+        append text $c
+    }
+    return [list $text $cmds]
+}
 proc canon {script depth} {
     set out {}
     set ind [string repeat {  } $depth]
@@ -1869,6 +2097,10 @@ proc canon {script depth} {
         set idx {}
         foreach k [bodies $w] {
             if {$k < [llength $w] && [string index [lindex $w $k] 0] eq "\{"} { lappend idx $k }
+        }
+        set exprs {}
+        foreach k [exprargs $w $idx] {
+            if {[string index [lindex $w $k] 0] eq "\{"} { lappend exprs $k }
         }
         set subs {}
         for {set k 1} {$k < [llength $w]} {incr k} {
@@ -1879,9 +2111,16 @@ proc canon {script depth} {
         }
         set head {}
         for {set k 0} {$k < [llength $w]} {incr k} {
-            if {$k in $subs} { lappend head "<sub$k>" } elseif {$k in $idx} { lappend head "<body$k>" } else { lappend head [lindex $w $k] }
+            if {$k in $subs} { lappend head "<sub$k>" } elseif {$k in $idx} { lappend head "<body$k>" } elseif {$k in $exprs} { lappend head "<expr$k>" } else { lappend head [lindex $w $k] }
         }
         lappend out "$ind$head"
+        foreach k $exprs {
+            lassign [exprparts [unbrace [lindex $w $k]]] text cmds
+            lappend out "$ind<expr$k> $text"
+            foreach c $cmds {
+                foreach l [canon $c [expr {$depth + 1}]] { lappend out $l }
+            }
+        }
         foreach k [lsort -integer [concat $subs $idx]] {
             lappend out "$ind<part$k>"
             if {$k in $subs} {
@@ -1916,6 +2155,107 @@ def proof_tcl(orig_path, strip_path, work):
     if a.stdout != b.stdout:
         return "Tcl command lists differ"
     return None
+
+
+def missed_lines(lang, text):
+    if lang not in ("tcl", "sh"):
+        return []
+    spans = LEXERS[lang](text)
+    skip = [(sp.s, sp.e) for sp in spans]
+    pat = r"(?:^|;)[ \t]*(#)"
+    out = []
+    if lang == "sh":
+        pat = r"^[ \t]*(#(?!!)|//)"
+        skip += [(b, e) for b, e, _, _, hl in lex_sh.last_heredocs if hl]
+    for m in re.finditer(pat, text, re.M):
+        if not any(s <= m.start(1) < e for s, e in skip):
+            out.append(f"line {text.count(chr(10), 0, m.start(1)) + 1}, not seen by the lexer: {text[m.start(1):][:60]!r}")
+    return out
+
+
+def comment_lines(path, text):
+    pat = r"\s*(//|/\*)" if path.endswith(".tsv") else r"\s*(//|/\*|#)"
+    return [f"line {i}, unknown file type: {ln[:60]!r}" for i, ln in enumerate(text.split("\n"), 1) if re.match(pat, ln)]
+
+
+
+SELF_TEST = [
+    ("java", "// a\nclass A { // b\n  int x = 1; /* c */\n}\n", "class A {\n  int x = 1;\n}\n"),
+    ("java", "/** Javadoc.\n * @param x \"q\n */\nclass A {\n    /* a\n     * b */\n    int f() { return 4 /* d */ / 2; }\n}\n",
+     "class A {\n    int f() { return 4 / 2; }\n}\n"),
+    ("java", 'String s = "http://x /* no */ \\" // no";\nchar q = \'"\', b = \'\\\'\', c = \'/\'; // yes\n',
+     'String s = "http://x /* no */ \\" // no";\nchar q = \'"\', b = \'\\\'\', c = \'/\';\n'),
+    ("java", 'String s = """\n  // text "" /* text */\n  \\""" // text\n  """; // yes\nint y; // ends in \\\nint z;\n',
+     'String s = """\n  // text "" /* text */\n  \\""" // text\n  """;\nint y;\nint z;\n'),
+    ("tcl", "set a 1 ;# b\nset c 2; # d\n# e\nputs $a\n", "set a 1 ;\nset c 2;\nputs $a\n"),
+    ("tcl", "if {[catch {\n    foo\n    if {$x} {\n        # c {balanced}\n        bar ;# d\n    }\n} err]} {\n    # e\n    puts $err\n}\n",
+     "if {[catch {\n    foo\n    if {$x} {\n        bar ;\n    }\n} err]} {\n    puts $err\n}\n"),
+    ("tcl", "while {[catch {\n  # a\n  go\n}]} { after 1 }\nset r [expr {[catch {\n  # b\n  go\n}] ? 1 : 0}]\n",
+     "while {[catch {\n  go\n}]} { after 1 }\nset r [expr {[catch {\n  go\n}] ? 1 : 0}]\n"),
+    ("tcl", "set s \"a ;# b\"\nset l {\n x\n}\nuplevel #0 {set q 1}\nif {$c eq \"#\"} { puts {#} }\nset u a#b\n",
+     "set s \"a ;# b\"\nset l {\n x\n}\nuplevel #0 {set q 1}\nif {$c eq \"#\"} { puts {#} }\nset u a#b\n"),
+    ("sh", "#!/bin/bash\n# a\necho a#b '# c' \"# d\" $# ${x#y} # e\nif true; then\n    # f\n    echo g\nfi\n",
+     "#!/bin/bash\necho a#b '# c' \"# d\" $# ${x#y}\nif true; then\n    echo g\nfi\n"),
+    ("sh", "python3 - \"$A\" <<'PY' || { echo no; exit 1; }\nimport sys\n# a\nx = '# b'  # c\nPY\necho d # e\n",
+     "python3 - \"$A\" <<'PY' || { echo no; exit 1; }\nimport sys\nx = '# b'\nPY\necho d\n"),
+    ("sh", "r=$(\"$PY\" -W ignore - x <<'PY'\n# a\nprint(1)\nPY\n)\n", "r=$(\"$PY\" -W ignore - x <<'PY'\nprint(1)\nPY\n)\n"),
+    ("sh", "cat > $d/$d.v <<V\n// a's\nmodule m; // b \\$c\ninitial begin \\$display(\"// c\"); #5 x = $N; end\nendmodule\nV\n",
+     "cat > $d/$d.v <<V\nmodule m;\ninitial begin \\$display(\"// c\"); #5 x = $N; end\nendmodule\nV\n"),
+    ("sh", "cat > a.v <<V\nwire [${W//_/}:0] a = $(sed s//x/ f) + `sed s//y/ f`; // b\ninitial \\$display(\"a \\\\\" // c\");\n"
+           "wire \\\\d//e ; // f\nV\n",
+     "cat > a.v <<V\nwire [${W//_/}:0] a = $(sed s//x/ f) + `sed s//y/ f`;\ninitial \\$display(\"a \\\\\" // c\");\n"
+     "wire \\\\d//e ;\nV\n"),
+    ("sh", "python3 flow/x.py <<'E'\n# data\nE\ncat <<'E'\n# text\nE\ncat > a.txt <<'E'\n# text\nE\n",
+     "python3 flow/x.py <<'E'\n# data\nE\ncat <<'E'\n# text\nE\ncat > a.txt <<'E'\n# text\nE\n"),
+]
+SELF_TEST_REFUSED = [
+    ("sh", "cat > a.v <<V\n// $(date)\nV\n"),
+    ("java", "/* open\nclass A {}\n"),
+    ("java", 'String s = "open;\n'),
+]
+
+
+def self_test():
+    bad = []
+
+    def proofs(lang, a, b, td):
+        x, y = Path(td) / "a", Path(td) / "b"
+        x.write_text(a)
+        y.write_text(b)
+        if lang == "java":
+            return proof_java(a, b)
+        return proof_shell(x, y) if lang == "sh" else proof_tcl(x, y, Path(td) / "w")
+
+    with tempfile.TemporaryDirectory() as td:
+        for k, (lang, src, want) in enumerate(SELF_TEST):
+            try:
+                out, spans, base = strip_file(lang, src, {})
+                err = verify_deletion(base, out, spans, lang in NEWLINE_SIGNIFICANT) or proofs(lang, src, out, td)
+            except LexError as ex:
+                out, err = None, f"lexer: {ex}"
+            if out != want:
+                bad.append(f"case {k} ({lang}): got {out!r}, want {want!r}")
+            elif err:
+                bad.append(f"case {k} ({lang}): proof: {err}")
+        for lang, src in SELF_TEST_REFUSED:
+            try:
+                strip_file(lang, src, {})
+                bad.append(f"not refused ({lang}): {src!r}")
+            except LexError:
+                pass
+        for lang, a, b in (("java", 'f("a // b");\n', 'f("a");\n'), ("java", "f();\n", "f(); // c\n"),
+                           ("java", "int a; int b;\n", "int a;\n"),
+                           ("tcl", "if {[catch {\n # a\n go 1\n}]} {}\n", "if {[catch {\n go 2\n}]} {}\n"),
+                           ("tcl", "if {$a == 1} {}\n", "if {$a == 2} {}\n"),
+                           ("sh", "python3 - <<'P'\nx = '# a'\nP\n", "python3 - <<'P'\nx = ''\nP\n"),
+                           ("sh", "cat > a.v <<V\nwire a;\nV\n", "cat > a.v <<V\nwire b;\nV\n"),
+                           ("sh", "cat <<V\n# a\nV\n", "cat <<V\nV\n")):
+            if not proofs(lang, a, b, td):
+                bad.append(f"proof accepts ({lang}): {a!r} -> {b!r}")
+        for lang, src in (("tcl", "after 5 {\n  # a\n}\n"), ("sh", "x '\n# a\n'\n"), ("sh", "cat <<'E'\n# a\nE\n")):
+            if not missed_lines(lang, src):
+                bad.append(f"scan does not report ({lang}): {src!r}")
+    return bad
 
 
 
@@ -2295,7 +2635,7 @@ def strip_file(lang, text, record, series=None):
         record["docstrings"] = sum(1 for sp in spans if not sp.keep and sp.kind == "docstring") + record.get("pass_inserted", 0)
     record["kept"] = [f"{sp.kind}: {text[sp.s:sp.e][:80]}" for sp in spans if sp.keep]
     if lang == "sh":
-        record["heredocs_with_hash"] = sum(1 for b, e, d, q in lex_sh.last_heredocs if re.search(r"^\s*#", text[b:e], re.M))
+        record["heredocs_with_hash"] = sum(1 for b, e, d, q, hl in lex_sh.last_heredocs if not hl and re.search(r"^\s*#", text[b:e], re.M))
     return out, spans, text
 
 
@@ -2305,7 +2645,12 @@ def main():
     ap.add_argument("--out", default=str(CONFIG["out"]))
     ap.add_argument("--skip-e2e", action="store_true", help="skip proof (f); the branch is then not updated")
     ap.add_argument("--no-branch", action="store_true", help="run every proof but do not touch the publish branch")
+    ap.add_argument("--self-test", action="store_true", help="run the lexer and proof cases (also part of every export) and stop")
     a = ap.parse_args()
+    bad = self_test()
+    if a.self_test:
+        print("\n".join("FAIL " + b for b in bad) or f"self-test: {len(SELF_TEST)} cases, {len(SELF_TEST_REFUSED)} refusals: PASS")
+        return 1 if bad else 0
     out = Path(a.out).resolve()
     out.mkdir(parents=True, exist_ok=True)
     head = git("rev-parse", a.rev + "^{commit}").strip()
@@ -2316,7 +2661,7 @@ def main():
     rows = ls_tree(head)
     files = {p: (m, s) for m, t, s, p in rows if t == "blob"}
     on_disk = {str(p.relative_to(tree_dir)) for p in tree_dir.rglob("*") if p.is_file() or p.is_symlink()}
-    report = {"source_commit": head, "head_files": len(rows), "problems": [], "files": {}}
+    report = {"source_commit": head, "head_files": len(rows), "problems": ["self-test: " + b for b in bad], "files": {}}
     if on_disk != set(files):
         report["problems"].append(f"git archive and ls-tree disagree: {sorted(on_disk ^ set(files))[:10]}")
     for bad in CONFIG["never_publish"]:
@@ -2392,6 +2737,8 @@ def main():
             rec["proofs"]["c"] = err or f"PASS ({how})"
         elif lang == "sh":
             rec["proofs"]["d"] = proof_shell(o, s) or "PASS (bash -n both; bash --pretty-print identical)"
+        elif lang == "java":
+            rec["proofs"]["h"] = proof_java(to, ts) or "PASS"
         elif lang == "tcl":
             rec["proofs"]["e"] = proof_tcl(o, s, out / "proof" / "tcl") or "PASS"
     log("proof (g) scan")
@@ -2402,17 +2749,23 @@ def main():
         fp = tree_dir / path
         data = fp.read_bytes()
         lang = classify(path, data)
-        if lang in ("unknown", "data"):
+        if lang == "data":
             continue
         try:
             text = data.decode()
         except UnicodeDecodeError:
+            continue
+        if lang == "unknown":
+            left = comment_lines(path, text)
+            if left:
+                scan[path] = left
             continue
         try:
             if lang == "patch":
                 left = scan_patch(text)
             else:
                 left = [f"{text[sp.s:sp.e][:60]!r}" for sp in LEXERS[lang](text) if not sp.keep]
+                left += missed_lines(lang, text)
         except LexError as ex:
             left = [f"lexer: {ex}"]
         if left:

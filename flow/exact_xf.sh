@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set -uo pipefail
-W=/mnt/c/Users/user/open-dfx-xc7-vivado
+W="${OFX_WIN_HOME:-/mnt/c/Users/${HOME##*/}}/open-dfx-xc7-vivado"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 PREP=0; RUN=0
 while [ $# -gt 0 ]; do

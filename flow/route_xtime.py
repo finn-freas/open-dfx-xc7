@@ -10,6 +10,8 @@ import time
 from collections import Counter
 from pathlib import Path
 
+from winpath import WIN_HOME, WIN_WORK
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import edif_lib_fix
 import qor_bench
@@ -23,8 +25,8 @@ NB = ROOT / "build" / "nextpnr-build"
 
 CONFIG = {
     "out": ROOT / "build" / "rte",
-    "win_src": Path("/mnt/c/Users/user/open-dfx-xc7-vivado/designs/rte"),
-    "win_out": Path("/mnt/c/Users/user/open-dfx-xc7-vivado/build/rte"),
+    "win_src": WIN_WORK / "designs/rte",
+    "win_out": WIN_WORK / "build/rte",
     "tcl": ROOT / "vivado" / "build_rte.tcl",
     "vivado_bat": Path("/mnt/c/AMDDesignTools/2025.2/Vivado/bin/vivado.bat"),
     "slot_helper": ROOT / "vivado" / "vivado_slot.sh",
@@ -155,7 +157,7 @@ def run_vivado_once(todo, dry):
             mf.write(f"{hashlib.md5((tdir / f.name).read_bytes()).hexdigest()}  {f.name}\n")
     import shlex
     done = " ".join(shlex.quote(str(CONFIG["win_out"] / n / "status.txt")) for n in todo)
-    script = (f"export VIV_SLOT1_ONLY=1; source {shlex.quote(str(CONFIG['slot_helper']))}; vivado_acquire; cd /mnt/c/Users/user; "
+    script = (f"export VIV_SLOT1_ONLY=1; source {shlex.quote(str(CONFIG['slot_helper']))}; vivado_acquire; cd {shlex.quote(str(WIN_HOME))}; "
               f"{' '.join(shlex.quote(c) for c in cmd)} >> {shlex.quote(str(CONFIG['win_out'] / 'stdout.txt'))} 2>&1 & "
               f"cp=$!; while kill -0 $cp 2>/dev/null; do ok=1; for f in {done}; do [ -f \"$f\" ] || ok=0; done; "
               f"if [ $ok = 1 ]; then sleep 90; kill $cp 2>/dev/null; break; fi; sleep 10; done; "

@@ -1,0 +1,246 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Finn Freas <215077526+finn-freas@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 04:50:17 -0600
+Subject: [PATCH] xilinx: opt-in --router2-opt timeAll=1, time the report's
+ endpoints from routing on
+
+With -o hold-model the LUT-RAM / SRL data input DI2, the RAMB36 address
+halves without a chipdb arc and the clocked LUT outputs are timed only
+from postRoute on (di2_timed), so the final report times endpoints that
+had no setup slack during routing and the router treated their arcs as
+non-critical. With --router2-opt timeAll=1 di2_timed is set in preRoute,
+before router2 builds its timing analyser. Absent, nothing changes.
+
+Report only: NPNR_TIMEALL_AUDIT=FILE|1 logs, after the rc report, the
+endpoints and sinks the report times that had no router setup slack, by
+cell type and port.
+---
+ common/route/router2.cc           |  26 +++++++
+ common/route/router2.h            |  15 +++++
+ himbaechel/uarch/xilinx/xilinx.cc | 108 ++++++++++++++++++++++++++++++
+ himbaechel/uarch/xilinx/xilinx.h  |   6 ++
+ 4 files changed, 155 insertions(+)
+
+diff --git a/common/route/router2.cc b/common/route/router2.cc
+index 898af8e..957895f 100644
+--- a/common/route/router2.cc
++++ b/common/route/router2.cc
+@@ -5860,11 +5860,37 @@ struct Router2
+ };
+ } // namespace
+ 
++Router2TimedSinks &router2_timed_sinks()
++{
++    static Router2TimedSinks sinks;
++    return sinks;
++}
++
+ void router2(Context *ctx, const Router2Cfg &cfg)
+ {
+     Router2 rt(ctx, cfg);
+     rt.ctx = ctx;
+     rt();
++    if (getenv("NPNR_TIMEALL_AUDIT") && !router2_timed_sinks().valid) {
++        Router2TimedSinks &a = router2_timed_sinks();
++        a = Router2TimedSinks();
++        a.valid = true;
++        for (auto &net : ctx->nets)
++            for (auto &usr : net.second->users) {
++                auto k = std::make_pair(usr.cell->name, usr.port);
++                a.seen.insert(k);
++                int n = 0;
++                a.cls[k] = int(ctx->getPortTimingClass(usr.cell, usr.port, n));
++                if (a.cls[k] == int(TMG_REGISTER_INPUT) && n > 0) {
++                    const TimingClockingInfo ci = ctx->getPortClockingInfo(usr.cell, usr.port, 0);
++                    const NetInfo *cn = usr.cell->getPort(ci.clock_port);
++                    a.clk[k] = std::make_pair(cn ? cn->name : IdString(), int(ci.edge));
++                }
++                a.slack[k] = rt.tmg.get_setup_slack(CellPortKey(usr));
++                if (rt.tmg.get_setup_slack(CellPortKey(usr)) < std::numeric_limits<delay_t>::max() / 2)
++                    a.timed.insert(k);
++            }
++    }
+ }
+ 
+ Router2Cfg::Router2Cfg(Context *ctx)
+diff --git a/common/route/router2.h b/common/route/router2.h
+index 80d75c4..1ff6842 100644
+--- a/common/route/router2.h
++++ b/common/route/router2.h
+@@ -208,4 +208,19 @@ struct Router2Cfg
+ 
+ void router2(Context *ctx, const Router2Cfg &cfg);
+ 
++
++
++
++struct Router2TimedSinks
++{
++    bool valid = false;
++    pool<std::pair<IdString, IdString>> seen, timed;
++
++    dict<std::pair<IdString, IdString>, int> cls;
++
++    dict<std::pair<IdString, IdString>, std::pair<IdString, int>> clk;
++    dict<std::pair<IdString, IdString>, float> slack;
++};
++Router2TimedSinks &router2_timed_sinks();
++
+ NEXTPNR_NAMESPACE_END
+diff --git a/himbaechel/uarch/xilinx/xilinx.cc b/himbaechel/uarch/xilinx/xilinx.cc
+index 1e100f8..03e1c4f 100644
+--- a/himbaechel/uarch/xilinx/xilinx.cc
++++ b/himbaechel/uarch/xilinx/xilinx.cc
+@@ -19,6 +19,8 @@
+ 
+ #include <boost/algorithm/string.hpp>
+ #include <queue>
++#include <cctype>
++#include <map>
+ #include <regex>
+ 
+ #include "himbaechel_api.h"
+@@ -1764,6 +1766,12 @@ void XilinxImpl::configurePlacerStatic(PlacerStaticCfg &cfg)
+ void XilinxImpl::preRoute()
+ {
+     nonfatal_before_route = had_nonfatal_error;
++    time_all_route = hold_model_on && ctx->setting_or<bool>("router2/timeAll", false);
++    if (time_all_route) {
++        di2_timed = true;
++        log_info("router2 timeAll: LUT-RAM / SRL DI2, the untimed RAMB36 address halves and the clocked LUT outputs "
++                 "timed from routing on, as in the final report\n");
++    }
+     if (timer_fix_mode == 1 && (tf_parts & TF_CLK) && !(tf_parts & TF_CLKPLACE)) {
+         tf_clock_from_route_live = true;
+         timer_fix_clock(true);
+@@ -2519,6 +2527,104 @@ void XilinxImpl::apply_prerouted()
+              bound_nets, pruned, missing, collided);
+ }
+ 
++void XilinxImpl::timeall_audit()
++{
++    const Router2TimedSinks &rt = router2_timed_sinks();
++    if (!rt.valid) {
++        log_info("timeall audit: no router snapshot\n");
++        return;
++    }
++    TimingAnalyser tmg(ctx);
++    tmg.setup_only = false;
++    tmg.with_clock_skew = true;
++    tmg.setup();
++    auto family = [&](const CellInfo *ci, IdString port) {
++        std::string p = port.str(ctx);
++        while (!p.empty() && std::isdigit(static_cast<unsigned char>(p.back())))
++            p.pop_back();
++        return ci->type.str(ctx) + "." + p;
++    };
++    std::map<std::string, int> ep_missing, sink_missing, ep_extra, clk_diff, slack_drop;
++    int n_clk_diff = 0, n_slack_drop = 0;
++    int ep_report = 0, ep_router = 0, n_ep_missing = 0, n_sink_missing = 0, n_ep_extra = 0, n_new = 0;
++    const char *out_fn = getenv("NPNR_TIMEALL_AUDIT");
++    std::ofstream out;
++    if (std::string(out_fn) != "1")
++        out.open(out_fn);
++    for (auto &net : ctx->nets)
++        for (auto &usr : net.second->users) {
++            const auto k = std::make_pair(usr.cell->name, usr.port);
++            const bool rep = tmg.get_setup_slack(CellPortKey(usr)) < std::numeric_limits<delay_t>::max() / 2;
++            if (!rt.seen.count(k)) {
++                n_new += rep;
++                continue;
++            }
++            int n = 0;
++            const TimingPortClass cls = ctx->getPortTimingClass(usr.cell, usr.port, n);
++            const bool ep = cls == TMG_REGISTER_INPUT || cls == TMG_ENDPOINT;
++            const int rcls = rt.cls.count(k) ? rt.cls.at(k) : -1;
++            const bool rep_ep = rcls == int(TMG_REGISTER_INPUT) || rcls == int(TMG_ENDPOINT);
++            const bool rtd = rt.timed.count(k) && (!ep || rep_ep);
++            if (ep) {
++                ep_report += rep;
++                ep_router += rep && rtd;
++            }
++            if (rep && !rtd) {
++                n_sink_missing++;
++                sink_missing[family(usr.cell, usr.port)]++;
++                if (ep) {
++                    n_ep_missing++;
++                    ep_missing[family(usr.cell, usr.port)]++;
++                }
++                if (out.is_open())
++                    out << (ep ? "EP " : "SINK ") << usr.cell->name.str(ctx) << " " << usr.port.str(ctx) << " "
++                        << usr.cell->type.str(ctx) << " " << net.second->name.str(ctx) << " "
++                        << tmg.get_setup_slack(CellPortKey(usr)) << " router_class " << rcls << " router_slack "
++                        << (rt.timed.count(k) ? "yes" : "no") << "\n";
++            } else if (ep && rtd && rep && cls == TMG_REGISTER_INPUT && n > 0) {
++                const TimingClockingInfo ci = ctx->getPortClockingInfo(usr.cell, usr.port, 0);
++                const NetInfo *cn = usr.cell->getPort(ci.clock_port);
++                const auto now = std::make_pair(cn ? cn->name : IdString(), int(ci.edge));
++                const bool differs = !rt.clk.count(k) || rt.clk.at(k) != now;
++                const float rs = rt.slack.count(k) ? rt.slack.at(k) : 0.f, ns = tmg.get_setup_slack(CellPortKey(usr));
++                if (differs) {
++                    n_clk_diff++;
++                    clk_diff[family(usr.cell, usr.port)]++;
++                }
++                if (rs - ns > 300) {
++                    n_slack_drop++;
++                    slack_drop[family(usr.cell, usr.port)]++;
++                }
++                if (out.is_open() && (differs || rs - ns > 300))
++                    out << "CHK " << usr.cell->name.str(ctx) << " " << usr.port.str(ctx) << " "
++                        << usr.cell->type.str(ctx) << " router_clk "
++                        << (rt.clk.count(k) ? rt.clk.at(k).first.str(ctx) : std::string("(none)")) << " edge "
++                        << (rt.clk.count(k) ? rt.clk.at(k).second : -1) << " report_clk " << now.first.str(ctx)
++                        << " edge " << now.second << " router_slack " << rs << " report_slack " << ns << "\n";
++            } else if (ep && rtd && !rep) {
++                n_ep_extra++;
++                ep_extra[family(usr.cell, usr.port)]++;
++            }
++        }
++    auto classes = [](const std::map<std::string, int> &m) {
++        std::string s;
++        for (auto &e : m)
++            s += stringf(" %s=%d", e.first.c_str(), e.second);
++        return s.empty() ? std::string(" -") : s;
++    };
++    log_info("timeall audit: %d report endpoint(s) without a router setup check (of %d the report times, %d checked by "
++             "both):%s\n",
++             n_ep_missing, ep_report, ep_router, classes(ep_missing).c_str());
++    log_info("timeall audit: %d endpoint(s) checked against another clock net / edge than in the router:%s; %d with "
++             "the report's slack > 300 ps below the router's:%s\n",
++             n_clk_diff, classes(clk_diff).c_str(), n_slack_drop, classes(slack_drop).c_str());
++    log_info("timeall audit: %d report-timed sink(s) without a router setup slack:%s\n", n_sink_missing,
++             classes(sink_missing).c_str());
++    log_info("timeall audit: %d router-timed endpoint(s) the report does not time:%s; %d report-timed sink(s) added "
++             "after routing\n",
++             n_ep_extra, classes(ep_extra).c_str(), n_new);
++}
++
+ void XilinxImpl::postRoute()
+ {
+     pin_exchange();
+@@ -2581,6 +2687,8 @@ void XilinxImpl::postRoute()
+     }
+     if (timer_fix_mode != 0)
+         timer_fix_report();
++    if (getenv("NPNR_TIMEALL_AUDIT"))
++        timeall_audit();
+ 
+ 
+     if (args.options.count("hold-eval")) {
+diff --git a/himbaechel/uarch/xilinx/xilinx.h b/himbaechel/uarch/xilinx/xilinx.h
+index 0d10e75..a111da0 100644
+--- a/himbaechel/uarch/xilinx/xilinx.h
++++ b/himbaechel/uarch/xilinx/xilinx.h
+@@ -477,6 +477,12 @@ struct XilinxImpl : HimbaechelAPI
+ 
+ 
+     bool di2_early = false;
++
++
++    bool time_all_route = false;
++
++
++    void timeall_audit();
+     void dump_lutram_di(const std::string &file, bool with_hold);
+ 
+ 

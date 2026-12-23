@@ -17,9 +17,6 @@ for d in x_neg_pairs x_neg_bufg; do
   [ $d = x_neg_bufg ] && { CK=clk_g; BUF="    wire clk_g;
     BUFG u_bufg (.I(clk), .O(clk_g));"; }
   cat > $d/$d.v <<V
-// a (rising) -> b (falling): half period; b -> b2 (falling -> falling): whole period; b2 -> c (falling -> rising):
-// half period. 10 ns clock: 5 / 10 / 5 ns (UG903: the setup requirement is the time from the launch edge to the next
-// capture edge of the clock's waveform).
 module $d (input wire clk, input wire [3:0] sw, output wire [3:0] led);
 $BUF
     reg [7:0] a = 8'd0, b = 8'd0, b2 = 8'd0, c = 8'd0;
@@ -34,8 +31,6 @@ V
 done
 mkdir -p x_neg_inv
 cat > x_neg_inv/x_neg_inv.v <<V
-// As x_neg_pairs, but the falling-edge registers are rising-edge FDRE cells on an inverted copy of the clock (an
-// INV cell): the packer folds the inverter into the registers' clock pins (IS_C_INVERTED).
 module x_neg_inv (input wire clk, input wire [3:0] sw, output wire [3:0] led);
     wire clk_g, nclk;
     BUFG u_bufg (.I(clk), .O(clk_g));
@@ -59,9 +54,6 @@ V
 echo "$XDC" > x_neg_inv/x_neg_inv.xdc
 mkdir -p x_neg_bram
 cat > x_neg_bram/x_neg_bram.v <<V
-// A block RAM (RAMB18E1, port A, no output register) clocked on the falling edge (IS_CLKARDCLK_INVERTED), between
-// rising-edge registers: address -> RAM and RAM -> c are half-period paths. (yosys does not infer a block RAM for
-// a falling-edge read, so the cell is instantiated; the registers are kept so that synthesis leaves them.)
 module x_neg_bram (input wire clk, input wire [3:0] sw, output wire [3:0] led);
     (* keep *) reg [10:0] a = 11'd0;
     always @(posedge clk) a <= a + {7'd0, sw} + 11'd1;
@@ -82,8 +74,6 @@ V
 echo "$XDC" > x_neg_bram/x_neg_bram.xdc
 mkdir -p x_neg_dsp
 cat > x_neg_dsp/x_neg_dsp.v <<V
-// A DSP48E1 with its clock inverted (IS_CLK_INVERTED, P register only), between rising-edge registers: a -> DSP and
-// DSP -> c are half-period paths. Timed with -o hardblock-timing.
 module x_neg_dsp (input wire clk, input wire [3:0] sw, output wire [3:0] led);
     (* keep *) reg [7:0] a = 8'd0;
     always @(posedge clk) a <= a + {4'd0, sw} + 8'd1;

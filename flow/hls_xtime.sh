@@ -12,7 +12,7 @@ for n in "$@"; do
   names+=("${n}_placed")
 done
 SLOT_GAP_S=${SLOT_GAP_S:-5} bash "$ROOT/vivado/slot_run.sh" hls_xtime build_xtime.tcl build/hls_eval/xtime/src "${names[@]}"
-W=/mnt/c/Users/user/open-dfx-xc7-vivado/build/hls_xtime
+W="${OFX_WIN_HOME:-/mnt/c/Users/${HOME##*/}}/open-dfx-xc7-vivado/build/hls_xtime"
 for n in "${names[@]}"; do
   mkdir -p "$EV/xtime/out/$n"
   cp "$W/$n"/{status.txt,timing.rpt,util.rpt,place_missed.txt} "$EV/xtime/out/$n/" 2>/dev/null

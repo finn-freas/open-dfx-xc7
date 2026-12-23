@@ -55,7 +55,6 @@ module tb;
   ${m}_synx u2(.clk(clk), .we(we), .adr(adr), .dw(dw), .dr(r_synx));
   integer i, mism = 0, checked = 0, seed = 1;
   initial begin
-    // fill every address first, so no read returns the undefined power-up contents
     for (i = 0; i < 512; i = i + 1) begin we = 1; adr = i; dw = \$random(seed); #5 clk = 1; #5 clk = 0; end
     for (i = 0; i < $CYCLES; i = i + 1) begin
       we = (\$random(seed) & 3) == 0; adr = (\$random(seed) & 1) ? \$random(seed) : adr; dw = \$random(seed);

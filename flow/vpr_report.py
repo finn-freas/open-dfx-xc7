@@ -6,6 +6,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+from winpath import WIN_WORK
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import place_bench as pb
 import qor_bench
@@ -14,8 +16,8 @@ import place_compare as pc
 import exact_mode
 
 ROOT = qor_bench.ROOT
-EXACT = Path("/mnt/c/Users/user/open-dfx-xc7-vivado/build/exact")
-EXSRC = Path("/mnt/c/Users/user/open-dfx-xc7-vivado/designs/exact")
+EXACT = WIN_WORK / "build/exact"
+EXSRC = WIN_WORK / "designs/exact"
 DUMPS = ROOT / "build" / "vpr" / "dumps"
 VARIANTS = {"pl14_off_stub": "base (nextpnr static, stub)", "vpr_imp": "VPR (F4PGA options) + nextpnr rest",
             "vpr_imp_hi": "VPR --inner_num 5 + nextpnr rest"}

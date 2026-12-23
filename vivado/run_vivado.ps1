@@ -8,7 +8,7 @@ param(
 )
 
 $CONFIG = @{
-    WslProject = "\\wsl.localhost\Ubuntu\home\user\open-dfx-xc7"
+    WslProject = "\\wsl.localhost\Ubuntu\home\$env:USERNAME\open-dfx-xc7"
     WinWork    = "$HOME\open-dfx-xc7-vivado"
     VivadoDirs = @("C:\AMDDesignTools\2025.2\Vivado\bin", "C:\Xilinx\Vivado\2025.2\bin", "C:\Xilinx\2025.2\Vivado\bin")
     DryRun     = $true

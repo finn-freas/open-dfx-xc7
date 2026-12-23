@@ -7,9 +7,11 @@ import sys
 from collections import Counter
 from pathlib import Path
 
+from winpath import WIN_WORK
+
 CONFIG = {
     "root": Path(__file__).resolve().parent.parent,
-    "win_build": Path("/mnt/c/Users/user/open-dfx-xc7-vivado/build"),
+    "win_build": WIN_WORK / "build",
     "keep": ("*.bit", "*.rpt", "times.txt", "status.txt", "worst_paths.txt"),
     "tabbypy": "toolchain/openxc7/libexec/tabbypy3",
     "tilegrid": "toolchain/openxc7/share/nextpnr/external/prjxray-db/artix7/xc7a50t/tilegrid.json",

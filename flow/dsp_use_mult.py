@@ -6,12 +6,14 @@ import subprocess
 import sys
 from pathlib import Path
 
+from winpath import WIN_WORK
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import gap_report
 
 ROOT = Path(__file__).resolve().parent.parent
 CONFIG = {
-    "vivado_build": Path("/mnt/c/Users/user/open-dfx-xc7-vivado/build/dspum"),
+    "vivado_build": WIN_WORK / "build/dspum",
     "out": ROOT / "build" / "dfxgaps" / "dspum",
     "variants": ["none", "multiply", "dynamic"],
     "tabbypy": ROOT / "toolchain" / "openxc7" / "libexec" / "tabbypy3",

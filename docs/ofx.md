@@ -101,12 +101,14 @@ rms = { xor = "rm/rm_core_xor.v", andn = "rm/rm_core_andn.v" }
 | `include_dirs`, `defines` | include directories (relative to `ofx.toml`) and macros (`NAME` or `NAME=VALUE`) for either front end |
 | `constraints` | XDC files, concatenated in order |
 | `seed` | nextpnr seed (default 1); `ofx dfx build` passes it to every DFX place and route (`build_pr_native.py --seed`, candidate builds seed + 1000 k), and a DFX build made with another seed is not reused |
-| `seeds` | `"auto"` (default) or `"auto:N"`: place and route `seed` alone, and only when it misses timing (worst clock below its target) or fails, also seeds `seed`+1 .. `seed`+N-1 (N default 3) and keep the best; a number N: always place and route seeds `seed` .. `seed`+N-1; `1`: one seed, no `seeds/` directory. The seeds run in parallel (up to `OFX_SEED_JOBS`, default 4, at once) and the one with the best routed Fmax (worst clock relative to its target) is kept; the runs are in `build/impl/seeds/`, the choice in `seeds.json`. Best of 3 raised Vivado-timed Fmax by 2.8 % on average over rv_soc / bram / rv_big / rv_mul (exact placement import, every 3-of-6-seed subset), best of 4 by 3.7 %; each extra seed costs one more nextpnr run. When no seed finishes with exit 0 (every one misses timing or leaves hold violations), the best finished one by `flow/keepbest.py`'s rank (hold closed first, then the highest worst-clock Fmax / target) is installed in `build/impl/` (routed json, FASM, report, log, its non-zero `nextpnr.rc`; `seeds.json` gets `"missed": true`) and the build ends failed as a single seed that misses does; before, nothing was installed. With the default nextpnr options (our timer, 17 designs, 195 runs at targets most runs miss) best of 3 is +2.7 % over the first seed (t 5.7), best of 2 +1.6 % (t 7.4). Without a clock constraint the target is the `--freq` default, 100 MHz |
-| `seeds_parallel` | `false` (default) or `true`, with `seeds = "auto"` / `"auto:N"` only: all N seeds start at once when MemAvailable holds 2 GB per seed plus 2 GB (else the first seed runs alone, as without the key). `seed` is still kept when it meets timing, and otherwise the same seed as without the key, so only the wall time (and `seeds.json`, which lists every run) changes: a build whose first seed misses takes about one nextpnr run instead of two (x1.1 against x2.1 of a single run), one whose first seed meets runs N-1 seeds for nothing |
+| `seeds` | `"auto"` (default) or `"auto:N"`: place and route `seed` alone, and only when it misses timing (worst clock below its target) or fails, also seeds `seed`+1 .. `seed`+N-1 (N default 3) and keep the best; a number N: always place and route seeds `seed` .. `seed`+N-1; `1`: one seed, no `seeds/` directory. By default one of the later seeds is replaced by the first seed on the folded netlist, and one is placed with timing-driven global placement, where they apply ("The folded member" and "The tdgp placer member" below). The seeds run in parallel (up to `OFX_SEED_JOBS`, default 4, at once) and the one with the best routed Fmax (worst clock relative to its target) is kept; the runs are in `build/impl/seeds/`, the choice in `seeds.json`. Best of 3 raised Vivado-timed Fmax by 2.8 % on average over rv_soc / bram / rv_big / rv_mul (exact placement import, every 3-of-6-seed subset), best of 4 by 3.7 %; each extra seed costs one more nextpnr run. When no seed finishes with exit 0 (every one misses timing or leaves hold violations), the best finished one by `flow/keepbest.py`'s rank (hold closed first, then the highest worst-clock Fmax / target) is installed in `build/impl/` (routed json, FASM, report, log, its non-zero `nextpnr.rc`; `seeds.json` gets `"missed": true`) and the build ends as a single seed that misses does (with `[build] bitstream_on_miss`, the default, and hold closed, its bitstream is written, a CRITICAL WARNING printed and the exit status is 3; see "Timing not met"); before, nothing was installed. With the default nextpnr options (our timer, 17 designs, 195 runs at targets most runs miss) best of 3 is +2.7 % over the first seed (t 5.7), best of 2 +1.6 % (t 7.4). Without any clock constraint (no `[clocks]` entry, no `create_clock` in the XDC) the build runs as fast as possible: `"auto"` / `"auto:N"` then runs every seed (all at once when MemAvailable holds 2 GB per seed (or 100x the netlist JSON size) plus 2 GB, as with `seeds_parallel`, else the first seed and then the others) and keeps the one with the best worst-clock Fmax; a number N and `keep_best` run as above (see "No clock constraint: as fast as possible") |
+| `seeds_parallel` | `false` (default) or `true`, with `seeds = "auto"` / `"auto:N"` only: all N seeds start at once when MemAvailable holds 2 GB per seed (or 100x the netlist JSON size, when more) plus 2 GB (else the first seed runs alone, as without the key). `seed` is still kept when it meets timing, and otherwise the same seed as without the key, so only the wall time (and `seeds.json`, which lists every run) changes: a build whose first seed misses takes about one nextpnr run instead of two (x1.1 against x2.1 of a single run), one whose first seed meets runs N-1 seeds for nothing |
 | `build_dir` | default `build` |
 
 `[clocks]`: `port = period_ns`. A `create_clock` is added for a port that no XDC already constrains, and the
-fastest clock sets nextpnr's `--freq` (default 100 MHz when `[clocks]` is absent).
+fastest clock sets nextpnr's `--freq` (default 100 MHz when `[clocks]` is absent: it times every clock without a
+`create_clock`). A project without any clock constraint (no `[clocks]` entry and no `create_clock` line in its XDC
+files) is built as fast as possible, see "No clock constraint: as fast as possible".
 
 XDC objects are found by Vivado's names: a register by `<reg>_reg` / `<reg>_reg[3]` (`u0/cnt_reg[3]` one level down,
 `ch[0].u/q_reg[0]` in a generate scope), its pins by the primitive's pin names (`div_reg/Q`, `cnt_reg[0]/C`). An XDC
@@ -242,22 +244,126 @@ right before synth_xilinx's `map_ffs` step: a synchronous set / reset whose net 
 CARRY4, not a flip-flop, a port or a hard block) and reaches at most N flip-flops is unmapped into the D logic
 (`dfflegalize ... -minsrst N+1` on that selection; existing yosys passes only), so abc9 maps it into the D LUT and the
 slice SR pin stays unused. Asynchronous set / reset is never touched. A folded set flip-flop whose power-up value is
-undefined gets INIT 1 (the power-up of the FDSE it was); every other flip-flop keeps its INIT. One synthesis, no
-model and no extra yosys run (unlike `ctl2d`). A folded flip-flop whose enable has lower priority than its
+undefined gets INIT 1 (the power-up of the FDSE it was); every other flip-flop keeps its INIT. One synthesis and no
+model (unlike `ctl2d`). A folded flip-flop whose enable has lower priority than its
 set / reset (the usual form) loses its CE pin as well: the enable becomes a feedback mux in the D logic. The measured
-setting is `reset_fold = 1`.
+setting is `reset_fold = 1`. The fanout limit N counts every flip-flop of the design on that set / reset bit
+(dfflegalize counts the whole module, guarded flip-flops included), not only those left after the guards: e.g. a
+reset net that reaches one keep flip-flop and one other flip-flop folds nothing at N = 1 (count 2), and folds the other
+one at N = 2.
+Which flip-flops fold is found on a trial copy of the design, and only those are rewritten. Where nothing folds the
+build synthesizes the design again without the fold step and uses that netlist, byte for byte the one without
+`reset_fold` (the fold step's own commands reorder yosys' internal names even when they change nothing, and abc9
+then maps a different netlist: serv, or1200 and blob_merge before this rule). To keep that cheap the build's
+folded synthesis stops right after the fold decision when the fold list is empty (`select -assert-any` on it, before
+abc9; not with `reset_fold_ce`), so such a build pays the front of one more synthesis, not a whole one;
+`rfold.json` then has "stopped_early".
 
-Guards: never folded are flip-flops with ASYNC_REG, keep or dont_touch on the cell or on its Q wire, the flip-flop fed
-by an ASYNC_REG flip-flop's Q (a synchroniser stage), and any flip-flop whose Q drives a flip-flop D pin (shift-register
-guard: a folded chain head would become a plain flip-flop that xilinx_srl could pack into a shift register). The
-fanout limit N is counted among the flip-flops left after the guards. `reset_fold_ce = true` does the same for clock
-enables (not recommended: not measured on Vivado's timer; on our own timer it cost hft_tick 10.7 % in one
-screen run, seed 1, `reset_fold = 4`, before the guards). Refused with an
+Guards: never folded are flip-flops with ASYNC_REG, keep, dont_touch or IOB (attribute names in any letter case:
+KEEP, Keep ...) on the cell or on its Q wire, the flip-flop fed by an ASYNC_REG flip-flop's Q (a synchroniser stage),
+any flip-flop whose Q drives a flip-flop D pin (shift-register guard: a folded chain head would become a plain
+flip-flop that xilinx_srl could pack into a shift register), any flip-flop whose D an input buffer drives (an input
+register: nextpnr packs it into the IOB only while its D comes from the IBUF alone, and an IOB TRUE in the XDC is not
+visible to yosys), and any flip-flop whose set / reset net (or the register itself) a `-through` of the XDC names
+(`get_nets`, `get_pins`, `get_cells`; the net then survives synthesis, so the constraint still finds it). The XDC is
+read as nextpnr reads it: a comment runs from `#` to the end of the line, and a line that then ends in a backslash
+continues on the next one. Only nets that drive a set / reset pin directly are protected this way; a `-through` on a
+net further upstream of the reset logic is not looked at. A
+`-through` ofx cannot resolve by name (nested commands, `-of_objects`, `-filter`) gets a WARNING; the net it means
+may be folded, and nextpnr then reports that the constraint matches no pin. Synchronisers without ASYNC_REG (H3): a
+flip-flop whose D is the Q of a plain flip-flop (no set / reset / enable) that is itself fed straight from an input
+buffer or a flip-flop Q is not folded (stage 2 of a synchroniser: a fold would put a LUT in front of D inside the
+metastability window). The guard cannot tell a synchroniser from a same-clock pipeline of the same shape, so it also
+keeps such a pipeline tail's reset: on the pool it costs rv_soc, rv_mul and rv_big one fold each (the UART's `valid`,
+the flip-flop after its two-stage `rx` synchroniser); CONFIG["reset_fold_sync_guard"]
+= 0 turns it off. A narrower variant (guard only where stage 1 is fed from an input buffer or from a flip-flop of
+another clock) would keep those three folds; it is not built (yosys select cannot compare two flip-flops' clocks; it
+would need the xilinx_asyncreg plugin to tag the stages). Marking synchronisers with ASYNC_REG (RTL or XDC) remains the reliable way. `reset_fold_ce = true` does the
+same for clock enables (not recommended: not measured on Vivado's timer; on our own timer it cost hft_tick 10.7 % in
+one screen run, seed 1, `reset_fold = 4`, before the guards). Refused with an
 error: `reset_fold_ce` without `reset_fold = N > 0`, `reset_fold` together with `ctl2d` (both fold at `map_ffs`, and
 ctl2d would find nothing left to select), and a value that is not a whole number >= 0. With the key absent the yosys
-script, the plan and the netlist are those without it (byte-identical yosys JSON on bram, rv_soc, rv_mul, rv_big and
-hft_tick). Not applied to `ofx dfx` builds (their synthesis does not use this script; no warning is printed).
-`flow/reset_fold_test.py` checks the refusals and the guards on an edge design.
+script, the plan and the netlist are those without it. Not applied to `ofx dfx` builds (their synthesis does not use
+this script; no warning is printed).
+
+In-build check and fold log: wherever something folds, a second yosys process checks the fold step alone (the design
+right before and right after it, flow/rfold.py): every flip-flop's hardware power-up value bit by bit, then
+equiv_make / equiv_struct / equiv_simple / equiv_induct with `equiv_status -assert`. The power-up compare reads the
+init value per net (any wire of a flip-flop's Q net: yosys may keep it on another alias after the fold). A check that
+fails, errors or uses more than its CPU-time bound prints why ("in-build check TIMED OUT: ... CPU-time bound ...;
+fold not applied, the unfolded netlist is kept") and the build synthesizes the netlist again without the fold step (the same
+netlist as a build without `reset_fold`) and goes on with it. The bound is CPU time, not wall time, so a loaded
+machine does not change which netlist a build gets. The bound scales with the design: 120 s + 10 s per MB of the
+design right before the fold (`rfold_pre.il`), at most 1800 s (rv_soc: 8 MB, 202 s bound, about 4 s used; lstm: 91 MB,
+1026 s bound, 166 to 299 s used; mcml: 168 MB, the 1800 s cap, 249 s used); `OFX_RFOLD_CHECK_S` sets it outright. A
+check that is still under its CPU bound after ten times as
+many wall-clock seconds, at most its CPU bound + 1200 s (starved or stuck; at the 1800 s cap a build waits at most
+50 min), is ended with the verdict "starved" in `rfold.json` and a WARNING, and the
+build goes on with the unfolded netlist (a fold never fails a build; only a failing synthesis does). INIT guard: when
+the check fails on the power-up value of folded flip-flops alone (the rest proven), those flip-flops are left out and
+the fold step runs once more without them (`rfold_skip.txt`, the first run's log in `yosys.init1.log`); that netlist
+is checked again and kept only if proven; the line and `rfold.json` ("init_skipped") say how many were left out.
+`rfold.json` vouches for the netlist by its sha256: a
+folded netlist only after its check proved the fold, the netlist without the fold step only after that synthesis
+finished. A build that finds a `<top>.json` no finished record vouches for (a build cut off during the check or the
+resynthesis, a netlist copied in) synthesizes it again ("[redo] yosys") instead of using it. The build prints one
+line per synthesis ("reset_fold: K flip-flop(s) folded
+on M set / reset net(s) ..., in-build check proven ..."), appends it to `yosys.log` and writes `rfold.json` next to
+the netlist (candidates, folded count, the folded flip-flops, the count per set / reset net, the guards' counts, the
+check, `netlist` = "folded" / "unfolded"); `ofx_defaults.json` gets `reset_fold_result` {folded, netlist, check,
+and where the fold was not applied `fold_not_applied` with the reason}, `ofx report` prints it, and
+`ofx.cli.fold_count(<impl>)` returns (count, netlist): a count of 0 means the fold changed nothing.
+
+Seeds with the fold: where the netlist is folded (count > 0, check proven), the second member of the seed list is
+the UNFOLDED netlist at the first seed, in place of the last seed: seed-1 run = folded; on a timing miss under
+`seeds = "auto"` (3): seed 1 unfolded and seed 2 folded; in the as fast as possible mode and with
+`[project] seeds = N` (all run) the same members from the start; a single run (`seeds = 1`) is folded. The unfolded
+netlist is synthesized only when its member runs (one more yosys run, in `yosys.unfolded.log`). The best member is
+kept as among seeds (a tie keeps the folded netlist); when the unfolded one wins it becomes `<top>.json` (the folded
+one stays as `<top>.folded.json`, `rfold.json` "installed": "unfolded"). The run budget is unchanged: the fold
+replaces a seed, it never adds a place-and-route run. With the synthesis selector's two netlists (`synth_select`,
+P and S1) each arm builds its own member list from its own netlist's fold, so a miss costs 2 arms x the seeds, as
+without the fold. `keep_best` seed lists keep their seeds, all folded. Nothing of this happens where the count is 0.
+Where the unfolded member cannot run although the netlist may be folded (`keep_best` seed lists, a netlist given
+with `--json` as by `ofx build --incremental`, a build folder without `rfold.json`), the build says so in one line.
+The default: `reset_fold_default` in `ofx/defaults.py` CONFIG is the N of a build without the key (0: seed 1 is the
+unfolded netlist); setting it to 1 makes the folded netlist seed 1 (not for `ctl2d` builds, which keep their own
+fold).
+
+The folded member (the default shape, `reset_fold_member2` in `ofx/defaults.py` CONFIG, 1):
+a build whose `[build]` has no `reset_fold` key (and no `ctl2d`) keeps the unfolded netlist as seed 1, so a build
+that meets timing on seed 1 is the build without the fold, byte for byte. When seed 1 misses timing under
+`seeds = "auto"` (in the as fast as possible mode, with `seeds_parallel` and with `[project] seeds = N` from the
+start), the second member is seed 1 on the netlist of the same synthesis with the fold step (`reset_fold = 1`),
+synthesized then in `<impl>/fold_member/` and checked in-build like any fold (INIT guard included), where something
+folds and the check proves it; otherwise (nothing folds, check failed, past its bound, starved, synthesis failed) the
+build says why in one line and the second member is the plain second seed, as without the switch. Member 3 is the
+next plain seed, or with the tdgp placer member (`tdgp_member`, see "The tdgp placer member" below) that member on the
+folded netlist; where the folded netlist cannot be used the tdgp member takes the second slot. No place-and-route
+run is added. The best member is kept (a tie keeps the build's netlist); when the
+folded one wins it becomes `<top>.json` (the build's own one stays as `fold_member/<top>.unfolded.json`,
+`fold_member/rfold.json` "installed": "folded"), and a later redo of place and route starts from the build's own
+netlist again. The member is made again unless `fold_member/rfold.json` has the same member key (sha256 of the
+member script, the build's own netlist, the fold check and gt_json_defaults code, the yosys version and its plugins):
+then a proven netlist, or a verdict of "nothing folds" / "check failed", is reused without a new synthesis. Any
+exception while it is made (a full disk, a permission error) is the verdict "error" with its text: the member is
+then the plain seed, never a failed build. Where the seeds start at once (`seeds_parallel`, the as fast as possible
+mode) the memory gate counts the member's synthesis and check too (at least 2 GB; mcml peaked at 2.47 GB). When the
+folded member is kept, `versions.json` "synth" names the member's script. `seeds.json` "fold_member" and `ofx_defaults.json` "reset_fold_member" record the fold count, the check
+and why the fold was not used; `ofx report` prints it. With `synth_select` each arm makes its own folded member from
+its own script (2 arms x 3 runs at most, as before). Not with `keep_best` seed lists, `ofx build --incremental`,
+`seeds = 1` or a build with `reset_fold` in `[build]`: `reset_fold = 0` there turns the member off for that project,
+`reset_fold = N` gives the explicit shape above. `reset_fold_member2 = 0` gives the seed list of a build without it,
+byte for byte. The switch is in the build key only when it differs from the shipped value (1;
+`reset_fold_member2_keyfree`): builds at 1 keep their keys (an install rebuilds nothing), and setting it to 0 (or
+another N) builds every project again, so no folder keeps a folded member's netlist. A custom synthesis script
+without a single synth_xilinx range that holds map_ffs gets no member, with one line saying why. An XDC
+`-through` the fold cannot resolve by name gives a WARNING (set `reset_fold = 0` to turn the member off). `flow/reset_fold_test.py` checks the keys, the guards (also with each guard taken out:
+`--without iob|keep|xdc|negedge|xdcjoin|sync|trust|init` must fail), the in-build check and its fallbacks, the record
+that vouches for the netlist (a build killed during the check), the CPU-time bound; `flow/reset_fold_fuzz.py` runs
+random designs through the shipped script (proof from power-up incl. falling-edge flip-flops, co-simulation, three
+broken folds that must be caught) and fixed INIT cases (set flip-flops with INIT 1 / x / 0, reset ones with INIT 0 / 1,
+behind submodule ports; `--without init` must fail them); run both after every yosys or plugin change.
 
 Evidence (`reset_fold = 1` against the same build without it): Vivado timer, our placement and routing imported (a
 run counts only if the import of both arms was faithful), seeds 11, 12 and 13, both arms with every other option on
@@ -274,17 +380,17 @@ separate rule written before they ran) gave +2.2, +2.9 and +9.9 % (mean +5.0 %);
 were not part of it, and raygentop has no valid run). With one netlist per arm the seeds vary placement and
 routing only, not the synthesis. No counted run had a hold violation that the build without the option did not have. Every
 timed netlist with the option was proven equivalent from power-up to the one without it (flow/ctl2d_equiv.py, strict
-register correspondence; its negative controls did not prove). A build with the option runs no equivalence check;
-the proofs above were run by hand with flow/ctl2d_equiv.py. That checker cannot prove a folded falling-edge flip-flop
-(it reports NOT PROVEN); such folds are covered by simulation only. axi_xbar was proven on copies of both netlists
-with the $print cells removed. The option can change a netlist even where it folds
-nothing (abc9 then maps a reordered netlist: raygentop, or1200 and others), so it is opt-in.
+register correspondence; its negative controls did not prove); the proofs above were run by hand with
+flow/ctl2d_equiv.py, which now also proves folded falling-edge flip-flops. axi_xbar was proven on copies of both
+netlists with the $print cells removed. Those measurements predate the trial-copy fold: then the option changed a
+netlist even where it folded nothing (abc9 mapped a reordered netlist: raygentop, or1200, mkpktmerge, blob_merge);
+now such netlists are the ones without the option.
 
 ### Hold fix (`hold_fix`): default warnings, `true` = failing verdict
 
 - `hold_fix` not set (the default, with an install whose nextpnr has `-o hold-warn`, on xc7a35t-1 / xc7a50t-1): the
   hold model and the fix run (`-o hold-model -o hold-fix -o hold-fix-search -o hold-warn`, and `-o hold-noclock` /
-  `-o hold-shared-pin` when the install's nextpnr has them, see below); what the model leaves after
+  `-o hold-shared-pin` / `-o hold-reuse` / `--router2-opt timeAll=1` when the install's nextpnr has them, see below); what the model leaves after
   the fix is printed as warnings (count and the five worst; checks the model cannot bound are listed on their own)
   and does not fail the build. It adds 0-30 s of nextpnr time on small designs and several minutes on designs
   with many LUT-RAMs (hft_tick: about 3.6 -> 9-11 min for the whole build). On other parts, with an older
@@ -466,6 +572,9 @@ static placer and the hold fix of the release defaults:
   one run is about 1.5 %, so the gain is in the mean, not in every build.
 - Cost: the router takes about 1.5 times as long (router2 time on the 15 runs 489 s -> 736 s in all).
 - Without the options of 0064 and 0065 the placement, routing and FASM are those of patch 0063.
+- Key `blk=1` (patch 0089): the arcs with an end on a movable DSP48E1 / RAMB18E1 / RAMB36E1 get no pull until the
+  DSP / BRAM legalisation step. `ofx` uses this setting with `blk=1` as its tdgp placer member (see "The tdgp placer
+  member" below), not as a default for every run.
 
 ### Opt-in, nextpnr only: timing-driven negotiation and LUT pin re-choice after routing (`tdNeg`, `pinRoute`)
 
@@ -545,6 +654,84 @@ line).
   -155 ps, against 14 without the option; Vivado found none failing). Not measured together with the 0066 router
   passes.
 - Without the option the placement, routing and FASM are those of patch 0066.
+
+### Hold-fix passes that run again reuse their detours (`-o hold-reuse`, passed by `ofx` with the hold fix)
+
+`-o hold-reuse` (patch 0086) acts only with the hold model and the hold fix. `ofx` passes it with the hold fix
+(`hold_fix` unset, `"warn"` or `true`, on the parts the hold model is measured for) when the install's nextpnr has
+the option, right after `-o hold-shared-pin`; a nextpnr without it gets the line without it. It has no `[build]` key
+of its own (`hold_fix = false` drops it with the other hold options; the switch `hold_reuse` in `ofx/defaults.py`
+CONFIG, 1, set to 0 gives the line without it) and `ofx dfx` builds do not get it. The build key changes once. On a direct build pass it with `flow/build_openxc7.py --opt hold-reuse` (or on the nextpnr command
+line).
+
+- What it does: undo by target (patch 0061), the hold-undo bisect and a pass held out under `-o hold-converge` put
+  back the routing of before the pass and run the pass again, which searched every hold detour again. With the
+  option, when the detour step starts from the same routing and placement as the run before, a detour search whose
+  inputs did not change (same target, its net untouched, no wire in its search box changed by a search that differs
+  between the two runs) binds the detour of the run before again instead of searching.
+- Measured (our timer, 20 pairs with and without the option on hft_tick, mkpktmerge, bram, rv_soc, or1200, fir and
+  raygentop, 19 of them with the `ofx` default nextpnr options): the FASM is the same in every pair. Hold-fix time
+  -24 to -27 % on builds whose passes run again (hft_tick seed 232: 612 -> 445 s, build 890 -> 736 s; mkpktmerge
+  seed 321 without `-o hold-shared-pin`: -24 %), no change on the others.
+- Exception: with `hold_fix_budget` (`-o hold-fix-budget`, opt-in) the fix stops on time, and with reuse it gets
+  further within the same budget, so the FASM can differ from a run without reuse there. Without a budget it is exact.
+
+### Endpoints of the final report timed from routing on (`--router2-opt timeAll=1`, passed by `ofx` with the hold fix)
+
+`--router2-opt timeAll=1` (patch 0088) acts only with `-o hold-model`. `ofx` passes it with the hold fix (`hold_fix`
+unset, `"warn"` or `true`, on the parts the hold model is measured for) when the install's nextpnr has it, right
+after `-o hold-reuse`; the switch `time_all` in `ofx/defaults.py` CONFIG (1) set to 0 gives the line without it.
+`ofx dfx` builds do not get it. The build key changes once: with an install whose nextpnr has the option (and
+`-o hold-reuse`, and the tdgp member below) every project on the hold-fix line is built again once; projects off
+that line (`hold_fix = false`, other parts) keep their key and their outputs.
+
+- What it does: under `-o hold-model` the final timing report times three endpoint classes the chipdb leaves untimed:
+  the LUT-RAM / SRL data input DI2, the RAMB36 address halves without a chipdb arc (mirrored from the other half) and
+  the clocked LUT outputs of LUT-RAM / SRL with a constant read address. Without the key these were timed only from
+  postRoute on, so the router (and critReroute, tdNeg, pinRoute, pin exchange) treated their arcs as non-critical
+  while the report timed them. With the key they are timed from preRoute on. It includes the routing, hold-fix and
+  report part of `-o di2-timed-early` (that option also times DI2 during placement).
+- Which builds it changes (report endpoints the main router never checked without it, the `ofx` default line, seed
+  2001): mkpktmerge 1824, bgm 107, rv_big 52, bram 49, rv_soc 38, rv_mul >= 38 (the first audit's method counted too few), or1200 32, fir 2, vexriscv 2. Designs
+  with none of these endpoints (aes, blob_merge, diffeq2, epfl_mult, hft_tick, sha256, vtr_sha) give the same FASM.
+- Measured (our timer, 17 designs x 3 seeds, same placement on both sides): bgm 43.07 -> 49.92 MHz (the vendor timer
+  has the same SRL D endpoint class worst without the key); without bgm the mean is +0.2 %; bram -1.2 %, fir -0.8 %
+  (the router now serves endpoints it ignored). It is a correctness fix, not an Fmax option.
+- `NPNR_TIMEALL_AUDIT=FILE` (report only) writes the report endpoints the router had no setup check for.
+
+### The tdgp placer member of a build that misses timing (`tdgp_member` in `ofx/defaults.py`)
+
+When seed 1 misses timing under `seeds = "auto"` (from the start in the as fast as possible mode, with
+`seeds_parallel` and with `[project] seeds = N`), one member of the seed list places with timing-driven global
+placement and the block-arc rule (patch 0089) instead of being a plain seed:
+`--placer-static-tdgp 64:te=200:tau=100:cap=256:lord=1:blk=1 -o lane-x-o5carry-check -o hold-we-group` (the
+setting measured as a member; `lane-x-o5carry-check` is part of the member only). No place-and-route run is added
+and seed 1 is never the member, so a build that meets timing on seed 1 is unchanged. The slots:
+
+- reset_fold's folded member in use (something folds and the check proves it): member 2 = seed 1 on the folded
+  netlist, member 3 = seed 2 with the tdgp member on the folded netlist (`seeds/s2fp`).
+- otherwise (nothing folds, the fold not proven, no folded member): member 2 = the last seed with the tdgp member on
+  the build's netlist (`seeds/s3p` with 3 seeds), member 3 = the plain second seed. With 2 seeds the folded member,
+  when in use, takes the second slot and there is no tdgp member.
+- with `reset_fold = N` in `[build]` (seed 1 folded, member 2 the unfolded netlist): member 3 = seed 2 with the tdgp
+  member on the build's (folded) netlist.
+- with `synth_select` (two netlists placed and routed, the faster kept): each arm has its own seed list with the same
+  slots, so at most 2 arms x 3 runs as before.
+
+The best run is kept as among seeds (a tie keeps the plain run; a run that ends hold-open loses to any run that
+closed). `seeds.json` marks the member's run with `"member": "tdgp"` and, when it is kept, `"kept_member"`. It runs
+only on the measured line: `placer_tuning` (the static placer on a calibrated part) with `route_bundle` and the hold
+fix, and with a nextpnr that has the key; elsewhere the plan has no member. Not with `keep_best` seed lists or
+`ofx build --incremental`. The switch `tdgp_member` (1) set to 0 gives the seed list of a build without it and the
+build key of a build without it. Wall time: on a miss the tdgp member on the folded netlist waits for the folded
+member's synthesis and check (both use that one netlist), so with `seed_jobs` >= 2 a fold design's miss path takes
+that much longer than before, where the plain second seed started at once; the run count and the results do not
+change. With the member in use the `ofx report` line of the folded member, `seeds.json` and `fmax_mode.json` name
+the member when its run is kept. Measured as a best-of-3 member (our timer, build/tconf, fresh seeds 2007-2009 on
+17 designs): mixed gain +1.74 %, +1.29 % without the best design, hold-out designs +0.29 %; 8 designs gain >= 1 %; no
+run left hold open. On a direct build: `flow/build_openxc7.py --seeds 3 --seeds-auto
+--placer-member-arg=--placer-static-tdgp --placer-member-arg=64:te=200:tau=100:cap=256:lord=1:blk=1 ...`
+(`--placer-member-name` names it).
 
 ### Opt-in, nextpnr only: LUT-RAM data input DI2 timed from placement on (`-o di2-timed-early`)
 
@@ -698,7 +885,8 @@ seeds, and the best of all of them is installed.
 
 - Cost: keep_best times the place-and-route time (and with `keep_best_synth` the number of mappings times that);
   nothing else changes. Failed variants are skipped with a warning; the build fails when all fail, or when the best
-  variant itself misses its clocks, as a single build does.
+  variant itself misses its clocks, as a single build does (with `bitstream_on_miss`, the default, a best variant that
+  misses setup timing only gets its bitstream and the build exits 3; see "Timing not met").
 - Selection is by our own post-route timer (nextpnr), not Vivado. A variant whose nextpnr run failed for any reason
   other than a missed clock constraint or hold violations (a failed max-delay check, another error) ranks after all
   others and is installed only when nothing else exists. Among the rest: hold violations left by the hold fix pass a
@@ -715,6 +903,102 @@ seeds, and the best of all of them is installed.
 - Not available for `[dfx]` projects (the key is refused: the static design and the modules must be built
   consistently), and not together with `[project] seeds`, which is the older seed sweep (`seeds = N` keeps the best
   routed Fmax of N seeds without the report, ranking or hold rule).
+
+### Timing not met: bitstream anyway, exit status 3 (`bitstream_on_miss`)
+
+```toml
+[build]
+bitstream_on_miss = false      # optional: no bitstream when timing is missed (exit 1), as before; default true
+```
+
+When the nextpnr run `ofx build` keeps (the single seed, the best of `seeds`, the `keep_best` winner, or the kept
+`synth_select` arm) misses setup timing on a clock and nothing else is wrong (hold closed, no other nextpnr error:
+`flow/keepbest.py` `timing_miss`), the FASM, frames and bitstream are written anyway, as Vivado writes a bitstream
+for a design that misses timing. The build prints
+
+```
+CRITICAL WARNING: timing not met (achieved 71.90 MHz, target 100.00 MHz); bitstream written anyway
+```
+
+(with several clocks: the worst one relative to its target, its name and how many other clocks missed) from
+`flow/build_openxc7.py` and once more under the `ofx build` summary, and exits with status 3, so a script that
+checks for 0 does not take it for a pass. A run with hold violations left by the hold fix, a crash, a run cut off or
+any other nextpnr error gets no bitstream, as before. `nextpnr.rc` keeps nextpnr's own exit status (1), so the next
+`ofx build` of the unchanged project places and routes again, as it did after a miss before.
+
+Exit status of `ofx build`:
+
+| status | meaning |
+|---|---|
+| 0 | built; every clock met its target (or no clock constraint, see below), bitstream in `build/impl/` |
+| 3 | built, but setup timing missed with hold closed; bitstream written anyway (CRITICAL WARNING); with `bitstream_on_miss = false` this is 1 and there is no bitstream |
+| 1 | failed: an error in any step, hold violations left, a nextpnr failure other than a missed target, or a miss with `bitstream_on_miss = false`; no new bitstream |
+| 2 | command-line usage error (argparse) |
+
+`flow/build_openxc7.py` behaves the same with `--bitstream-on-miss` (which `ofx build` passes unless the key is
+false); without the flag it keeps its old behaviour (exit 1, no bitstream, on a miss), so benches that call it
+directly are unchanged. The key is not part of the build key and changes nothing for a build that meets timing.
+
+### No clock constraint: as fast as possible
+
+A project without any clock constraint (no `[clocks]` entry, no `create_clock` line outside a comment in its XDC
+files) has no timing target to meet: `ofx build` then builds it for the highest Fmax it can get and never fails on
+timing. It prints one line saying so, e.g.
+
+```
+ofx: no clock constraint (no create_clock in the XDC, no [clocks] in ofx.toml): as fast as possible mode: nextpnr runs at a nominal 500 MHz target for every clock (...); all 3 seeds run (in parallel when memory allows) and the fastest is kept; a timing target missed is no failure (exit 0 when hold is closed), the achieved Fmax per clock is reported
+```
+
+and passes `--fmax-mode` to `flow/build_openxc7.py`:
+
+- nextpnr runs with `--freq 500` (`CONFIG["fmax_freq_mhz"]`; `OFX_FREQ_MHZ` does not apply in this mode), a
+  target above what most designs reach on these parts, so the timing-driven steps (placement, critical-cell
+  re-placement, routing, the post-route passes) keep working on the critical paths; with a target that is met,
+  stock nextpnr gives every arc criticality 1 and those steps stop favouring the critical paths. A clock that does
+  reach 500 MHz (small designs do; a review build had an MMCM output at 817 MHz) simply passes. nextpnr exits 1 on
+  the missed nominal target; a run that missed it only (hold closed, no other error) counts as a finished run,
+  written to FASM, frames and bitstream, and the build exits 0. A missed setup check between two related clock
+  events (`Max frequency for posedge clk -> negedge clk`, `Max delay for posedge c1 -> posedge c2` between clocks
+  of one primary) counts as such a setup miss too, as with `bitstream_on_miss`; a failed `set_max_delay` / I/O delay
+  check or any other error still fails the build.
+- `seeds = "auto"` (the default) runs every seed (default 3), all at once when MemAvailable holds 2 GB per seed (or 100x the netlist JSON size) plus
+  2 GB (the `seeds_parallel` gate), else the first seed and then the others, and keeps the one with the best
+  worst-clock Fmax (`seeds.json` gets `"fmax_mode": true`). Under `synth_select` both arms do this; the arms run side
+  by side only when memory holds both arms' seeds (`select_jobs`). A number `seeds = N` and `keep_best` keep their
+  rules; `seeds = 1` is one run.
+- A run with hold violations left, a crash or another nextpnr error still fails the build without a bitstream.
+  This is stricter than a constrained build that meets its target: there nextpnr exits 0 and the hold fix's
+  warnings (`hold_fix` default) do not stop the bitstream, while in this mode nextpnr always exits non-zero on the
+  nominal target and a run with hold violations left is not counted as finished. Hold at the 2 ns nominal period:
+  the hold fix's setup guards are relative to the setup WNS at its entry, so the uniform shift is neutral; checked
+  on mkpktmerge, 2 seeds (464 / 459 and 725 / 661 hold violations fixed at 100 / 500 MHz, 0 left, setup cost 0 ps) and on all 24 runs
+  of the measurement below.
+- `[build] bitstream_on_miss` has no effect in this mode (a missed nominal target is no failure either way).
+- The end of the build prints the achieved Fmax per clock (`no clock constraint: built as fast as possible
+  (nominal target 500 MHz ...); achieved Fmax: clk 74.10 MHz`) and writes it to `build/impl/fmax_mode.json`; `ofx
+  report` / `ofx build` show each clock as `(no clock constraint; nominal target 500.00 MHz)` instead of FAIL, and
+  the log-only `ofx timing` summary does not count it as failing. The per-endpoint report of `[timing]
+  report_paths` still shows setup slack against the nominal target, says so, and fails (`ofx timing` exit 1) on hold
+  violations only. nextpnr's "clock has no timing constraint and will be timed at the default" warning is shown as a
+  plain WARNING naming the mode, not as a CRITICAL WARNING.
+- Measured (build/fastmode/meas: the `ofx` default nextpnr line on fixed netlists, the XDC without `create_clock`,
+  6 designs x 2 seeds): a nominal 500 MHz against today's 100 MHz default gave +0.6 % mean worst-clock Fmax, a
+  noise-level gain (or1200
+  +3.2 / -0.8 %, aes +0.6 / -0.1 %, vexriscv +1.3 / +2.2 %, rv_big -0.7 / +1.7 %; diffeq2 and fir identical
+  routing), +1.1 % on the designs above 100 MHz, where 100 MHz is met; hold closed in every run, run time the same.
+  A two-pass retarget (a second run at 1.05 or 1.15 x the Fmax of the first) gave nothing over one run at 500 MHz
+  (or1200 72.44 / 72.44 against 73.84 MHz; diffeq2 identical) for twice the wall time, so it is not used.
+  mkpktmerge (hold-heavy, above 100 MHz): 186.88 -> 196.04 and 191.20 -> 196.12 MHz. Best of 3 seeds adds
+  about +2.7 % over one seed on our timer (build/bseed). Cost: every seed runs, so 3 nextpnr runs (6 under
+  `synth_select`'s two arms) where a design that met the 100 MHz default on its first seed took 1 (2); the wall
+  time grows less when memory lets the seeds run at once (or1200: 268 s against 185 s with `seeds = 1`).
+- The seeds start at once only when MemAvailable holds, per nextpnr, 2 GB or 100x the netlist JSON size, whichever
+  is more, plus 2 GB (the estimate `synth_select` uses); otherwise the first seed runs alone and the others after it.
+- The mode is part of the build key of such projects only; a project with a clock constraint builds exactly as
+  before (`--fmax-mode` is not passed). A GT output clock derived from the netlist (`flow/gt_clocks.py`) is a clock
+  constraint: `flow/build_openxc7.py` turns the mode off there (`build/impl/fmax_off.txt`) and `ofx build` says
+  that the note printed at the start does not apply (a miss then exits 3 as in any constrained build). Not applied
+  to `ofx dfx` builds.
 
 ### Clock crossings (with a nextpnr that has the clock-crossing check)
 
@@ -850,7 +1134,7 @@ check) into build/timing/<design>/; `flow/timing_vivado_compare.py` reads ofx's 
 `report_timing_summary` and writes build/timing/compare.json. The timers differ (docs/qor-vivado.md Findings 3 and
 10), so slacks are not expected to agree; what is compared is the report structure and the endpoint counts.
 
-**Vivado's own synthesis and P&R of the same RTL and XDC** (C:\Users\user\open-dfx-xc7-vivado\build\xdc\<d>\timing.rpt):
+**Vivado's own synthesis and P&R of the same RTL and XDC** (%USERPROFILE%\open-dfx-xc7-vivado\build\xdc\<d>\timing.rpt):
 
 | design | check | ofx timing (nextpnr) | Vivado |
 |---|---|---|---|

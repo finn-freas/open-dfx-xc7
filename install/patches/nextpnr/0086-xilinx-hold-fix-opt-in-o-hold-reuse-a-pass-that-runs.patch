@@ -1,0 +1,466 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Finn Freas <215077526+finn-freas@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 19:48:40 -0500
+Subject: [PATCH] xilinx hold fix: opt-in -o hold-reuse (a pass that runs again
+ from the same routing binds the detours of the run before again where their
+ inputs did not change)
+
+Undo by target, the hold-undo bisect and a pass held out under hold-converge restore the routing of before the pass and run it again, repeating every detour search. With the option, a detour step that starts from the same routing and placement as the run before (fingerprint) reuses a search whose key matches the next one of the run before, whose net is not dirty and whose box holds no dirty wire: its recorded binding changes are applied again in order. Dirty: what the searches that differ between the two runs (left out, new, other result) left changed. Absent: unchanged.
+---
+ himbaechel/uarch/xilinx/hold_fix.cc | 325 +++++++++++++++++++++++++++-
+ himbaechel/uarch/xilinx/xilinx.cc   |   5 +
+ 2 files changed, 324 insertions(+), 6 deletions(-)
+
+diff --git a/himbaechel/uarch/xilinx/hold_fix.cc b/himbaechel/uarch/xilinx/hold_fix.cc
+index 99aa02d..0d776ea 100644
+--- a/himbaechel/uarch/xilinx/hold_fix.cc
++++ b/himbaechel/uarch/xilinx/hold_fix.cc
+@@ -26,6 +26,8 @@
+  *  of passes, 8 by default).
+  */
+ 
++#include <algorithm>
++#include <array>
+ #include <cctype>
+ #include <chrono>
+ #include <fstream>
+@@ -206,6 +208,30 @@ struct DetourSearchStats
+     long expansions = 0;
+     int guard = 0, zero = 0, failed = 0;
+ };
++
++
++struct DetourOp
++{
++    enum Kind : uint8_t
++    {
++        UNBIND_WIRE,
++        BIND_PIP,
++        UNBIND_PIP
++    } kind;
++    WireId wire;
++    PipId pip;
++    PlaceStrength strength;
++    bool operator==(const DetourOp &o) const
++    {
++        return kind == o.kind && wire == o.wire && pip == o.pip && strength == o.strength;
++    }
++};
++struct DetourTrace
++{
++    std::vector<DetourOp> ops;
++    bool boxed = false;
++    int x0 = 0, y0 = 0, x1 = -1, y1 = -1;
++};
+ struct DetourLevels
+ {
+     delay_t zero_extra = 0;
+@@ -223,6 +249,8 @@ struct DetourLevels
+ 
+ 
+     int entry_depth = 3;
++
++    DetourTrace *trace = nullptr;
+ };
+ enum class DetourResult
+ {
+@@ -257,6 +285,22 @@ static DetourResult detour_arc_levels(Context *ctx, NetInfo *net, WireId sink_wi
+             log_info("Hold-fix detour: %s -> %s: %s\n", ctx->nameOf(net), ctx->nameOfWire(sink_wire), reason);
+     };
+     const DetourResult NO = DetourResult::NONE;
++    DetourTrace *trace = lv != nullptr ? lv->trace : nullptr;
++    auto do_unbind_wire = [&](WireId w) {
++        if (trace)
++            trace->ops.push_back({DetourOp::UNBIND_WIRE, w, net->wires.at(w).pip, STRENGTH_NONE});
++        ctx->unbindWire(w);
++    };
++    auto do_bind_pip = [&](PipId p, PlaceStrength s) {
++        if (trace)
++            trace->ops.push_back({DetourOp::BIND_PIP, ctx->getPipDstWire(p), p, s});
++        ctx->bindPip(p, net, s);
++    };
++    auto do_unbind_pip = [&](PipId p) {
++        if (trace)
++            trace->ops.push_back({DetourOp::UNBIND_PIP, ctx->getPipDstWire(p), p, STRENGTH_NONE});
++        ctx->unbindPip(p);
++    };
+     bool sink_is_routed = sink_wire != WireId() && net->wires.count(sink_wire);
+     if (!sink_is_routed) {
+         why("sink not routed");
+@@ -310,6 +354,13 @@ static DetourResult detour_arc_levels(Context *ctx, NetInfo *net, WireId sink_wi
+     const int bm = lv != nullptr ? lv->box_margin : DETOUR_BBOX_MARGIN;
+     int x0 = std::min(bx, sx) - bm, x1 = std::max(bx, sx) + bm;
+     int y0 = std::min(by, sy) - bm, y1 = std::max(by, sy) + bm;
++    if (trace) {
++        trace->boxed = true;
++        trace->x0 = x0;
++        trace->y0 = y0;
++        trace->x1 = x1;
++        trace->y1 = y1;
++    }
+     auto in_box = [&](WireId w) {
+         int x, y;
+         wire_xy(ctx, w, x, y);
+@@ -387,14 +438,14 @@ static DetourResult detour_arc_levels(Context *ctx, NetInfo *net, WireId sink_wi
+     // Rip this sink's private branch (leaving the shared trunk intact).
+     for (WireId w : priv)
+         if (net->wires.count(w))
+-            ctx->unbindWire(w);
++            do_unbind_wire(w);
+ 
+     auto rollback = [&]() {
+         // Re-bind the saved private branch exactly as it was.
+         for (int i = int(priv.size()) - 1; i >= 0; i--) {
+             WireId w = priv[i];
+             if (ctx->getBoundWireNet(w) == nullptr)
+-                ctx->bindPip(priv_pips[i], net, STRENGTH_STRONG);
++                do_bind_pip(priv_pips[i], STRENGTH_STRONG);
+         }
+     };
+ 
+@@ -473,12 +524,12 @@ static DetourResult detour_arc_levels(Context *ctx, NetInfo *net, WireId sink_wi
+                                         in_priv ? ", a wire of the old branch" : "");
+                 }
+                 for (int i = int(bound.size()) - 1; i >= 0; i--)
+-                    ctx->unbindPip(bound[i]);
++                    do_unbind_pip(bound[i]);
+                 return false;
+             }
+ 
+ 
+-            ctx->bindPip(p, net, hold_model_hook.route_min ? STRENGTH_STRONG : STRENGTH_LOCKED);
++            do_bind_pip(p, hold_model_hook.route_min ? STRENGTH_STRONG : STRENGTH_LOCKED);
+             bound.push_back(p);
+         }
+         return true;
+@@ -751,6 +802,252 @@ static DetourResult detour_arc_levels(Context *ctx, NetInfo *net, WireId sink_wi
+     return NO;
+ }
+ 
++
++
++
++
++
++
++
++
++
++
++
++namespace {
++uint64_t hr_mix(uint64_t x)
++{
++    x += 0x9e3779b97f4a7c15ULL;
++    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
++    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
++    return x ^ (x >> 31);
++}
++uint64_t hr_pair(int32_t a, int32_t b) { return hr_mix((uint64_t(uint32_t(a)) << 32) | uint32_t(b)); }
++
++struct HoldReuse
++{
++    struct Key
++    {
++        int net = 0, stile = 0, sidx = 0, budget = 0, margin = 0, depth = 0;
++        delay_t extra = 0, extra_max = 0, zero_extra = 0, overshoot = 0;
++        double ratio = 0;
++        auto tie() const
++        {
++            return std::tie(net, stile, sidx, budget, margin, depth, extra, extra_max, zero_extra, overshoot, ratio);
++        }
++        bool operator<(const Key &o) const { return tie() < o.tie(); }
++    };
++    struct Rec
++    {
++        Key key;
++        IdString net;
++        DetourTrace tr;
++        DetourResult r = DetourResult::NONE;
++        std::string why;
++        DetourSearchStats st;
++
++
++
++        std::vector<std::tuple<int32_t, int32_t, bool, int32_t, int32_t>> eff;
++    };
++    static void make_effect(Rec &r)
++    {
++        dict<WireId, std::pair<std::pair<bool, PipId>, std::pair<bool, PipId>>> m;
++        std::vector<WireId> order;
++        for (auto &op : r.tr.ops) {
++            auto it = m.find(op.wire);
++            if (it == m.end()) {
++                const std::pair<bool, PipId> init =
++                        op.kind == DetourOp::BIND_PIP ? std::make_pair(false, PipId()) : std::make_pair(true, op.pip);
++                it = m.emplace(op.wire, std::make_pair(init, init)).first;
++                order.push_back(op.wire);
++            }
++            it->second.second =
++                    op.kind == DetourOp::BIND_PIP ? std::make_pair(true, op.pip) : std::make_pair(false, PipId());
++        }
++        r.eff.clear();
++        for (WireId w : order) {
++            const auto &s = m.at(w);
++            if (s.first != s.second)
++                r.eff.emplace_back(w.tile, w.index, s.second.first, s.second.second.tile, s.second.second.index);
++        }
++        std::sort(r.eff.begin(), r.eff.end());
++    }
++    bool have_last = false, reusing = false;
++    std::array<uint64_t, 3> last_fp{}, fp{};
++    std::vector<Rec> last, ref, cur;
++    std::map<Key, std::vector<int>> idx;
++    size_t ptr = 0;
++    pool<IdString> dnets;
++    pool<std::pair<int, int>> dpts;
++    int n_reused = 0, n_fresh = 0, n_same = 0;
++    double t_fresh = 0;
++    long tot_reused = 0, tot_fresh = 0, tot_phases = 0, tot_reuse_phases = 0;
++    double tot_t_fresh = 0;
++
++    static std::array<uint64_t, 3> fingerprint(Context *ctx)
++    {
++        uint64_t a = 0, b = 0, n = 0;
++        for (auto &nn : ctx->nets) {
++            const uint64_t hn = hr_mix(uint64_t(nn.first.index) + 0x11);
++            for (auto &w : nn.second->wires) {
++                const uint64_t h = hr_mix(hn ^ hr_pair(w.first.tile, w.first.index) ^
++                                          hr_mix(hr_pair(w.second.pip.tile, w.second.pip.index) + 7));
++                a += h;
++                b ^= hr_mix(h + 0x1234567);
++                n++;
++            }
++        }
++        for (auto &c : ctx->cells) {
++            const uint64_t h = hr_mix(hr_mix(uint64_t(c.first.index) + 0x55) ^
++                                      hr_mix(hr_pair(c.second->bel.tile, c.second->bel.index) + 3));
++            a += h;
++            b ^= hr_mix(h + 0x7654321);
++            n++;
++        }
++        n = n * 2 + (ctx->crit_reroute_no_thru ? 1 : 0);
++        return {a, b, n};
++    }
++    void begin(Context *ctx)
++    {
++        fp = fingerprint(ctx);
++        reusing = have_last && fp == last_fp;
++        ref.clear();
++        if (reusing)
++            ref.swap(last);
++        last.clear();
++        idx.clear();
++        for (int i = 0; i < int(ref.size()); i++)
++            idx[ref[i].key].push_back(i);
++        cur.clear();
++        ptr = 0;
++        dnets.clear();
++        dpts.clear();
++        n_reused = n_fresh = n_same = 0;
++        t_fresh = 0;
++    }
++    void end(int pass)
++    {
++        tot_phases++;
++        tot_reused += n_reused;
++        tot_fresh += n_fresh;
++        tot_t_fresh += t_fresh;
++        if (reusing) {
++            tot_reuse_phases++;
++            log_info("Hold-fix pass %d: hold-reuse: the detour step starts from the routing of the run before: %d of "
++                     "%d detour search(es) reused, %d searched again (%d of them found the same), %.1f s searching.\n",
++                     pass, n_reused, n_reused + n_fresh, n_fresh, n_same, t_fresh);
++        }
++        last.swap(cur);
++        cur.clear();
++        ref.clear();
++        last_fp = fp;
++        have_last = true;
++    }
++    void dirty(Context *ctx, const Rec &r)
++    {
++        if (r.eff.empty())
++            return;
++        dnets.insert(r.net);
++        for (auto &e : r.eff) {
++            WireId w;
++            w.tile = std::get<0>(e);
++            w.index = std::get<1>(e);
++            int x, y;
++            wire_xy(ctx, w, x, y);
++            dpts.insert({x, y});
++        }
++    }
++    bool box_clean(const DetourTrace &tr) const
++    {
++        if (!tr.boxed)
++            return true;
++        for (auto &p : dpts)
++            if (p.first >= tr.x0 && p.first <= tr.x1 && p.second >= tr.y0 && p.second <= tr.y1)
++                return false;
++        return true;
++    }
++    DetourResult call(Context *ctx, NetInfo *net, WireId sink_wire, delay_t extra, double ratio, const DetourLevels &lv)
++    {
++        Key k;
++        k.net = net->name.index;
++        k.stile = sink_wire.tile;
++        k.sidx = sink_wire.index;
++        k.budget = lv.search_budget;
++        k.margin = lv.box_margin;
++        k.depth = lv.entry_depth;
++        k.extra = extra;
++        k.extra_max = lv.extra_max;
++        k.zero_extra = lv.zero_extra;
++        k.overshoot = lv.overshoot;
++        k.ratio = ratio;
++        int q = -1;
++        auto it = idx.find(k);
++        if (it != idx.end()) {
++            auto lb = std::lower_bound(it->second.begin(), it->second.end(), int(ptr));
++            if (lb != it->second.end())
++                q = *lb;
++        }
++        if (q >= 0) {
++            for (int i = int(ptr); i < q; i++)
++                dirty(ctx, ref[i]);
++            ptr = size_t(q) + 1;
++            const Rec &old = ref[q];
++            if (!dnets.count(net->name) && box_clean(old.tr)) {
++                for (auto &op : old.tr.ops) {
++                    if (op.kind == DetourOp::UNBIND_WIRE)
++                        ctx->unbindWire(op.wire);
++                    else if (op.kind == DetourOp::BIND_PIP)
++                        ctx->bindPip(op.pip, net, op.strength);
++                    else
++                        ctx->unbindPip(op.pip);
++                }
++                if (lv.stats) {
++                    lv.stats->expansions += old.st.expansions;
++                    lv.stats->guard += old.st.guard;
++                    lv.stats->zero += old.st.zero;
++                    lv.stats->failed += old.st.failed;
++                }
++                if (lv.why)
++                    *lv.why = old.why;
++                n_reused++;
++                cur.push_back(old);
++                return old.r;
++            }
++        }
++        Rec nr;
++        nr.key = k;
++        nr.net = net->name;
++        DetourLevels l2 = lv;
++        l2.trace = &nr.tr;
++        l2.stats = &nr.st;
++        l2.why = &nr.why;
++        const auto t0 = std::chrono::steady_clock::now();
++        nr.r = detour_arc_levels(ctx, net, sink_wire, extra, ratio, &l2);
++        t_fresh += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
++        if (lv.stats) {
++            lv.stats->expansions += nr.st.expansions;
++            lv.stats->guard += nr.st.guard;
++            lv.stats->zero += nr.st.zero;
++            lv.stats->failed += nr.st.failed;
++        }
++        if (lv.why)
++            *lv.why = nr.why;
++        n_fresh++;
++        make_effect(nr);
++        const bool same = q >= 0 && ref[q].eff == nr.eff;
++        if (same) {
++            n_same++;
++        } else {
++            if (q >= 0)
++                dirty(ctx, ref[q]);
++            dirty(ctx, nr);
++        }
++        cur.push_back(std::move(nr));
++        return cur.back().r;
++    }
++};
++}
++
+ // Try to place `buf` at a free SLICE_LUTX 6-LUT bel, searching outward from
+ // `origin`.  Binds and validates each candidate; a lone combinational LUT is
+ // legal in any otherwise-free 6-LUT bel, so this normally succeeds on the
+@@ -1157,6 +1454,9 @@ void XilinxImpl::fixup_hold()
+     const bool hold_we_group = args.options.count("hold-we-group") != 0;
+ 
+     const bool shared_pin = args.options.count("hold-shared-pin") != 0;
++
++    const bool hold_reuse = args.options.count("hold-reuse") != 0;
++    HoldReuse reuse;
+ 
+ 
+ 
+@@ -2162,6 +2462,9 @@ void XilinxImpl::fixup_hold()
+                 pf.extra = std::max(pf.extra, t.extra);
+                 pf.extra_max = std::min(pf.extra_max, t.extra_max);
+             }
++        const bool reuse_step = hold_reuse && model;
++        if (reuse_step)
++            reuse.begin(ctx);
+         for (const auto &t0 : targets) {
+             Target t = t0;
+             std::pair<IdString, WireId> tpin{IdString(), WireId()};
+@@ -2242,7 +2545,8 @@ void XilinxImpl::fixup_hold()
+                     lv.stats = &search_stats;
+                     std::string dwhy;
+                     lv.why = &dwhy;
+-                    const DetourResult r = detour_arc_levels(ctx, net, sink_wire, t.extra, ratio, &lv);
++                    const DetourResult r = reuse_step ? reuse.call(ctx, net, sink_wire, t.extra, ratio, lv)
++                                                      : detour_arc_levels(ctx, net, sink_wire, t.extra, ratio, &lv);
+ 
+ 
+ 
+@@ -2263,7 +2567,9 @@ void XilinxImpl::fixup_hold()
+                             std::string dwhy2;
+                             DetourLevels lv2 = lv;
+                             lv2.why = &dwhy2;
+-                            if (detour_arc_levels(ctx, net, w2, t.extra, ratio2, &lv2) == DetourResult::NONE)
++                            const DetourResult r2 = reuse_step ? reuse.call(ctx, net, w2, t.extra, ratio2, lv2)
++                                                               : detour_arc_levels(ctx, net, w2, t.extra, ratio2, &lv2);
++                            if (r2 == DetourResult::NONE)
+                                 partner_failed = true;
+                         }
+                     }
+@@ -2304,6 +2610,8 @@ void XilinxImpl::fixup_hold()
+             }
+             ft.push_back(t);
+         }
++        if (reuse_step)
++            reuse.end(pass);
+         for (const auto &a : acted)
+             if (a.buf == IdString() && a.net != IdString())
+                 detour_sinks[a.net].insert(a.key);
+@@ -3893,6 +4201,11 @@ void XilinxImpl::fixup_hold()
+                  "in took the ordinary buffer.\n",
+                  int(casc_checked.size()), int(casc_grouped.size()), int(casc_extra_pins.size()),
+                  int(casc_left.size()));
++    if (hold_reuse)
++        log_info("Hold-fix: hold-reuse: %ld detour step(s), %ld of them from the routing of the run before; %ld of "
++                 "%ld detour search(es) reused, %.1f s searching.\n",
++                 reuse.tot_phases, reuse.tot_reuse_phases, reuse.tot_reused, reuse.tot_reused + reuse.tot_fresh,
++                 reuse.tot_t_fresh);
+     log_info("Hold-fix summary: %.1f s, %d detour(s), %d buffer(s), %zu flag(s) left below the guard band (%zu below "
+              "0%s), %zu unbounded, %zu counted as violations%s%s%s%s\n",
+              fix_seconds(), total_detours, total_buffers, sum_flags, sum_below0,
+diff --git a/himbaechel/uarch/xilinx/xilinx.cc b/himbaechel/uarch/xilinx/xilinx.cc
+index 6cc7af4..3b5e078 100644
+--- a/himbaechel/uarch/xilinx/xilinx.cc
++++ b/himbaechel/uarch/xilinx/xilinx.cc
+@@ -228,6 +228,11 @@ po::options_description XilinxImpl::getUArchOptions()
+                            "address pins of the LUT-RAMs of one slice) take one detour per pass, sized for the largest "
+                            "deficit among them, and its setup guard uses the least setup slack of every sink on that pin "
+                            "(off: each sink takes its own detour, the later ones on top of the earlier)");
++    specific.add_options()("hold-reuse",
++                           "with -o hold-model -o hold-fix: a pass that runs again from the same routing (undo by "
++                           "target, hold-undo bisect, a pass held out under hold-converge) repeats a detour search of "
++                           "the run before only where its inputs changed; else the result of before is bound again "
++                           "(the same wires, the same result as a new search)");
+     specific.add_options()("di2-timed-early",
+                            "time the LUT-RAM / SRL data input DI2 (as DI1: setup and hold 100 ps) from placement on, so "
+                            "that placement, routing and the passes after them see it (off: only the final analysis "

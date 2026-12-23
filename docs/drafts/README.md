@@ -1,4 +1,9 @@
-# Patches prepared for upstream: index (none has been posted yet)
+# Patches prepared for upstream: index
+
+As of 2026-12-20 (the list in PROGRESS.md) six fixes have been sent upstream as pull requests of their own, written
+against current Yosys and nextpnr: Yosys #6683, nextpnr #2007 and #2021 (merged), Yosys #6697, nextpnr #2022 and #2023
+(open). Two of them fix the same bug as a draft below: #2007 (nextpnr-placer-static-fft-init) and #6697
+(yosys-xilinx-dsp-preadd-reg). The draft patch files themselves have not been posted.
 
 Every patch below was compiled and tested offline on 2026-11-05. None has run on hardware. Details, evidence and log paths are in each .md.
 

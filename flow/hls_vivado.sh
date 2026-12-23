@@ -3,7 +3,7 @@ set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 EV=${1:-$ROOT/build/hls_eval}
 VIVADO_BAT="/mnt/c/AMDDesignTools/2025.2/Vivado/bin/vivado.bat"
-W=/mnt/c/Users/user/open-dfx-xc7-vivado/hls_impl
+W="${OFX_WIN_HOME:-/mnt/c/Users/${HOME##*/}}/open-dfx-xc7-vivado/hls_impl"
 source "$ROOT/vivado/vivado_slot.sh"
 trap 'exit 143' INT TERM
 mkdir -p "$W" "$EV/vivado"

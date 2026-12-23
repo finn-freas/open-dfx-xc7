@@ -3,7 +3,7 @@ set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 OUT=$1; shift
 VITIS_RUN="/mnt/c/AMDDesignTools/2025.2/Vitis/bin/vitis-run.bat"
-W=/mnt/c/Users/user/open-dfx-xc7-vivado/hls_cmp
+W="${OFX_WIN_HOME:-/mnt/c/Users/${HOME##*/}}/open-dfx-xc7-vivado/hls_cmp"
 source "$ROOT/vivado/vivado_slot.sh"
 trap 'exit 143' INT TERM
 mkdir -p "$W/src" "$OUT"

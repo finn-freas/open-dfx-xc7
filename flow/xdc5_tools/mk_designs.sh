@@ -14,9 +14,6 @@ CLK='set_property -dict { PACKAGE_PIN E3 IOSTANDARD LVCMOS33 } [get_ports clk]'
 for d in x_clk_pin x_clk_pin_drv x_clk_pin_in; do
 mkdir -p $d
 cat > $d/$d.v <<V
-// create_clock on a cell pin (docs/xdc-coverage.md, xdc5). One RTL for x_clk_pin (a second clock on one register's
-// clock pin), x_clk_pin_drv (the only clock, on the BUFG output pin) and x_clk_pin_in (the only clock, on the BUFG
-// input pin).
 module $d (input wire clk, input wire [3:0] sw, output wire [3:0] led);
     wire clk_g;
     BUFG u_bufg (.I(clk), .O(clk_g));
@@ -41,9 +38,6 @@ done
 for d in x_clk_redef x_clk_redef_one; do
 mkdir -p $d
 cat > $d/$d.v <<V
-// Input captured on both edges of a clock that the XDC defines on the pad and (x_clk_redef) again on the net behind
-// the BUFG, with the input delays against the pad clock. Fabric registers, so the release timer checks the port
-// without -o io-timing (designs/xdc/x_ddr_in is the IDDR form). x_clk_redef_one is the control with one definition.
 module $d (input wire rxc, input wire rxd, output wire [1:0] led);
     wire rxc_g;
     BUFG u_bufg (.I(rxc), .O(rxc_g));
@@ -69,8 +63,6 @@ done
 
 mkdir -p x_fwdclk_comb
 cat > x_fwdclk_comb/x_fwdclk_comb.v <<V
-// Source-synchronous output whose clock leaves through a plain output buffer (no ODDR), so that the release timer
-// (no -o io-timing) has every arc of the forwarded clock's path. designs/xdc/x_fwdclk is the ODDR form.
 module x_fwdclk_comb (input wire clk, input wire [1:0] sw, output wire ck_out, output wire d_out, output wire led);
     wire clk_g;
     BUFG u_bufg (.I(clk), .O(clk_g));
@@ -100,8 +92,6 @@ X
 
 mkdir -p x_gen_names
 cat > x_gen_names/x_gen_names.v <<V
-// Registers inside a generate scope: Vivado calls them ch[0].u_core/d_r_reg[0] (a '.' after the generate block, a
-// '/' after the instance); the open flow's own name is ch[0]/u_core/d_r_reg[0].
 module x_gen_core (input wire clk, input wire [3:0] d, output reg [3:0] q);
     reg [3:0] d_r = 4'd0;
     initial q = 4'd0;
@@ -131,7 +121,6 @@ V
 
 mkdir -p x_port_exc
 cat > x_port_exc/x_port_exc.v <<V
-// Path exceptions that start or end at a port (-from/-to [get_ports]), on ports with I/O delays; group_path.
 module x_port_exc (input wire clk, input wire [3:0] sw, output wire [3:0] led);
     reg [3:0] r = 4'd0, o = 4'd0;
     always @(posedge clk) begin

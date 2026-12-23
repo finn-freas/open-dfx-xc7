@@ -57,7 +57,7 @@ Pulse width requirements: ofx/timing.py CONFIG `pulse_width` holds the "Required
 grade -1 (FDRE/C high and low 0.500 ns, BUFG/I min period 2.155 ns, MMCME2_ADV/CLKIN1 min period 1.249, max period
 100.000, pulse 2.000 ns, MMCM outputs max period 213.360 ns, RAMD32/CLK pulse 1.250, SRL16E/CLK pulse 0.980,
 ICAPE2/CLK min period 10.000, PLLE2, XADC, IDELAYCTRL, ISERDES/OSERDES, FIFO). `timing_vivado_compare.py
---pulse-table` read every -1 pulse width report under C:\Users\user\open-dfx-xc7-vivado\build (31 lib pins): 29
+--pulse-table` read every -1 pulse width report under %USERPROFILE%\open-dfx-xc7-vivado\build (31 lib pins): 29
 match exactly; RAMB36E1/CLKARDCLK (2.576-3.361 ns seen) and DSP48E1/CLK (2.545-3.884) depend on the block's mode,
 and ofx uses the largest value seen (pessimistic; marked `mode_dependent`). The clock of each pin comes from walking the routed
 netlist from the nextpnr clock nets and the XDC clock ports through IBUF/BUFG/BUFGCTRL/BUFH, and out of MMCM/PLL

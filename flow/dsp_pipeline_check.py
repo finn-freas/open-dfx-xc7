@@ -14,7 +14,7 @@ synth_depth "auto" with ofx's redo) with dsp_pipeline off (the default path: xil
           (yosys's cells_sim.v DSP48E1 behavioural model mapped in, registers at their power-up value 0), via
           flow/synth_timing_equiv.py check_seq; one implicit clock (two-clock and falling-edge cases: sim only).
           When the unbounded proof stays undecided, the same miter goes through ABC bmc3 (BMC_FRAMES cycles); its clean
-          cycles are reported ("bounded<N>"), never as a proof.
+          cycles are reported ("bounded<N>"; "timeout<N>" when its time limit ended it after N cycles), never as a proof.
 Each case: PASS (simulations equal and off / on netlists identical or strictly proven equal), SIM-ONLY (simulations
 equal, the strict proof undecided, bounded or not: not a PASS), FAIL (a simulation differs, the strict proof fails,
 or a side does not synthesize).
@@ -552,8 +552,23 @@ BMC_FRAMES, BMC_MIN_FRAMES, BMC_TIMEOUT_S = 16, 8, 900
 
 def seq_bounded_ok(sq):
     b = sq.get("bmc") or {}
-    return bool(sq.get("undecided") and not sq.get("failed") and not b.get("failed") and
+    return bool(sq.get("undecided") and not sq.get("failed") and b.get("state") == "clean" and
                 (b.get("frames_clean") or 0) >= BMC_MIN_FRAMES)
+
+
+def seq_label(sq):
+    b = sq.get("bmc") or {}
+    if sq.get("identical_netlists"):
+        return "identical"
+    if sq.get("proven"):
+        return "PROVEN"
+    if sq.get("failed") or b.get("failed"):
+        return "FAILED"
+    if seq_bounded_ok(sq):
+        return f"bounded{b.get('frames_clean')}"
+    if b.get("state") == "timeout":
+        return f"timeout{b.get('frames_clean')}"
+    return "undecided" if sq else "-"
 
 
 def run_case(name, plugins, base, cycles, do_seq):
@@ -608,7 +623,7 @@ def verdict(r):
         if sim.get(k) != "EQUAL":
             bad.append(f"sim {k}" + ("" if k in sim else " missing"))
     sq = r.get("seq")
-    if sq and sq.get("failed"):
+    if sq and (sq.get("failed") or (sq.get("bmc") or {}).get("failed")):
         bad.append("seq FAILED")
     return bad
 
@@ -689,12 +704,7 @@ def main():
         summ[name] = r
         sp.write_text(json.dumps(summ, indent=1) + "\n")
         dsp = lambda s: ";".join(",".join(f"{k}={v}" for k, v in d.items() if k != "name" and v) for d in r[s].get("dsp", [])) or "-"
-        sq = r.get("seq") or {}
-        sqs = "identical" if sq.get("identical_netlists") else ("PROVEN" if sq.get("proven") else
-                                                                  ("FAILED" if sq.get("failed") else
-                                                                   (f"bounded{(sq.get('bmc') or {}).get('frames_clean')}"
-                                                                    if seq_bounded_ok(sq) else
-                                                                    ("undecided" if sq else "-"))))
+        sqs = seq_label(r.get("seq") or {})
         print(f"{name:14s} {r['status']:8s} sim {r.get('sim', {}).get('off_vs_on', '-')[:40]:40s} "
               f"seq {sqs:9s} pipe {r['on'].get('pipeline')} | off [{dsp('off')}] on [{dsp('on')}] {'; '.join(r['problems'])}",
               flush=True)

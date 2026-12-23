@@ -3,7 +3,7 @@ set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 [ $# = 0 ] && set -- x_clk_pin x_clk_pin_drv x_clk_pin_in x_clk_redef x_clk_redef_one x_fwdclk_comb x_gen_names x_port_exc x_ddr_in x_fwdclk
 VIVADO_BAT="/mnt/c/AMDDesignTools/2025.2/Vivado/bin/vivado.bat"
-W=/mnt/c/Users/user/open-dfx-xc7-vivado
+W="${OFX_WIN_HOME:-/mnt/c/Users/${HOME##*/}}/open-dfx-xc7-vivado"
 TAG=xdc5ref
 SRC_ROOT=$W/designs/$TAG; OUT_ROOT=$W/build/$TAG
 source "$ROOT/vivado/vivado_slot.sh"

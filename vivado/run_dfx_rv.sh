@@ -5,7 +5,7 @@ PERIOD=$2
 RMS=${3:-xor,andn,add,rot}
 PPX=${4:-}
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-WIN=/mnt/c/Users/user/open-dfx-xc7-vivado
+WIN="${OFX_WIN_HOME:-/mnt/c/Users/${HOME##*/}}/open-dfx-xc7-vivado"
 SRC=$WIN/designs/$NAME
 OUT=$WIN/build/$NAME
 source "$ROOT/vivado/vivado_slot.sh"

@@ -13,7 +13,7 @@ Steps (each is a sub-command; all are dry runs unless --run is given):
   report   docs/qor-scoreboard.md
 
 Quick mode (--quick): the QUICK subset, one seed, one Vivado run per design at its start period.
-Variant runs (placement/router agents): --variant NAME [--nextpnr BIN] [--np-arg ARG] [--np-opt K=V] [--synth CMDS]
+Variant runs (placement / router changes): --variant NAME [--nextpnr BIN] [--np-arg ARG] [--np-opt K=V] [--synth CMDS]
 puts the open-flow results under build/qor_suite/<design>/open/NAME and the report in
 build/qor_suite/scoreboard_NAME.md (with a column against base). Example:
   qor_suite.py open --quick --variant anc20 --np-arg=--placer-static-anchor-init --np-arg=20 --run
@@ -33,6 +33,8 @@ import sys
 import time
 from pathlib import Path
 
+from winpath import WIN_HOME, WIN_WORK, win_path
+
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "flow"))
 
@@ -44,8 +46,8 @@ VEX = ROOT / "toolchain" / "litex" / "src" / "pythondata-cpu-vexriscv" / "python
 CONFIG = {
     "out": ROOT / "build" / "qor_suite",
     "doc": ROOT / "docs" / "qor-scoreboard.md",
-    "win_work": Path("/mnt/c/Users/user/open-dfx-xc7-vivado"),
-    "win_work_ps": r"C:\Users\user\open-dfx-xc7-vivado",
+    "win_work": WIN_WORK,
+    "win_work_ps": win_path(WIN_WORK).replace("/", "\\"),
     "vivado_tag": "qor_suite",
     "slot_helper": ROOT / "vivado" / "vivado_slot.sh",
     "slot1_only": True,
@@ -63,8 +65,8 @@ CONFIG = {
     "ofx_build": False,
     "ofx_root": ROOT,
     "ofx_python": sys.executable,
-    "xr_out": Path("/mnt/c/Users/user/open-dfx-xc7-vivado/build/qor_suite_xr"),
-    "xr_src": Path("/mnt/c/Users/user/open-dfx-xc7-vivado/designs/exact"),
+    "xr_out": WIN_WORK / "build/qor_suite_xr",
+    "xr_src": WIN_WORK / "designs/exact",
     "breadth": None,
     "mem_gb": 4,
     "dry_run": True,
@@ -885,7 +887,7 @@ def cmd_vivado(names, a, dry):
                   f"source {CONFIG['slot_helper']}; trap 'exit 143' TERM HUP INT; vivado_acquire; "
                   f"echo \"slot $VIV_HELD $(date '+%F %T')\"; t0=$(date +%s); " + " ".join(f"'{x}'" for x in args)
                   + "; rc=$?; echo \"vivado rc=$rc $(( $(date +%s) - t0 )) s\"; vivado_release; exit $rc")
-            subprocess.run(["bash", "-c", sh], cwd="/mnt/c/Users/user")
+            subprocess.run(["bash", "-c", sh], cwd=str(WIN_HOME))
             print(f"  {job.split()[0]}: log {log}", flush=True)
             if not (out / "budget_hit.txt").exists():
                 break
@@ -1165,7 +1167,7 @@ def cmd_report(names, a, dry):
     L.append(f"- Machine: {mc['cpu']}, {mc['threads_wsl']} hardware threads; the open flow runs in WSL2 with "
              f"{mc['mem_gb_wsl']} GB, Vivado 2025.2 on Windows on the same CPU. Vivado runs with its default thread count "
              f"(`general.maxThreads` = {', '.join(threads) or '?'}, confirmed per run in result.txt and by place_design's "
-             "\"maximum of 2 CPUs\"); yosys and nextpnr run single-threaded. Other agents' jobs shared the machine. Build "
+             "\"maximum of 2 CPUs\"); yosys and nextpnr run single-threaded. Other jobs shared the machine. Build "
              "time is therefore given three ways: wall clock (Vivado: the start-period run; open flow: median over the seeds "
              "of wall clock minus the time queued for a nextpnr slot in ofx/npwait.sh, which is not tool time), CPU seconds "
              "(Vivado: the process's TotalProcessorTime from Windows; open flow: user + system of the whole build from "

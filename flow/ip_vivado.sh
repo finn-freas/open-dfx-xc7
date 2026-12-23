@@ -2,7 +2,7 @@
 set -euo pipefail
 
 VIVADO_BAT="/mnt/c/AMDDesignTools/2025.2/Vivado/bin/vivado.bat"
-WIN_WORK="/mnt/c/Users/user/open-dfx-xc7-vivado/ip"
+WIN_WORK="${OFX_WIN_HOME:-/mnt/c/Users/${HOME##*/}}/open-dfx-xc7-vivado/ip"
 POLL_S=30
 YIELD_S=300
 PRIORITY="${OFX_VIVADO_PRIORITY:-high}"

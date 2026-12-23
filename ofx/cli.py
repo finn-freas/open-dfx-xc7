@@ -46,6 +46,12 @@ CONFIG = {
     "ctl2d_dir": "ctl2d",
     "ctl2d_done": "ctl2d.json",
     "region_tiles_re": r"^(\d+) tiles, (\d+) frames",
+    "create_clock_re": r"(?m)^[^#\n]*\bcreate_clock\b",
+    "fmax_mode": "fmax1",
+    "fmax_what": "nextpnr runs at a nominal 500 MHz target for every clock (above what most designs reach, so "
+                 "timing-driven placement and routing keep working on the critical paths)",
+    "fmax_record": "fmax_mode.json",
+    "fmax_off_record": "fmax_off.txt",
 }
 
 
@@ -239,10 +245,15 @@ def build_project(a, proj, synth_only=False):
         dp.pop("synth_select", None)
     if dp["release"]:
         extra["defaults"] = dp
+        if defaults.CONFIG["reset_fold_member2"] != defaults.CONFIG["reset_fold_member2_keyfree"]:
+            extra["reset_fold_member2"] = defaults.CONFIG["reset_fold_member2"]
     ref = None
     if getattr(a, "incremental", None):
         ref = incremental_ref(proj, Path(a.incremental), dry)
         extra["incremental"] = runner.digest([ref / f"{proj.top}_routed.json"], {}) if not dry else str(ref)
+    fmax = unconstrained(proj, st["xdc"])
+    if fmax:
+        extra["fmax_mode"] = CONFIG["fmax_mode"]
     key = runner.digest(st["inputs"] + [st["xdc"]], extra)
     runner.fresh(out, key, dry)
     npa, npe = timing_nextpnr_args(proj)
@@ -255,6 +266,11 @@ def build_project(a, proj, synth_only=False):
     elif proj.seeds > 1:
         cmd += ["--seeds", str(proj.seeds)] + (["--seeds-auto"] if proj.seeds_auto else [])
         cmd += ["--seeds-parallel"] if proj.seeds_parallel else []
+    cmd += ["--bitstream-on-miss"] if proj.bitstream_on_miss else []
+    if fmax:
+        cmd += ["--fmax-mode"]
+        if not synth_only:
+            print(f"ofx: {fmax_note(proj)}", flush=True)
     if proj.device.get("db_extra"):
         cmd += ["--chipdb", proj.device["chipdb"], "--db-root", proj.device["db_root"]]
     cmd += defaults_args(dp)
@@ -308,8 +324,13 @@ def build_project(a, proj, synth_only=False):
         cmd += [f"--nextpnr-arg={x}" for x in dec["nextpnr_args"]]
         if dec["chipdb"]:
             cmd += ["--chipdb", dec["chipdb"]]
+        if ref is None and not synth_only:
+            cmd += fold_member_args(proj, dp, dp["synth"], st["xdc"])
+            cmd += placer_member_args(proj, dec)
         if not dry:
-            (out / "ofx_defaults.json").write_text(json.dumps({**dp, "decision": dec}, indent=1) + "\n")
+            rf = fold_count(out) if dp["options"].get("reset_fold") else None
+            fold = {"reset_fold_result": fold_result(out, rf)} if rf else {}
+            (out / "ofx_defaults.json").write_text(json.dumps({**dp, "decision": dec, **fold}, indent=1) + "\n")
     if synth_only:
         js = out / f"{proj.top}.json"
         return None if dry or not js.exists() else defaults.file_sha256(js)
@@ -320,11 +341,56 @@ def build_project(a, proj, synth_only=False):
         cmd.append("--run")
     full = cmd + ([] if ref is not None else rtl)
     rc = runner.run(full, env={**env_for(proj), **npe}, check=False)
+    if not dry:
+        fold_sync(out, proj.top)
+        fold_member_record(out)
+    if fmax and not dry:
+        fmax_off_note(out)
+    if rc == keepbest.TIMING_MISS_RC and not dry:
+        timing_miss_exit(proj, out)
     if rc != 0:
         reports.print_xdc_warnings(out, indent="")
         sys.exit(f"ofx: command failed (exit {rc}): {runner.show(full)}")
     if not dry:
         reports.print_report([out])
+
+
+def unconstrained(proj, xdc):
+    if proj.freq_mhz() is not None:
+        return False
+    try:
+        text = Path(xdc).read_text(errors="ignore")
+    except OSError:
+        return False
+    return re.search(CONFIG["create_clock_re"], text) is None
+
+
+def fmax_note(proj):
+    n = proj.keep_best["n"] if proj.keep_best else proj.seeds
+    how = (f"keep_best: the best of {n} seeds" if proj.keep_best else
+           f"all {n} seeds run (in parallel when memory allows) and the fastest is kept" if proj.seeds_auto else
+           f"the fastest of seeds {proj.seed}..{proj.seed + n - 1}" if n > 1 else f"one seed ({proj.seed})")
+    return (f"no clock constraint (no create_clock in the XDC, no [clocks] in ofx.toml): as fast as possible mode: "
+            f"{CONFIG['fmax_what']}; {how}; a timing target missed is no failure (exit 0 when hold is closed), the "
+            f"achieved Fmax per clock is reported")
+
+
+def fmax_off_note(out):
+    f = out / CONFIG["fmax_off_record"]
+    if f.exists():
+        print(f"ofx: as fast as possible mode turned off: {f.read_text().strip()}; the note above does not apply, the "
+              f"build is timed against that clock constraint (a miss: exit status {keepbest.TIMING_MISS_RC} with the "
+              f"bitstream, or no bitstream with [build] bitstream_on_miss = false)", flush=True)
+
+
+def timing_miss_exit(proj, out):
+    reports.print_report([out])
+    miss = keepbest.timing_miss(out, out / f"{proj.top}.fasm")
+    if miss:
+        print(keepbest.miss_warning(miss))
+    print(f"ofx: exit status {keepbest.TIMING_MISS_RC}: timing not met, bitstream {out / f'{proj.top}.bit'} written "
+          f"anyway ([build] bitstream_on_miss = false: no bitstream on a miss, exit 1)", flush=True)
+    sys.exit(keepbest.TIMING_MISS_RC)
 
 
 def keep_best_synth(a, proj):
@@ -411,10 +477,14 @@ def keep_best_synth(a, proj):
         print(f"ofx: keep_best: {r['name']}: " + (", ".join(f"{c} {x:.2f} MHz" for c, x in (r["fmax_mhz"] or {}).items())
               or "no clock report") + f", rc {r['rc']}, hold {r['hold_violations']}" + ("  (disqualified: hold)" if r["dq"] else "")
               + ("  <- kept" if r is w else ""))
-    if w["rc"] != 0:
+    miss = keepbest.timing_miss(out, out / f"{proj.top}.fasm") if (out / f"{proj.top}.bit").exists() else None
+    if w["rc"] != 0 and not miss:
         sys.exit(f"ofx: keep_best: the best variant {w['name']} fails (rc {w['rc']}), see {out / 'nextpnr.log'}")
     if not (out / f"{proj.top}.bit").exists():
         sys.exit(f"ofx: keep_best: the best variant {w['name']} left no bitstream")
+    fmax_off_note(out)
+    if miss and not (out / CONFIG["fmax_record"]).exists():
+        timing_miss_exit(proj, out)
     reports.print_report([out])
 
 
@@ -521,6 +591,100 @@ def ctl2d_kept(out, top):
     return None
 
 
+def fold_record(out, js):
+    parts = Path(js).name.split(".")
+    return out / ("rfold.json" if len(parts) <= 2 else f"rfold.{'.'.join(parts[1:-1])}.json")
+
+
+def fold_move(out, src, dst):
+    a, b = fold_record(out, src), fold_record(out, dst)
+    if a == b:
+        return
+    if a.exists():
+        a.replace(b)
+    else:
+        b.unlink(missing_ok=True)
+
+
+def fold_count(out):
+    try:
+        rec = json.loads((Path(out) / "rfold.json").read_text())
+        return int(rec.get("folded", 0)), rec.get("installed") or rec.get("netlist")
+    except (OSError, ValueError, TypeError, AttributeError):
+        return None
+
+
+def fold_result(out, rf):
+    doc = {"folded": rf[0], "netlist": rf[1]}
+    try:
+        rec = json.loads((Path(out) / "rfold.json").read_text())
+    except (OSError, ValueError):
+        return doc
+    c = rec.get("check") or {}
+    doc["check"] = c.get("verdict")
+    if rec.get("netlist") != "folded" and c.get("verdict") not in (None, "skipped"):
+        doc["fold_not_applied"] = c.get("why")
+    if rec.get("init_skipped"):
+        doc["init_skipped"] = rec["init_skipped"]
+    return doc
+
+
+def fold_member_args(proj, dp, script, xdc):
+    if proj.keep_best or proj.seeds < 2 or not dp.get("release") or xdc is None:
+        return []
+    why = []
+    fs = defaults.fold_member_script(dp["options"], script, xdc, why)
+    if fs is None:
+        if why:
+            print(f"ofx: reset_fold member: not available for this synthesis script ({why[0]}); a timing miss runs the "
+                  f"plain seeds")
+        return []
+    _, bad = defaults.xdc_through(xdc)
+    if bad:
+        print(f"ofx: WARNING: reset_fold member: XDC -through {', '.join(bad[:3])} cannot be resolved by name: when "
+              f"seed 1 misses timing the folded member may fold a set / reset net it means; set [build] reset_fold = 0 "
+              f"to turn the member off")
+    return ["--fold-member-synth", fs]
+
+
+def placer_member_args(proj, dec):
+    pm = dec.get("placer_member")
+    if not pm or proj.keep_best or proj.seeds < 2:
+        return []
+    return [f"--placer-member-arg={x}" for x in pm["args"]] + ["--placer-member-name", pm["name"]]
+
+
+def fold_member_record(out):
+    try:
+        fm = json.loads((Path(out) / "seeds.json").read_text()).get("fold_member")
+        p = Path(out) / "ofx_defaults.json"
+        if fm is None or not p.exists():
+            return
+        doc = json.loads(p.read_text())
+        doc["reset_fold_member"] = fm
+        p.write_text(json.dumps(doc, indent=1) + "\n")
+    except (OSError, ValueError, AttributeError):
+        pass
+
+
+def fold_sync(out, top):
+    f = out / CONFIG["auto_done"]
+    rec = fold_count(out)
+    try:
+        mrec = json.loads((out / "fold_member" / "rfold.json").read_text())
+    except (OSError, ValueError):
+        mrec = {}
+    try:
+        if ((rec and rec[1] == "unfolded") or mrec) and f.exists() and \
+                (out / f"{top}.json").exists():
+            w = f.read_text().split()
+            sha = defaults.file_sha256(out / f"{top}.json")
+            if len(w) >= 2 and w[0] != sha:
+                f.write_text(" ".join([sha] + w[1:]) + "\n")
+    except OSError:
+        pass
+
+
 def auto_choose(proj, out, cmd, rtl, dp, types, rec, env):
     top = proj.top
     js, log = out / f"{top}.json", out / "yosys.log"
@@ -535,15 +699,18 @@ def auto_choose(proj, out, cmd, rtl, dp, types, rec, env):
     if log.exists():
         log.replace(flog)
     logs = {first: flog}
+    fold_move(out, js, first)
 
     def run(script, mapping):
         dst, dlog = out / f"{top}.{mapping}.json", out / f"yosys.{mapping}.log"
         dst.unlink(missing_ok=True)
+        fold_record(out, dst).unlink(missing_ok=True)
         runner.run(with_synth(cmd, script) + ["--stop-after", "yosys", "--run"] + rtl, env=env)
         js.replace(dst)
         if log.exists():
             log.replace(dlog)
         logs[dst] = dlog
+        fold_move(out, js, dst)
         return dst
     info = {}
     chosen, script, mapping, whys = defaults.auto_mapping(dp, types, top, first, run, info=info)
@@ -555,6 +722,7 @@ def auto_choose(proj, out, cmd, rtl, dp, types, rec, env):
     chosen.replace(js)
     if logs[chosen].exists():
         logs[chosen].replace(log)
+    fold_move(out, chosen, js)
     secs = time.time() - t0
     (out / CONFIG["auto_done"]).write_text(f"{defaults.file_sha256(js)} {mapping} {secs:.1f}\n")
     if len(logs) > 1:
@@ -608,8 +776,9 @@ def arm_result(d, seed):
         runs = []
     if not runs:
         return d / "nextpnr.log", None, seed, False
-    b = max(runs, key=lambda r: (r["score"], -r["seed"]))
-    return d / "seeds" / f"s{b['seed']}" / "nextpnr.log", b["rc"], b["seed"], False
+    b = max(runs, key=lambda r: (r["score"], -r["seed"], "netlist" not in r, "member" not in r))
+    sub = f"s{b['seed']}" + {"unfolded": "u", "folded": "f"}.get(b.get("netlist"), "") + ("p" if b.get("member") else "")
+    return d / "seeds" / sub / "nextpnr.log", b["rc"], b["seed"], False
 
 
 def select_dual(proj, out, cmd, rtl, dp, dec, parm, env):
@@ -628,10 +797,14 @@ def select_dual(proj, out, cmd, rtl, dp, dec, parm, env):
         try:
             d.mkdir(parents=True)
             shutil.copyfile(arm["json"], d / f"{top}.json")
-            for src, name in ((arm["log"], "yosys.log"), (out / "yosys.cwd", "yosys.cwd")):
+            fr = fold_record(out, arm["json"])
+            fm = fold_member_args(proj, arm["dp"], arm["script"] or None,
+                                  Path(cmd[cmd.index("--xdc") + 1]) if "--xdc" in cmd else None)
+            for src, name in ((arm["log"], "yosys.log"), (out / "yosys.cwd", "yosys.cwd"), (fr, "rfold.json"),
+                              (out / "frontend.json" if fr.exists() or fm else None, "frontend.json")):
                 if src is not None and Path(src).exists():
                     shutil.copyfile(src, d / name)
-            c = with_synth(cmd, arm["script"])
+            c = with_synth(cmd, arm["script"]) + fm + placer_member_args(proj, arm["dec"])
             i = c.index("--out")
             c = c[:i + 1] + [d] + c[i + 2:] + [f"--nextpnr-arg={x}" for x in arm["dec"]["nextpnr_args"]]
             if arm["dec"]["chipdb"]:
@@ -687,7 +860,8 @@ def select_dual(proj, out, cmd, rtl, dp, dec, parm, env):
     arm = next(x for x in arms if x["name"] == w["name"])
     src = work / w["name"]
     for n in (f"{top}_routed.json", f"{top}.fasm", f"{top}.frames", f"{top}.bit", f"{top}.gtclk.xdc", "nextpnr.log",
-              "nextpnr.rc", "report.json", "keep_best.json", "seeds.json", "versions.json"):
+              "nextpnr.rc", "report.json", "keep_best.json", "seeds.json", "versions.json", CONFIG["fmax_record"],
+              CONFIG["fmax_off_record"]):
         (out / n).unlink(missing_ok=True)
     for f in list(src.iterdir()):
         if f.name == "build.log":
@@ -706,7 +880,10 @@ def select_dual(proj, out, cmd, rtl, dp, dec, parm, env):
         secs = "0"
     (out / CONFIG["auto_done"]).write_text(f"{defaults.file_sha256(out / f'{top}.json')} {w['name']} {secs}\n")
     wdp = {**arm["dp"], "synth_auto": {**arm["dp"]["synth_auto"], "select": rec}}
-    (out / "ofx_defaults.json").write_text(json.dumps({**wdp, "decision": arm["dec"]}, indent=1) + "\n")
+    rf = fold_count(out) if (wdp.get("options") or {}).get("reset_fold") else None
+    fold = {"reset_fold_result": fold_result(out, rf)} if rf else {}
+    (out / "ofx_defaults.json").write_text(json.dumps({**wdp, "decision": arm["dec"], **fold}, indent=1) + "\n")
+    fold_member_record(out)
     for x in arm["dec"]["why"]:
         print(f"ofx: {x}")
     if w.get("installed") is False:
@@ -714,11 +891,15 @@ def select_dual(proj, out, cmd, rtl, dp, dec, parm, env):
         sys.exit(f"ofx: synth_select: nextpnr failed for every seed of the kept netlist {w['name']} (best seed "
                  f"{w['seed']}; a missed clock target, hold violations or an error), see {out / 'seeds'}/s*/nextpnr.log "
                  f"and {out / 'seeds.json'}")
-    if w["rc"] != 0:
+    miss = keepbest.timing_miss(out, out / f"{top}.fasm") if (out / f"{top}.bit").exists() else None
+    if w["rc"] != 0 and not miss:
         reports.print_xdc_warnings(out, indent="")
         sys.exit(f"ofx: synth_select: nextpnr exit {w['rc']} on the kept netlist {w['name']} (a missed clock target, "
                  f"hold violations or an error), see {out / 'nextpnr.log'} and {src / 'build.log'}")
     print(f"bitstream: {out / f'{top}.bit'}")
+    fmax_off_note(out)
+    if miss and not (out / CONFIG["fmax_record"]).exists():
+        timing_miss_exit(proj, out)
     reports.print_report([out])
 
 

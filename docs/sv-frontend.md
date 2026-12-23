@@ -55,7 +55,7 @@ compared with Vivado synthesis, and is yosys-slang the practical fix?
 | **total** | 622 | **292/622 (47 %)** | **590/622 (95 %)** | **495/622 (80 %)** |
 
 Vivado column (2026-11-15): the 2026-11-07 run of vivado/svtests_elab.tcl (Vivado 2025.2, `synth_design -rtl`,
-xc7a35tcsg324-1, logs C:/Users/user/open-dfx-xc7-vivado/svtests/vivado_*.log, 622 SVT_END lines, 473 rc 0) ingested
+xc7a35tcsg324-1, logs %USERPROFILE%/open-dfx-xc7-vivado/svtests/vivado_*.log, 622 SVT_END lines, 473 rc 0) ingested
 with `svtests_run.py vivado-ingest`; pass = sv-tests rule (rc 0 for normal tests, rc != 0 for should-fail tests),
 hence 495. 49 of the 622 tests contain no module at all (44 class-only tests in chapter-18, 5 directive-only tests
 in chapter-22): Vivado stops with "Top module not set" (rc 1; counted as a pass for the 13 should-fail ones among them), the yosys

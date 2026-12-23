@@ -5,6 +5,8 @@ import sys
 from collections import defaultdict
 from pathlib import Path
 
+from winpath import WIN_WORK
+
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from ofx import timing
@@ -16,7 +18,7 @@ XT3 = ("x_cdc_none", "x_cdc_groups", "x_cdc_fpclk", "x_cdc_maxdly", "x_async_rtl
 XT5 = ("x_cdc_none", "x_iodly_partial", "x_iodly_minmax", "x_arst", "x_srl", "x_mmcm_none")
 
 CONFIG = {
-    "vivado": Path("/mnt/c/Users/user/open-dfx-xc7-vivado/build"),
+    "vivado": WIN_WORK / "build",
     "out": ROOT / "build" / "timing_rv" / "compare.json",
     "designs": {
         **{n: (f"build/timing_rv/{n}/timrep_paths", f"timing_xtime2/{n}_tr_placed") for n in XT2},

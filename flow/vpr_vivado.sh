@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 set -uo pipefail
 VIVADO_BAT="/mnt/c/AMDDesignTools/2025.2/Vivado/bin/vivado.bat"
-WIN_WORK="/mnt/c/Users/user/open-dfx-xc7-vivado/vpr"
-OUT="/mnt/c/Users/user/open-dfx-xc7-vivado/build/vpr_xtime"
+WIN_HOME="${OFX_WIN_HOME:-/mnt/c/Users/${HOME##*/}}"
+WIN_WORK="$WIN_HOME/open-dfx-xc7-vivado/vpr"
+OUT="$WIN_HOME/open-dfx-xc7-vivado/build/vpr_xtime"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SRC="$ROOT/build/qor/place/xsrc"
 source "$ROOT/vivado/vivado_slot.sh"

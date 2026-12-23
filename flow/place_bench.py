@@ -9,6 +9,8 @@ import sys
 import time
 from pathlib import Path
 
+from winpath import WIN_WORK
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import qor_bench
 import qor_xtime as qx
@@ -309,7 +311,7 @@ CONFIG = {
         "rv_big": "build/qor/synth/rv_big/77939744d75e65fd/qor_rv_big.json",
         "rv_mul": "build/qor/synth/rv_mul/046025d4c58e1d72/qor_rv_mul.json",
         "bram": "build/qor/synth/bram/b517806bf1405d7b/qor_bram.json"}},
-    "vivado_root": Path("/mnt/c/Users/user/open-dfx-xc7-vivado/build"),
+    "vivado_root": WIN_WORK / "build",
     "vivado_tag": "place_xtime2",
 }
 

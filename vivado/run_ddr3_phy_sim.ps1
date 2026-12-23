@@ -7,7 +7,7 @@ param(
 )
 
 $CONFIG = @{
-    WslProject = "\\wsl.localhost\Ubuntu\home\user\open-dfx-xc7"
+    WslProject = "\\wsl.localhost\Ubuntu\home\$env:USERNAME\open-dfx-xc7"
     WinWork    = "$HOME\open-dfx-xc7-vivado\sim\ddr3_phy$Tag"
     VivadoDirs = @("C:\AMDDesignTools\2025.2\Vivado\bin", "C:\Xilinx\Vivado\2025.2\bin", "C:\Xilinx\2025.2\Vivado\bin")
     Sources    = @("phy_top.v", "ddr3_model.v", "tb_phy.v")

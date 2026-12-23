@@ -4,10 +4,12 @@ import json
 import statistics
 from pathlib import Path
 
+from winpath import WIN_WORK
+
 ROOT = Path(__file__).resolve().parent.parent
 
 CONFIG = {
-    "arcs": [Path("/mnt/c/Users/user/open-dfx-xc7-vivado/build/qor_arcs3")],
+    "arcs": [WIN_WORK / "build/qor_arcs3"],
     "out": ROOT / "build" / "chipdb-cal" / "cell_timing_xc7a35t_1.json",
     "report": ROOT / "build" / "chipdb-cal" / "cell_timing_xc7a35t_1.txt",
     "dry_run": True,

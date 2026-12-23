@@ -86,6 +86,29 @@ def check_status():
     assert K.status(fm_ok + "Warning: Max delay for set_max_delay a -> b (worst at x): 5 ns (FAIL at requirement 4 ns, "
                     "slack -1 ns)\n", 1) == "other"
     assert K.status(fm_ok, 1) == "other", "non-zero exit nothing explains"
+    xpair = "ERROR: Max frequency for posedge clk -> negedge clk: 90.00 MHz (FAIL at 100.00 MHz)\n"
+    xpair_w = "Warning: Max frequency for  posedge clk  -> negedge clk : 80.00 MHz (FAIL at 100.00 MHz)\n"
+    xdly = "ERROR: Max delay for posedge c1 -> posedge c2: 2.50 ns (FAIL at requirement 2.00 ns, slack -0.50 ns)\n"
+    assert K.status(fm_ok + xpair, 1) == "timing"
+    assert K.status(fm_ok + xpair_w, 1) == "timing"
+    assert K.status(fm_ok + xdly, 1) == "timing"
+    assert K.status(fm_bad + xpair + xdly, 1) == "timing"
+    assert K.status(fm_ok + xpair + "ERROR: some check failed\n", 1) == "other"
+    assert K.status(fm_ok + xpair + "Warning: Max delay for set_max_delay a -> b (worst at x): 5 ns (FAIL at "
+                    "requirement 4 ns, slack -1 ns)\n", 1) == "other"
+    assert K.status(fm_ok + xpair + "Warning: Min delay (set_min_delay) for posedge clk -> posedge clk (worst at x): "
+                    "0.10 ns (FAIL at requirement 0.50 ns, slack -0.40 ns)\n", 1) == "other"
+    sc, _, met, _ = K.parse_log(fm_ok + xpair)
+    assert not met and abs(sc - 0.9) < 1e-9, (sc, met)
+    sc, _, met, _ = K.parse_log(fm_ok + xdly)
+    assert not met and abs(sc - 0.8) < 1e-9, (sc, met)
+    later_pass = ("Info: Max frequency for posedge clk -> negedge clk: 90.00 MHz (FAIL at 100.00 MHz)\n" + fm_ok +
+                  "Info: Max frequency for posedge clk -> negedge clk: 130.00 MHz (PASS at 100.00 MHz)\n")
+    assert K.parse_log(later_pass) == K.parse_log(fm_ok), "the last report per pair counts"
+    assert K.pair_misses(later_pass) == {}
+    assert K.pair_misses(fm_ok + xpair) == {"posedge clk -> negedge clk": (0.9, "90.00 MHz, target 100.00 MHz")}
+    assert K.parse_log(fm_ok + "Info: Max frequency for posedge clk -> negedge clk: 130.00 MHz (PASS at 100.00 "
+                       "MHz)\n")[0] == 1.2, "a passing pair does not change the score"
     crafted = [dict(V(1, 1.4, status=K.status(fm_ok + "ERROR: max-delay check failed\n", 1))), V(2, 1.1)]
     assert winner(crafted) == 2, "a variant with a non-timing failure must not beat a clean one"
     with tempfile.TemporaryDirectory() as t:
@@ -95,6 +118,42 @@ def check_status():
         f.write_text("Info: x\nInfo: placing\n")
         assert not K.log_finished(f)
         assert not K.log_finished(Path(t) / "none")
+
+
+def check_timing_miss():
+    fm_bad = FM.format(c="a", f=90, s="FAIL", t=100)
+    fm_ok = FM.format(c="a", f=120, s="PASS", t=100)
+    end = "Info: Program finished normally.\n"
+    with tempfile.TemporaryDirectory() as t:
+        d = Path(t)
+        fasm = d / "t.fasm"
+        fasm.write_text("x\n")
+        for text, rc, want in ((fm_bad + end, 1, True), ("ERROR: " + fm_bad + end, 1, True),
+                               (fm_bad + verdict(0) + end, 1, True), (fm_ok + end, 0, False),
+                               (fm_bad + end, 0, False), (fm_bad + verdict(2) + end, 1, False),
+                               (fm_bad + HOLD + end, 1, False), (fm_bad + "ERROR: some check failed\n" + end, 1, False),
+                               (fm_bad + "Info: placing\n", 1, False), (end, 1, False), (fm_ok + end, 1, False)):
+            (d / "nextpnr.log").write_text(text)
+            (d / "nextpnr.rc").write_text(f"{rc}\n")
+            got = K.timing_miss(d, fasm)
+            assert (got is not None) == want, (text, rc, got)
+            if want:
+                assert got["clocks"] == {"a": (90.0, 100.0)} and abs(got["score"] - 0.9) < 1e-9, got
+        xpair = "ERROR: Max frequency for posedge clk -> negedge clk: 90.00 MHz (FAIL at 100.00 MHz)\n"
+        (d / "nextpnr.log").write_text(fm_ok + verdict(0) + xpair + end)
+        (d / "nextpnr.rc").write_text("1\n")
+        got = K.timing_miss(d, fasm)
+        assert got is not None and got["pairs"] == {"posedge clk -> negedge clk": (0.9, "90.00 MHz, target 100.00 MHz")}
+        assert K.miss_warning(got) == ("CRITICAL WARNING: timing not met (90.00 MHz, target 100.00 MHz, clock pair "
+                                       "posedge clk -> negedge clk); bitstream written anyway"), K.miss_warning(got)
+        (d / "nextpnr.log").write_text(fm_ok + verdict(1) + xpair + end)
+        assert K.timing_miss(d, fasm) is None, "hold left"
+        (d / "nextpnr.log").write_text(fm_bad + end)
+        fasm.unlink()
+        assert K.timing_miss(d, fasm) is None, "no fasm"
+        fasm.write_text("x\n")
+        (d / "nextpnr.rc").unlink()
+        assert K.timing_miss(d, fasm) is None, "no nextpnr.rc"
 
 
 def check_synth_fallback(work):
@@ -282,7 +341,8 @@ def main():
     work = Path(a.out) if a.out else Path(tempfile.mkdtemp(prefix="keepbest_test_"))
     shutil.rmtree(work, ignore_errors=True)
     work.mkdir(parents=True)
-    steps = [("rank", check_rank), ("log", check_log), ("status", check_status), ("keys", check_keys),
+    steps = [("rank", check_rank), ("log", check_log), ("status", check_status), ("timing_miss", check_timing_miss),
+             ("keys", check_keys),
              ("project", lambda: check_project(work)), ("synth_fallback", lambda: check_synth_fallback(work))]
     if a.real:
         steps.append(("real", lambda: check_real(work, Path(a.baseline_repo).resolve() if a.baseline_repo else None,

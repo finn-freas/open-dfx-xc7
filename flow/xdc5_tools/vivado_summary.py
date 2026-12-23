@@ -4,7 +4,10 @@ import sys
 from collections import defaultdict
 from pathlib import Path
 
-W = Path("/mnt/c/Users/user/open-dfx-xc7-vivado/build/xdc5ref")
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from winpath import WIN_WORK
+
+W = WIN_WORK / "build/xdc5ref"
 PAT = re.compile(r"^(\S+) start (\S+) end (\S+) sclk \{(.*?)\} sedge (\S*) eclk \{(.*?)\} eedge (\S*) req (\S+) slack (\S+) "
                  r"datapath (\S+) skew (\S*) exception \{(.*?)\}")
 names = sys.argv[1:] or sorted(p.name for p in W.iterdir() if p.is_dir())

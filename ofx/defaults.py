@@ -33,6 +33,17 @@ CONFIG = {
     "hold_noclock_needle": b"hold-noclock",
     "hold_shared_pin_args": ["-o", "hold-shared-pin"],
     "hold_shared_pin_needle": b"hold-shared-pin",
+    "hold_reuse": 1,
+    "hold_reuse_args": ["-o", "hold-reuse"],
+    "hold_reuse_needle": b"hold-reuse",
+    "time_all": 1,
+    "time_all_args": ["--router2-opt", "timeAll=1"],
+    "time_all_needle": b"router2/timeAll",
+    "tdgp_member": 1,
+    "tdgp_member_name": "tdgp",
+    "tdgp_member_args": ["--placer-static-tdgp", "64:te=200:tau=100:cap=256:lord=1:blk=1",
+                         "-o", "lane-x-o5carry-check", "-o", "hold-we-group"],
+    "tdgp_member_needles": (b"tdgp blk", b"placer-static-tdgp", b"lane-x-o5carry-check", b"hold-we-group"),
     "hold_strict_args": ["-o", "hold-strict"],
     "hold_warn_args": ["-o", "hold-warn"],
     "hold_budget_needle": b"hold-fix-budget",
@@ -89,6 +100,10 @@ CONFIG = {
     },
     "optin": ("hold_fix", "dsp_pipeline_cascade", "ctl2d", "hold_strict", "hold_fix_budget", "dsp_pipeline_deep_move",
               "reset_fold", "reset_fold_ce", "synth_select"),
+    "reset_fold_default": 0,
+    "reset_fold_member2": 1,
+    "reset_fold_member2_keyfree": 1,
+    "reset_fold_sync_guard": 1,
     "dsp_pipeline_gate_needle": b"-pipeline-cascade",
     "dsp_pipeline_move_needle": b"-pipeline-deep-move",
     "choices": {"cell_timing": ("auto", "stub"), "placer": ("auto", "static", "heap"),
@@ -220,6 +235,8 @@ def options(raw):
         elif not isinstance(v, bool):
             raise DefaultsError(f"[build] {k} must be true or false, not {v!r}")
         opts[k] = v
+    if "reset_fold" not in (raw or {}) and CONFIG["reset_fold_default"] and not opts.get("ctl2d"):
+        opts["reset_fold"] = CONFIG["reset_fold_default"]
     if opts.get("reset_fold_ce") and not opts.get("reset_fold"):
         raise DefaultsError("[build] reset_fold_ce needs reset_fold = N > 0 (it folds clock enables of at most N "
                             "flip-flops); it does nothing on its own")
@@ -265,7 +282,8 @@ def synth_script(opts, xdc, plugins):
     parts.append(f"{SYNTH} -run {start}:")
     script = "; ".join([f"plugin -i {p}" for p in loads] + parts)
     if opts.get("reset_fold"):
-        script = rfold_split(script, rfold_cmds(opts["reset_fold"], opts.get("reset_fold_ce", False)))
+        script = rfold_split(script, rfold_cmds(opts["reset_fold"], opts.get("reset_fold_ce", False),
+                                                xdc_through(xdc)[0]))
     return script, loads
 
 
@@ -275,27 +293,134 @@ RFOLD_LEGAL = "dfflegalize -cell $_DFFE_?P?P_ 01 -cell $_SDFFE_?P?P_ 01 -cell $_
 
 
 RFOLD_FF = "t:$_*FF*_"
-RFOLD_AR = "a:ASYNC_REG a:async_reg %u"
-RFOLD_KEEP = "a:ASYNC_REG a:async_reg a:keep a:dont_touch a:DONT_TOUCH %u %u %u %u"
+
+
+def _anycase(word):
+    return "".join(f"[{c.upper()}{c.lower()}]" if c.isalpha() else c for c in word)
+
+
+RFOLD_AR = f"a:{_anycase('ASYNC_REG')}"
+RFOLD_IOB = f"a:{_anycase('IOB')}"
+RFOLD_KEEP = " ".join(f"a:{_anycase(w)}" for w in ("ASYNC_REG", "keep", "dont_touch")) + " %u %u"
+RFOLD_FILES = {"cand": "rfold_cand.txt", "do": "rfold_do.txt", "xdc": "rfold_xdc.txt", "iob": "rfold_iob.txt",
+               "cells": "rfold_cells.il", "pre": "rfold_pre.il", "post": "rfold_post.il"}
+RFOLD_END = "log ofx_rfold: end"
+
+
+def rfold_file(key):
+    return "{out}/" + RFOLD_FILES[key]
 
 
 def rfold_guard():
     ff = RFOLD_FF
     return [f"select -set ofx_rf_ar {RFOLD_AR} {ff} %i {RFOLD_AR} w:* %i %ci1:+[Q] {ff} %i %u",
+            f"select -set ofx_rf_iob {RFOLD_IOB} {ff} %i {RFOLD_IOB} w:* %i %ci1:+[Q] {ff} %i %u "
+            f"t:IBUF* %co1:+[O] w:* %i %co1:+[D] {ff} %i %u",
             f"select -set ofx_rf_no {RFOLD_KEEP} {ff} %i {RFOLD_KEEP} w:* %i %ci1:+[Q] {ff} %i %u "
-            f"@ofx_rf_ar %co1:+[Q] w:* %i %co1:+[D] {ff} %i %u",
-            f"select -set ofx_rf_no @ofx_rf_no {ff} %ci1:+[D] w:* %i %ci1:+[Q] {ff} %i %u"]
+            f"@ofx_rf_ar %co1:+[Q] w:* %i %co1:+[D] {ff} %i %u @ofx_rf_iob %u",
+            f"select -set ofx_rf_no @ofx_rf_no {ff} %ci1:+[D] w:* %i %ci1:+[Q] {ff} %i %u"] + rfold_sync_guard()
 
 
-def rfold_cmds(n, ce=False):
+def rfold_sync_guard():
+    if not CONFIG["reset_fold_sync_guard"]:
+        return []
+    ff = RFOLD_FF
+    return [f"select -set ofx_rf_s1 t:IBUF* %co1:+[O] {ff} %co1:+[Q] %u w:* %i %co1:+[D] t:$_DFF_P_ t:$_DFF_N_ %u %i",
+            f"select -set ofx_rf_no @ofx_rf_no @ofx_rf_s1 %co1:+[Q] w:* %i %co1:+[D] {ff} %i %u"]
+
+
+def xdc_commands(text):
+    cmds, buf = [], ""
+    for ln in text.splitlines():
+        ln = ln.split("#", 1)[0]
+        tail = ln.rstrip(" \t\r")
+        if tail.endswith("\\"):
+            buf += tail[:-1] + " "
+            continue
+        cmds.append(buf + ln)
+        buf = ""
+    if buf:
+        cmds.append(buf)
+    return cmds
+
+
+def xdc_through(xdc):
+    try:
+        text = Path(xdc).read_text(errors="ignore")
+    except (OSError, TypeError):
+        return [], []
+    names, bad = set(), []
+    for ln in xdc_commands(text):
+        for m in re.finditer(r"-through\s+", ln):
+            rest = ln[m.end():]
+            if not rest.startswith("["):
+                tok = (rest.split() or [""])[0].strip("{}\"")
+                if tok and not tok.startswith("-"):
+                    names.add(re.sub(r"\[[^\]]*\]$", "", tok))
+                continue
+            depth, j = 0, len(rest)
+            for i, ch in enumerate(rest):
+                depth += (ch == "[") - (ch == "]")
+                if depth == 0:
+                    j = i
+                    break
+            inner = rest[1:j]
+            mm = re.match(r"\s*get_(nets|pins|cells)\s+(.*)$", inner, re.S)
+            if not mm or "[" in re.sub(r"(?<=[\w*?])\[[\d:*]+\]", "", mm.group(2)) or \
+                    re.search(r"-(of_objects|of|filter|regexp)\b", inner):
+                bad.append(f"[{inner}]")
+                continue
+            for tok in re.findall(r"\{[^}]*\}|\"[^\"]*\"|\S+", mm.group(2)):
+                for t in tok.strip("{}\"").split():
+                    if t.startswith("-"):
+                        continue
+                    t = re.sub(r"\[[^\]]*\]$", "", t)
+                    if mm.group(1) == "pins" and "/" in t:
+                        t = t.rsplit("/", 1)[0]
+                    if t:
+                        names.add(t)
+    return sorted(names), bad
+
+
+def rfold_xdc_sel(names):
+    pats = []
+    for n in names:
+        for v in sorted({n, n.replace("/", "."), re.sub(r"_reg$", "", n), re.sub(r"_reg$", "", n).replace("/", ".")}):
+            if v and re.fullmatch(r"[A-Za-z0-9_.$*?/]+", v):
+                pats.append(f"w:{v}")
+    if not pats:
+        return None
+    ff = RFOLD_FF
+    base = " ".join(pats) + " %u" * (len(pats) - 1) + " %a"
+    return f"select -set ofx_rf_xdc {base} %co1:+[R] {ff} %i {base} %ci1:+[Q] {ff} %i %u"
+
+
+def rfold_cmds(n, ce=False, xdc_names=()):
     seq = "t:$_*FF*_ t:$_DLATCH*_ t:$_SR_*_ %u %u"
-    cmds = rfold_guard() + [
+    xsel = rfold_xdc_sel(xdc_names)
+    cmds = rfold_guard() + ([xsel, "select -set ofx_rf_no @ofx_rf_no @ofx_rf_xdc %u"] if xsel else []) + [
         f"select -set ofx_rf_comb t:$_*_ {seq} %d t:CARRY4 %u",
         "select -set ofx_rf_good @ofx_rf_comb %co1 w:* %i",
         "select -set ofx_rf_bad t:* @ofx_rf_comb %d %co1 w:* %i i:* %u",
-        "select -set ofx_rf_sr @ofx_rf_good %co1:+[R] t:$_SDFF* %i @ofx_rf_bad %co1:+[R] %d @ofx_rf_no %d",
-        "select -set ofx_rf_set @ofx_rf_sr t:$_SDFF_??1_ t:$_SDFFE_??1?_ t:$_SDFFCE_??1?_ %u %u %i",
+        "select -set ofx_rf_sr0 @ofx_rf_good %co1:+[R] t:$_SDFF* %i @ofx_rf_bad %co1:+[R] %d",
+        "select -set ofx_rf_sr @ofx_rf_sr0 @ofx_rf_no %d",
+        f"tee -q -o {rfold_file('cand')} select -list @ofx_rf_sr",
+        f"tee -q -o {rfold_file('iob')} select -list @ofx_rf_sr0 @ofx_rf_iob %i"]
+    if xsel:
+        cmds.append(f"tee -q -o {rfold_file('xdc')} select -list @ofx_rf_sr0 @ofx_rf_xdc %i")
+    cmds += [
+        "design -save ofx_rf_try",
         f"{RFOLD_LEGAL} -minsrst {n + 1} @ofx_rf_sr",
+        f"select -write {rfold_file('do')} @ofx_rf_sr @ofx_rf_sr %ci1:+[R] w:* %i %co1:+[R] %d",
+        "design -load ofx_rf_try",
+        "design -delete ofx_rf_try",
+        f"select -set ofx_rf_do -read {rfold_file('do')}",
+        "select -set ofx_rf_set @ofx_rf_do t:$_SDFF_??1_ t:$_SDFFE_??1?_ t:$_SDFFCE_??1?_ %u %u %i",
+        "select @ofx_rf_do @ofx_rf_do %ci1:+[R] w:* %i %u",
+        f"write_rtlil -selected {rfold_file('cells')}",
+        "select -clear",
+        f"write_rtlil {rfold_file('pre')}",
+        f"{RFOLD_LEGAL} -minsrst {n + 1} @ofx_rf_do",
         "select -set ofx_rf_set @ofx_rf_set @ofx_rf_set %ci1:+[R] w:* %i %co1:+[R] %d",
         "setundef -one -init @ofx_rf_set"]
     if ce:
@@ -306,7 +431,27 @@ def rfold_cmds(n, ce=False):
             "select -set ofx_rf_ce @ofx_rf_good %co1:+[E] t:$_DFFE_* t:$_SDFFE_* t:$_SDFFCE_* %u %u %i "
             "@ofx_rf_bad %co1:+[E] %d @ofx_rf_no %d",
             f"{RFOLD_LEGAL} -mince {n + 1} @ofx_rf_ce"]
-    return cmds + ["select -clear"]
+    return cmds + [f"write_rtlil {rfold_file('post')}", "select -clear", RFOLD_END]
+
+
+def rfold_unsplit(script):
+    m = re.search(r"(synth_xilinx -flatten -abc9 -arch xc7 -top \S+) -run (\w*):map_ffs; select -set ofx_rf_ar .*?; "
+                  + re.escape(RFOLD_END) + r"; \1 -run map_ffs:(\w*)", script)
+    if not m:
+        return None
+    return script[:m.start()] + f"{m.group(1)} -run {m.group(2)}:{m.group(3)}" + script[m.end():]
+
+
+def fold_member_script(opts, script, xdc, why=None):
+    n = CONFIG["reset_fold_member2"]
+    if not n or "reset_fold" in opts or opts.get("ctl2d") or opts.get("reset_fold_ce"):
+        return None
+    try:
+        return rfold_split(script or f"{SYNTH} -run begin:", rfold_cmds(n, False, xdc_through(xdc)[0]))
+    except DefaultsError as e:
+        if why is not None:
+            why.append(str(e))
+        return None
 
 
 def rfold_split(script, cmds):
@@ -487,6 +632,17 @@ def plan(proj, xdc, toolchain=None):
             why="dsp_init = false" if "dsp_init" in (proj.build_opts or {}) else
             f"dsp_init off ({CONFIG['default_plugins']['dsp_init']} is not in this install)"))
     synth, loads = synth_script(opts, xdc, plugins)
+    if opts.get("reset_fold"):
+        names, bad = xdc_through(xdc)
+        if names:
+            out["notes"].append(f"reset_fold: flip-flops whose set / reset an XDC -through names are not folded "
+                                f"({', '.join(names[:6])}{' ...' if len(names) > 6 else ''}): the constraint keeps "
+                                f"its net")
+        if bad:
+            out["notes"].append(f"WARNING: reset_fold: XDC -through {', '.join(bad[:3])} cannot be resolved by name: "
+                                f"a set / reset net it means may be folded into D, and the constraint then no longer "
+                                f"applies to it (nextpnr: \"matches no pin\"); name such nets with get_nets, or set "
+                                f"[build] reset_fold = 0")
     missing = [str(p) for p in loads if not p.exists()]
     if missing:
         raise DefaultsError(f"yosys plugins missing in the toolchain: {missing}")
@@ -506,6 +662,10 @@ def plan(proj, xdc, toolchain=None):
         out["nextpnr_args"] += CONFIG["hold_noclock_args"]
     if opts.get("hold_fix") and nextpnr_has(npnr, CONFIG["hold_shared_pin_needle"]):
         out["nextpnr_args"] += CONFIG["hold_shared_pin_args"]
+    if opts.get("hold_fix") and CONFIG["hold_reuse"] and nextpnr_has(npnr, CONFIG["hold_reuse_needle"]):
+        out["nextpnr_args"] += CONFIG["hold_reuse_args"]
+    if opts.get("hold_fix") and CONFIG["time_all"] and nextpnr_has(npnr, CONFIG["time_all_needle"]):
+        out["nextpnr_args"] += CONFIG["time_all_args"]
     if opts.get("hold_strict") and opts.get("hold_fix") is not True:
         raise DefaultsError("[build] hold_strict = true needs hold_fix = true (it sets the failing verdict of the hold "
                             "fix)")
@@ -532,6 +692,9 @@ def plan(proj, xdc, toolchain=None):
             out["xadc_chipdb"] = str(ofx_db)
     out["placer"] = opts["placer"]
     out["tuning_args"] = tuning_args(opts) if opts["placer_tuning"] else []
+    if CONFIG["tdgp_member"] and opts["placer_tuning"] and opts.get("route_bundle") and opts.get("hold_fix") and \
+            all(nextpnr_has(npnr, n) for n in CONFIG["tdgp_member_needles"]):
+        out["placer_member"] = {"name": CONFIG["tdgp_member_name"], "args": list(CONFIG["tdgp_member_args"])}
     return out
 
 
@@ -827,9 +990,15 @@ def decide(p, net=None):
     pargs, pwhy = placer_args(p, net["cells"] if net else None)
     if p.get("tuned_chipdb") and pargs == ["--placer", "static"]:
         targs = p.get("tuning_args") or CONFIG["placer_tuning_args"]
-        return {"nextpnr_args": pargs + targs, "chipdb": p["tuned_chipdb"],
-                "why": [pwhy + "; placer_tuning: " + " ".join(targs),
-                        f"chipdb: {p['tuned_chipdb']} (placer_tuning: cell + route calibration, LUT A6 pins)"]}
+        d = {"nextpnr_args": pargs + targs, "chipdb": p["tuned_chipdb"],
+             "why": [pwhy + "; placer_tuning: " + " ".join(targs),
+                     f"chipdb: {p['tuned_chipdb']} (placer_tuning: cell + route calibration, LUT A6 pins)"]}
+        if p.get("placer_member"):
+            d["placer_member"] = p["placer_member"]
+            d["why"].append(f"placer member: {p['placer_member']['name']} ({' '.join(p['placer_member']['args'])}) "
+                            f"in the place of a plain seed when seed 1 misses timing (fmax mode, [project] seeds = N: "
+                            f"from the start)")
+        return d
     chipdb, cwhy = chipdb_choice(p, net["types"] if net else None)
     if p.get("tuned_chipdb"):
         pwhy += "; placer_tuning: not applied (static placer only)"

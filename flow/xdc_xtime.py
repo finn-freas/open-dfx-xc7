@@ -4,6 +4,8 @@ import re
 import sys
 from pathlib import Path
 
+from winpath import WIN_WORK
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import qor_xtime
 
@@ -13,8 +15,8 @@ CONFIG = {
     "designs_dir": ROOT / "designs" / "xdc",
     "builds": ROOT / "build" / "xdc",
     "out": ROOT / "build" / "xdc_xtime",
-    "vivado_out": Path("/mnt/c/Users/user/open-dfx-xc7-vivado/build/xdc_xtime"),
-    "vivado_ref": Path("/mnt/c/Users/user/open-dfx-xc7-vivado/build/xdc"),
+    "vivado_out": WIN_WORK / "build/xdc_xtime",
+    "vivado_ref": WIN_WORK / "build/xdc",
     "designs": ["x_iodly", "x_iodly_minmax", "x_iodly_fall", "x_mcp_from", "x_mcp_thru", "x_maxdly_cells", "x_maxdly_dp"],
     "variant": "xdc3",
     "extra": {"rv_soc": ("build/xdc_noop/rv_soc", "designs/rv_soc/arty_a7_35t.xdc")},

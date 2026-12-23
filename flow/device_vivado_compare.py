@@ -8,13 +8,15 @@ import subprocess
 import sys
 from pathlib import Path
 
+from winpath import WIN_WORK
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import device
 
 CONFIG = {
     "root": Path(__file__).resolve().parent.parent,
     "out": "build/ofx/devices/vivado",
-    "vivado_build": Path("/mnt/c/Users/user/open-dfx-xc7-vivado/build/devices"),
+    "vivado_build": WIN_WORK / "build/devices",
     "regs": ("IDCODE", "COR0", "COR1", "CTL0", "CTL1", "MASK", "WBSTAR", "TIMER"),
     "dry_run": True,
     "tabbypy": "toolchain/openxc7/libexec/tabbypy3",

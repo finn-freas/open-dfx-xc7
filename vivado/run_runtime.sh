@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 rep=${1:-1}; shift
 names=${*:-"blinky rv_soc litex_ddr3 mc12_a100"}
-lock=/mnt/c/Users/user/vivado.lock
+lock="${OFX_WIN_HOME:-/mnt/c/Users/${HOME##*/}}/vivado.lock"
 ps1=$(wslpath -w "$(dirname "$(readlink -f "$0")")/run_runtime.ps1")
 free_now() { [ ! -e $lock ] && ! tasklist.exe 2>/dev/null | grep -qi vivado.exe; }
 for n in $names; do

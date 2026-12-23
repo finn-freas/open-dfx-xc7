@@ -5,6 +5,8 @@ import statistics
 import sys
 from pathlib import Path
 
+from winpath import WIN_WORK
+
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from ofx import design as D
@@ -12,7 +14,7 @@ from ofx import power as P
 
 CONFIG = {
     "dry_run": True,
-    "viv": Path("/mnt/c/Users/user/open-dfx-xc7-vivado/build"),
+    "viv": WIN_WORK / "build",
     "viv_tags": ("drcpow", "drcpow_b1", "drcpow_b2"),
     "cache": ROOT / "build" / "power" / "features",
     "out_model": ROOT / "ofx" / "power_model.json",

@@ -1,9 +1,11 @@
 import argparse, statistics, sys
 from pathlib import Path
+
+from winpath import WIN_WORK
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import place_compare as pc
 
-VW = Path("/mnt/c/Users/user/open-dfx-xc7-vivado/build")
+VW = WIN_WORK / "build"
 
 
 def resolve(n):

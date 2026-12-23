@@ -7,12 +7,14 @@ import sys
 from collections import defaultdict
 from pathlib import Path
 
+from winpath import WIN_WORK
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import dpl_metrics
 
 ROOT = Path(__file__).resolve().parent.parent
 CONFIG = {
-    "dump_root": Path("/mnt/c/Users/user/open-dfx-xc7-vivado/build/" + os.environ.get("DPL_XTIME", "dpl_xtime2")),
+    "dump_root": Path(f"{WIN_WORK}/build/" + os.environ.get("DPL_XTIME", "dpl_xtime2")),
     "xsrc": ROOT / "build" / "qor" / "dpl" / "xsrc",
     "slicem_types": re.compile(r"^(RAM|SRL)"),
     "hard_prefix": ("RAMB", "DSP48"),

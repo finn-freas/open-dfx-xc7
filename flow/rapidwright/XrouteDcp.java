@@ -38,13 +38,6 @@ import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
-// Builds a placed and routed DCP from a build/xroute/src/<name> directory
-// (netlist.edf, place.txt, macros.txt, lockpins.txt, routes.txt,
-// const_routes.txt, constraints.xdc), i.e. the same inputs
-// vivado/build_xroute.tcl imposes through Tcl, but written directly as
-// physical data so no Vivado placer/router step is involved.
-//
-// usage: XrouteDcp <srcdir> <out.dcp> [part]
 public class XrouteDcp {
     static final String DEFAULT_PART = "xc7a35tcsg324-1";
 

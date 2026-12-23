@@ -22,6 +22,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+from winpath import WIN_WORK
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import place_bench as pb
 import qor_bench
@@ -29,7 +31,7 @@ import xroute
 
 ROOT = pb.ROOT
 CONFIG = {
-    "win": Path("/mnt/c/Users/user/open-dfx-xc7-vivado"),
+    "win": WIN_WORK,
     "tmp": ROOT / "build" / "xr" / "lr",
     "npr": ROOT / "build" / "exact" / "npr",
     "prefix": "xr_",

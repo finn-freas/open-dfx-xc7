@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -u
 cd "$(dirname "$0")/.."
-W=/mnt/c/Users/user/open-dfx-xc7-vivado/ip
+W="${OFX_WIN_HOME:-/mnt/c/Users/${HOME##*/}}/open-dfx-xc7-vivado/ip"
 LOG=build/ofx/gt/queue.log
 mkdir -p build/ofx/gt
 steps=("$@")

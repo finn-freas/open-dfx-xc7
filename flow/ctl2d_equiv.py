@@ -17,8 +17,14 @@ from power-up, every output in every cycle: flow/synth_timing_equiv.py check_reg
   it replaced on the other side (the cell named like the SRL plus the flip-flops absent from the SRL side, linked
   D <- Q with single loads); the chain must have exactly the SRL's length. A non-constant address, an inverted clock,
   an x INIT bit or a chain that cannot be matched exactly is refused (verdict UNPROVEN), never guessed.
---negctl: the gold LUT4 drops the set / reset term (or the enable when S / R is constant): must NOT prove.
---mutant init: the power-up value of the first rewritten gate flip-flop is inverted: must NOT prove.
+- falling-edge flip-flops (FD*_1) are compared as FD* with IS_C_INVERTED = 1 (the same cell in cells_sim.v), so a
+  flip-flop folded on one side (FDSE_1 -> FDRE_1) is rewritten like a rising-edge one.
+--negctl: every rewritten flip-flop loses one live term in its LUT4 (the first pin that is not constant of: gold S / R,
+  gate S / R, gold CE, gate CE): must NOT prove. NO CONTROL when no rewritten flip-flop has such a pin; INVALID
+  CONTROL when the mutated netlists still prove (the dropped term is redundant in that design: the control shows
+  nothing).
+--mutant init: the power-up value of the first rewritten gate flip-flop is inverted: must NOT prove (INVALID CONTROL
+  when it proves).
 --mutant srl: the first expanded one-side gate SRL of length >= 2 is shortened by one (Q from the stage before the
   last, the register set unchanged): must NOT prove.
 Exit 0 when the verdict is the expected one (PROVEN, or NOT PROVEN with --negctl / --mutant)."""
@@ -77,8 +83,9 @@ def rewrite(m, name, dn, drop=None, flip=False):
     t, cc, p = c["type"], c["connections"], c.get("parameters", {})
     if t not in ("FDRE", "FDSE"):
         raise SystemExit(f"ctl2d_equiv: {name} is {t}: only FDRE / FDSE are rewritten")
-    if any(k.startswith("IS_") and str(v).strip("0") for k, v in p.items()):
+    if any(k.startswith("IS_") and k != "IS_C_INVERTED" and str(v).strip("0") for k, v in p.items()):
         raise SystemExit(f"ctl2d_equiv: {name} has an inverted pin {p}")
+    cinv = {"IS_C_INVERTED": p["IS_C_INVERTED"]} if str(p.get("IS_C_INVERTED", "0")).strip("0") else {}
     srp, val = ("S", 1) if t == "FDSE" else ("R", 0)
     if drop == "sr":
         f = lambda s, ce, d, q: d if ce else q
@@ -93,10 +100,23 @@ def rewrite(m, name, dn, drop=None, flip=False):
     init = power_up(c)
     if flip:
         init = "1" if init == "0" else "0"
-    m["cells"][name] = {**c, "type": "FDRE", "parameters": {"INIT": init},
+    m["cells"][name] = {**c, "type": "FDRE", "parameters": {"INIT": init, **cinv},
                         "port_directions": {"C": "input", "CE": "input", "D": "input", "R": "input", "Q": "output"},
                         "connections": {"C": cc["C"], "CE": ["1"], "D": [dn], "R": ["0"], "Q": cc["Q"]}}
     m["netnames"][f"$ns_{name}"] = {"hide_name": 1, "bits": [dn], "attributes": {}}
+
+
+NEGEDGE = ("FDRE_1", "FDSE_1", "FDCE_1", "FDPE_1")
+
+
+def negedge_types(d):
+    n = 0
+    for c in top(d)["cells"].values():
+        if c["type"] in NEGEDGE:
+            c["type"] = c["type"][:-2]
+            c.setdefault("parameters", {})["IS_C_INVERTED"] = "1"
+            n += 1
+    return n
 
 
 def maxbit(m):
@@ -250,13 +270,23 @@ def normalize(g, h, negctl=False, mutant=None):
     names = [n for n, c in mg["cells"].items() if c["type"] in ("FDRE", "FDSE") and n in mh["cells"]
              and mh["cells"][n]["type"] in ("FDRE", "FDSE") and sig(c) != sig(mh["cells"][n])]
     ng, nh = maxbit(mg) + 1, maxbit(mh) + 1
+    live = 0
     for i, n in enumerate(names):
-        drop = None
+        dg = dh = None
         if negctl:
-            cg = mg["cells"][n]
-            drop = "sr" if not const(cg["connections"]["S" if cg["type"] == "FDSE" else "R"]) else "ce"
-        rewrite(mg, n, ng + i, drop)
-        rewrite(mh, n, nh + i, None, flip=(mutant == "init" and i == 0))
+            for side, term in (("g", "sr"), ("h", "sr"), ("g", "ce"), ("h", "ce")):
+                c = (mg if side == "g" else mh)["cells"][n]
+                pin = ("S" if c["type"] == "FDSE" else "R") if term == "sr" else "CE"
+                if not const(c["connections"][pin]):
+                    if side == "g":
+                        dg = term
+                    else:
+                        dh = term
+                    live += 1
+                    break
+        rewrite(mg, n, ng + i, dg)
+        rewrite(mh, n, nh + i, dh, flip=(mutant == "init" and i == 0))
+    normalize.live = live
     return names
 
 
@@ -354,14 +384,16 @@ def regcorr_chunked(out, gold_js, gate_js, chunks):
     return res
 
 
-def prove(gold, gate, out, negctl=False, mutant=None, chunks=1):
+def prove(gold, gate, out, negctl=False, mutant=None, chunks=1, negedge_map=True):
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
     g, h = json.loads(Path(gold).read_text()), json.loads(Path(gate).read_text())
+    negedge = negedge_types(g) + negedge_types(h) if negedge_map else 0
     rec = {"gold": str(gold), "gate": str(gate), "gold_sha256": hashlib.sha256(Path(gold).read_bytes()).hexdigest(),
            "gate_sha256": hashlib.sha256(Path(gate).read_bytes()).hexdigest(), "negctl": negctl, "mutant": mutant,
            "checker_sha256": hashlib.sha256(Path(ste.__file__).read_bytes()).hexdigest()[:16]}
     rec["ramb_x_ports_dropped"] = ramb_x_ports(g, h)
+    rec["negedge_ff_mapped"] = negedge
     try:
         rec.update(expand_srls(g, h, mutant))
     except Refuse as e:
@@ -375,6 +407,10 @@ def prove(gold, gate, out, negctl=False, mutant=None, chunks=1):
         rec["verdict"] = "NO CONTROL (no rewritten flip-flop)"
         (out / "result.json").write_text(json.dumps(rec, indent=1) + "\n")
         return rec
+    if negctl and not normalize.live:
+        rec["verdict"] = "NO CONTROL (no rewritten flip-flop has a live set / reset or enable pin)"
+        (out / "result.json").write_text(json.dumps(rec, indent=1) + "\n")
+        return rec
     gp, hp, chk = out / "gold_in.json", out / "gate_in.json", out / "chk"
     gp.write_text(json.dumps(g))
     hp.write_text(json.dumps(h))
@@ -386,6 +422,8 @@ def prove(gold, gate, out, negctl=False, mutant=None, chunks=1):
     hp.unlink()
     rec["result"] = r
     rec["verdict"] = "PROVEN" if r.get("proven") else "NOT PROVEN"
+    if (negctl or mutant == "init") and r.get("proven"):
+        rec["verdict"] = "INVALID CONTROL (the mutated netlist proves)"
     (out / "result.json").write_text(json.dumps(rec, indent=1) + "\n")
     return rec
 

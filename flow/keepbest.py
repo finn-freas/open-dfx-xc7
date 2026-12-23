@@ -4,14 +4,42 @@ import re
 FMAX_RE = r"Max frequency for clock\s+'([^']+)': ([\d.]+) MHz \((?:PASS|FAIL) at ([\d.]+) MHz\)"
 HOLD_VERDICT_RE = r"Hold-fix verdict: (\d+) hold violation"
 HOLD_LINE = "Hold/min time violation for clock"
+PAIR_FMAX_RE = r"Max frequency for\s+(?!clock\s)(.+?)\s+->\s+(.+?)\s*: ([\d.]+) MHz \((PASS|FAIL|NOT SIGNED OFF) at ([\d.]+) MHz\)"
+PAIR_DELAY_RE = (r"Max delay for\s+(?!set_)([^(]+?)\s+->\s+([^(]+?)\s*: (-?[\d.]+) ns \((PASS|FAIL|NOT SIGNED OFF) at "
+                 r"requirement (-?[\d.]+) ns")
+
+
+def pair_line(ln):
+    return bool(re.search(PAIR_FMAX_RE, ln) or (re.search(PAIR_DELAY_RE, ln) and "(worst at" not in ln))
+
+
+def pair_misses(text):
+    last = {}
+    for ln in text.splitlines():
+        m = re.search(PAIR_FMAX_RE, ln)
+        if m:
+            a, b, f, v, t = m.groups()
+            last[f"{a.strip()} -> {b.strip()}"] = (v, float(f) / float(t) if float(t) > 0 else 0.0,
+                                                   f"{float(f):.2f} MHz, target {float(t):.2f} MHz")
+            continue
+        m = re.search(PAIR_DELAY_RE, ln)
+        if m and "(worst at" not in ln:
+            a, b, dl, v, rq = m.groups()
+            dl, rq = float(dl), float(rq)
+            last[f"{a.strip()} -> {b.strip()}"] = (v, rq / dl if rq > 0 and dl > 0 else 0.0,
+                                                   f"{dl:.2f} ns, requirement {rq:.2f} ns")
+    return {k: (r, w) for k, (v, r, w) in last.items() if v == "FAIL"}
 
 
 def parse_log(text):
     clocks = {c: (float(f), float(t)) for c, f, t in re.findall(FMAX_RE, text)}
     score = min(f / t for f, t in clocks.values()) if clocks else None
+    pairs = pair_misses(text) if clocks else {}
+    if pairs:
+        score = min([score] + [r for r, _ in pairs.values()])
     verdict = re.findall(HOLD_VERDICT_RE, text)
     hold = int(verdict[-1]) if verdict else text.count(HOLD_LINE)
-    met = score is not None and score >= 1.0
+    met = score is not None and score >= 1.0 and not pairs
     return score, {c: f for c, (f, _) in clocks.items()}, met, hold
 
 
@@ -20,6 +48,8 @@ def status(text, rc):
         return "clean"
     for ln in text.splitlines():
         if re.search(FMAX_RE, ln) and "->" not in ln:
+            continue
+        if pair_line(ln):
             continue
         low = ln.lower()
         if "hold" in low and ("violation" in low or "hold-fix" in low or "after hold" in low):
@@ -62,6 +92,39 @@ def log_finished(path):
     except OSError:
         return False
     return bool(lines) and lines[-1] == "Info: Program finished normally."
+
+
+TIMING_MISS_RC = 3
+
+
+def miss_only(text, rc):
+    score, _, met, hold = parse_log(text)
+    return rc != 0 and score is not None and not met and hold == 0 and status(text, rc) == "timing"
+
+
+def timing_miss(d, fasm, rc_file="nextpnr.rc", log="nextpnr.log"):
+    try:
+        rc = int((d / rc_file).read_text().strip())
+    except (OSError, ValueError):
+        return None
+    if rc == 0 or not fasm.exists() or not log_finished(d / log):
+        return None
+    text = (d / log).read_text(errors="ignore")
+    if not miss_only(text, rc):
+        return None
+    clocks = {c: (float(f), float(t)) for c, f, t in re.findall(FMAX_RE, text)}
+    return {"clocks": clocks, "pairs": pair_misses(text), "score": parse_log(text)[0]}
+
+
+def miss_warning(miss):
+    bad = sorted((f / t, f"clock '{c}'", f"achieved {f:.2f} MHz, target {t:.2f} MHz")
+                 for c, (f, t) in miss["clocks"].items() if f < t)
+    bad += sorted((r, f"clock pair {p}", w) for p, (r, w) in miss.get("pairs", {}).items())
+    bad.sort(key=lambda x: x[0])
+    _, where, what = bad[0]
+    if len(miss["clocks"]) > 1 or where.startswith("clock pair"):
+        what += f", {where}" + (f"; {len(bad) - 1} more clock(s) missed" if len(bad) > 1 else "")
+    return f"CRITICAL WARNING: timing not met ({what}); bitstream written anyway"
 
 
 def parse_keys(build, seed):

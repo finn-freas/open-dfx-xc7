@@ -33,7 +33,7 @@ So any chain longer than 10 DSPs, which must cross a region boundary, had no leg
   placer 209.69 MHz (dcp_static). The 20-chain sits on DSP48_X0Y0..Y19 and the 12-chain on DSP48_X1Y18..Y29, both
   across a clock-region boundary.
 - Vivado accepts every nextpnr DSP site of the static placement (1645 cells placed, 2 not) and times it at
-  203.05 MHz (Vivado timer; C:\Users\user\open-dfx-xc7-vivado\build\qor_xtime\fir_p5_dcp_static_placed). Vivado's
+  203.05 MHz (Vivado timer; %USERPROFILE%\open-dfx-xc7-vivado\build\qor_xtime\fir_p5_dcp_static_placed). Vivado's
   own result on the same RTL: 203.09 MHz. Option on, `.frames` identical to the qorfix build for blinky, rv_soc,
   bram, rv_mul and rv_big (no chain longer than 2). docs/qor-vivado.md Finding 9.
 

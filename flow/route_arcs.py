@@ -5,8 +5,10 @@ import sys
 from collections import Counter, defaultdict
 from pathlib import Path
 
+from winpath import WIN_WORK
+
 CONFIG = {
-    "root": Path("/mnt/c/Users/user/open-dfx-xc7-vivado/build/rte_arcs"),
+    "root": WIN_WORK / "build/rte_arcs",
     "top_paths": 50,
 }
 

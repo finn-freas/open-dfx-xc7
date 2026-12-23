@@ -174,7 +174,7 @@ in DSP_1 is `USE_SIMD_FOUR12_TWO24` at 26_244.
 
 **Decoding run** (`designs/gap/dsp_um_{none,multiply,dynamic}`: four DSP48E1 at DSP48_X0Y0, X0Y1, X1Y0, X1Y1 with
 identical settings except USE_MULT; MREG=0 so NONE is legal): **run 2026-11-08** (Vivado 2025.2, one invocation per
-variant, `C:/Users/user/open-dfx-xc7-vivado/build/dspum/<variant>/`), decoded by `flow/dsp_use_mult.py`
+variant, `%USERPROFILE%/open-dfx-xc7-vivado/build/dspum/<variant>/`), decoded by `flow/dsp_use_mult.py`
 (`build/dfxgaps/dspum/dsp_use_mult.json`, `dsp_um_*.fasm`). Result:
 
 | variant | named DSP features (both tiles, both sites) | bits prjxray-db does not name |
@@ -231,7 +231,7 @@ then phase 10's check `flow/vivado_variant_compare.sh` (partial.py on Vivado's o
 - xc7a100t: **word-identical** to Vivado's partials (the pad frame is zero in this build). Vivado's partials are
   59,272 B on both dies (.bin; the same size as our rv_ppt xor partial in §4). Vivado's timer on xc7a100t: WNS 5.185 ns (rm_xor) / 3.997 ns
   (rm_andn) at 10 ns; rm_xor 42 LUT + 1 FF in the pblock.
-- Vivado's own side on xc7a50t (`C:/Users/user/open-dfx-xc7-vivado/build/dfx_dev_xc7a50t/`): WNS at 10 ns 4.155 ns
+- Vivado's own side on xc7a50t (`%USERPROFILE%/open-dfx-xc7-vivado/build/dfx_dev_xc7a50t/`): WNS at 10 ns 4.155 ns
   (rm_xor) / 3.582 ns (rm_andn), Vivado's timer; rm_xor in the pblock 42 LUT + 1 FF; pr_verify compatible (194 static
   cells, 1520 static pips compared).
 - Resume: the queue of Vivado jobs (skips finished builds), then `bash build/vq/die_check.sh

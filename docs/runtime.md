@@ -27,7 +27,7 @@ Date: 2026-11-06. Workstream: tool build time.
     with default directives. This is the same step list as `vivado/build_gap.tcl`.
   - `general.maxThreads` is recorded in times.txt.
   - "Total" is the wall time of the whole Vivado process, start-up and exit included.
-  - Results: `C:\Users\user\open-dfx-xc7-vivado\build\runtime\<design>\r<k>\` (times.txt, vivado.log,
+  - Results: `%USERPROFILE%\open-dfx-xc7-vivado\build\runtime\<design>\r<k>\` (times.txt, vivado.log,
     util.rpt, timing.rpt).
 - **Designs:**
   - **blinky:** `designs/blinky`, xc7a35t.

@@ -4,8 +4,10 @@ import json
 import re
 from pathlib import Path
 
+from winpath import WIN_WORK
+
 ROOT = Path(__file__).resolve().parent.parent
-WIN = Path("/mnt/c/Users/user/open-dfx-xc7-vivado/build")
+WIN = WIN_WORK / "build"
 
 CONFIG = {
     "rms": ["xor", "andn", "add", "rot"],

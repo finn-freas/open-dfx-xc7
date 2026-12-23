@@ -16,6 +16,7 @@ CONFIG = {
     "xdc_critical_re": r"match(es|ed)? no|no \w+ matched|matched nothing|none of this design's clocks|NOT created|"
                        r"NOT applied|gone after packing|has no timing constraint",
     "xdc_warning_max": 12,
+    "no_clock_re": r"Clock net '([^']+)' has no timing constraint and will be timed at the default ([\d.]+) MHz",
 }
 
 
@@ -60,6 +61,7 @@ def xdc_warnings(d):
     if text is None:
         return []
     out, seen = [], set()
+    free = (Path(d) / "fmax_mode.json").exists()
     for line in text.splitlines():
         if not line.startswith("Warning: "):
             continue
@@ -67,6 +69,11 @@ def xdc_warnings(d):
         if body in seen or not re.search(CONFIG["xdc_warning_re"], body):
             continue
         seen.add(body)
+        m = re.search(CONFIG["no_clock_re"], body) if free else None
+        if m:
+            out.append((False, f"clock '{m.group(1)}' has no constraint: as fast as possible mode, timed at the nominal "
+                               f"{m.group(2)} MHz target (not a requirement)"))
+            continue
         out.append((bool(re.search(CONFIG["xdc_critical_re"], body)), body))
     return out
 
@@ -126,10 +133,11 @@ def print_timing(dirs):
             continue
         if not t:
             print(f"{d}: no clock constraints reported")
+        free = (Path(d) / "fmax_mode.json").exists()
         for clk, v in t.items():
-            bad += v["status"] != "PASS"
+            bad += v["status"] != "PASS" and not free
             print(f"{d.name:24s} {clk:28s} Fmax {v['fmax_mhz']:8.2f} MHz  target {v['target_mhz']:7.2f} MHz  "
-                  f"{v['status']}  ({d / 'nextpnr.log'})")
+                  + ("no clock constraint (nominal target)" if free else v["status"]) + f"  ({d / 'nextpnr.log'})")
         print_xdc_warnings(d)
         print_crossings(d)
     return bad
@@ -160,6 +168,42 @@ def hold_fix_summary(d):
     return line
 
 
+def fold_summary(d):
+    try:
+        doc = json.loads((Path(d) / "ofx_defaults.json").read_text())
+    except (OSError, ValueError):
+        return []
+    out = []
+    r = doc.get("reset_fold_result")
+    if r:
+        txt = f"reset_fold: {r.get('folded')} flip-flop(s) folded, {r.get('netlist')} netlist in use"
+        if r.get("fold_not_applied"):
+            txt += f"; fold not applied: {r['check']}: {r['fold_not_applied']}"
+        out.append(txt)
+    m = doc.get("reset_fold_member")
+    if m:
+        if m.get("applied"):
+            by = m.get("kept_by")
+            if m.get("kept") and not by:
+                try:
+                    sd = json.loads((Path(d) / "seeds.json").read_text())
+                except (OSError, ValueError):
+                    sd = {}
+                if sd.get("kept_netlist") == "folded":
+                    by = sd.get("kept_member")
+            txt = (f"reset_fold member: {m.get('folded')} flip-flop(s) folded, check {m.get('check')}; "
+                   + (f"the {by} placer member's run on the folded netlist was kept" if m.get("kept") and by
+                      else "its run was kept" if m.get("kept") else "its run was not the fastest"))
+        else:
+            pm = (doc.get("decision") or {}).get("placer_member")
+            txt = (f"reset_fold member: not used ({m.get('why_not')}); the second member ran "
+                   + (f"the {pm.get('name')} placer member" if pm else "a plain seed"))
+        if m.get("init_skipped"):
+            txt += f"; {len(m['init_skipped'])} left out for their power-up value (INIT guard)"
+        out.append(txt)
+    return out
+
+
 def print_report(dirs, insts=()):
     for d in dirs:
         u = utilization(d)
@@ -169,12 +213,16 @@ def print_report(dirs, insts=()):
             continue
         for name, v in u.items():
             print(f"   {name:22s} {v['used']:7d} / {v['total']:7d}  {v['pct']:3d}%")
+        free = (Path(d) / "fmax_mode.json").exists()
         for clk, v in (timing(d) or {}).items():
-            print(f"   clock {clk}: {v['fmax_mhz']:.2f} MHz ({v['status']} at {v['target_mhz']:.2f} MHz)")
+            print(f"   clock {clk}: {v['fmax_mhz']:.2f} MHz " + (f"(no clock constraint; nominal target {v['target_mhz']:.2f} MHz)"
+                  if free else f"({v['status']} at {v['target_mhz']:.2f} MHz)"))
         print_xdc_warnings(d)
         h = hold_fix_summary(d)
         if h:
             print(f"   hold fix: {h}")
+        for x in fold_summary(d):
+            print(f"   {x}")
         print_crossings(d)
         for inst, cells in (partition_utilization(d, insts) or {}).items():
             print(f"   partition {inst}: " + (", ".join(f"{t} {k}" for t, k in sorted(cells.items())) or "no cells"))

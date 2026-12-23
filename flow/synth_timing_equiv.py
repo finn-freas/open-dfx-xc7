@@ -538,6 +538,11 @@ def check_pcorr(out, gold_js, gate_js, model=("DSP48E1",)):
     return res
 
 
+def bounded_state(bad, complete, timed_out):
+    state = "failed" if bad else "clean" if complete else "timeout" if timed_out else "incomplete"
+    return {"state": state, "failed": {"failed": True, "clean": False}.get(state)}
+
+
 def check_seq_bounded(out, gold, gate, frames, timeout_s=None, sim_frames=0, sim_words=64, sim_rounds=200):
     out = Path(out).resolve()
     res = {"mode": "strict_bounded"}
@@ -546,24 +551,29 @@ def check_seq_bounded(out, gold, gate, frames, timeout_s=None, sim_frames=0, sim
         return dict(res, error=err)
     log = out / f"bmc_strict_{frames}.log"
     to = timeout_s or CONFIG["timeout_s"]
+    rc = src = None
     if not log.exists() or "Runtime:" not in log.read_text(errors="replace"):
-        run([tool("yosys-abc"), "-c", f"read_aiger {aig}; print_stats; bmc3 -F {frames} -T {to} -v"], log)
+        rc = run([tool("yosys-abc"), "-c", f"read_aiger {aig}; print_stats; bmc3 -F {frames} -T {to} -v"], log)
     t = log.read_text(errors="replace")
     _, bad, frame = abc_verdict(t)
     complete = "Explored all reachable states" in t
     m = re.search(r"No output asserted in (\d+) frames", t)
     done = [int(x) for x in re.findall(r"^\s*(\d+)\s+\+\s+:", t, re.M)]
     clean = frames if complete else int(m.group(1)) if m else (done[-1] if done else 0)
+    timed_out = rc == "timeout" or "Resource limit reached (timeout" in t
     res["bmc"] = {"frames_requested": frames, "frames_clean": None if bad else clean, "all_states_explored": complete,
-                  "failed": bad, "cex_frame": frame, "log": _rel(log)}
+                  **bounded_state(bad, clean >= frames, timed_out), "cex_frame": frame, "log": _rel(log)}
     if sim_frames:
         slog = out / f"sim_strict_{sim_frames}x{sim_words}x{sim_rounds}.log"
         if not slog.exists() or "Simulation" not in slog.read_text(errors="replace"):
-            run([tool("yosys-abc"), "-c", f"read_aiger {aig}; sim3 -F {sim_frames} -W {sim_words} -R {sim_rounds} -N 7 -v"], slog)
+            src = run([tool("yosys-abc"), "-c", f"read_aiger {aig}; sim3 -F {sim_frames} -W {sim_words} -R {sim_rounds} -N 7 -v"], slog)
         s = slog.read_text(errors="replace")
         _, sbad, sframe = abc_verdict(s)
-        res["sim"] = {"frames": sim_frames, "sequences": sim_words * 32 * sim_rounds, "failed": sbad,
-                      "cex_frame": sframe, "log": _rel(slog), "tail": s.strip().splitlines()[-1:]}
+        sdone = f"Simulation of {sim_frames} frames for {sim_rounds} rounds" in s
+        res["sim"] = {"frames": sim_frames, "sequences": sim_words * 32 * sim_rounds,
+                      **bounded_state(sbad, sdone, src == "timeout"), "cex_frame": sframe, "log": _rel(slog), "tail": s.strip().splitlines()[-1:]}
+    if any(res.get(k, {}).get("state") == "timeout" for k in ("bmc", "sim")):
+        res["timeout"] = True
     return res
 
 

@@ -1,0 +1,166 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Finn Freas <215077526+finn-freas@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 23:52:48 -0600
+Subject: [PATCH] xilinx: -o carry-di-bypass gives the X pin back to a
+ flip-flop of the position (hold)
+
+After placement, a carry DI on the slice X pin whose position also holds a
+flip-flop goes back onto a feed-through LUT on the free 5LUT of that position,
+when the tile stays legal. The X pin is the only way a hold buffer reaches such
+a flip-flop (fed inside the slice, or sharing that X pin with the DI net); with
+the DI on it the hold fix refused those buffers and left endpoints open.
+-o carry-di-bypass=all keeps every DI on X. Without the option nothing changes.
+---
+ himbaechel/uarch/xilinx/xilinx.cc | 112 +++++++++++++++++++++++++++++-
+ himbaechel/uarch/xilinx/xilinx.h  |   1 +
+ 2 files changed, 112 insertions(+), 1 deletion(-)
+
+diff --git a/himbaechel/uarch/xilinx/xilinx.cc b/himbaechel/uarch/xilinx/xilinx.cc
+index 03e1c4f..31a4e22 100644
+--- a/himbaechel/uarch/xilinx/xilinx.cc
++++ b/himbaechel/uarch/xilinx/xilinx.cc
+@@ -257,7 +257,9 @@ po::options_description XilinxImpl::getUArchOptions()
+                            "an input of a LUT that sits alone on the 6LUT on the A6 pin (off: those pips are unused)");
+     specific.add_options()("carry-di-bypass", po::value<std::string>()->implicit_value(""),
+                            "feed a carry DI that no LUT of its own position drives through the slice X pin "
+-                           "(AX..DX), as Vivado does, instead of a feed-through LUT; the S LUT may then be a LUT6");
++                           "(AX..DX), as Vivado does, instead of a feed-through LUT; the S LUT may then be a LUT6. "
++                           "After placement a DI whose position holds a flip-flop goes back onto a feed-through LUT "
++                           "on the free 5LUT, so the X pin stays free for a hold buffer (=all: every DI stays on X)");
+     specific.add_options()("sa-refine", po::value<std::string>()->implicit_value(""),
+                            "timing-driven simulated-annealing refinement after legalisation (VPR style), "
+                            "key=value:... (lambda, exp, t0, rlim, inner, quant, alpha, beta, pcrit, pcent, pslice, "
+@@ -1448,6 +1450,7 @@ void XilinxImpl::postPlace()
+     if (ctx->args.options.count("lut6-first"))
+         lut6_first();
+     lut_perm();
++    carry_di_hold_repair();
+     fixup_placement();
+     ctx->assignArchInfo();
+     o5x_reindex();
+@@ -1483,6 +1486,113 @@ void XilinxImpl::dump_lutram_di(const std::string &file, bool with_hold)
+     }
+ }
+ 
++
++
++
++
++
++void XilinxImpl::carry_di_hold_repair()
++{
++    if (!ctx->args.options.count("carry-di-bypass"))
++        return;
++    if (ctx->args.options.at("carry-di-bypass").as<std::string>() == "all")
++        return;
++    const IdString bypass_attr = ctx->id("X_DI_BYPASS");
++    struct Candidate
++    {
++        CellInfo *carry;
++        int z;
++        BelId lut5_bel;
++    };
++    std::vector<Candidate> candidates;
++    int bypassed = 0, with_ff = 0, lut5_taken = 0;
++    for (size_t ti = 0; ti < tile_status.size(); ti++) {
++        if (!tile_status.at(ti).lts)
++            continue;
++        auto &lts = *tile_status.at(ti).lts;
++        for (int half = 0; half < 2; half++) {
++            CellInfo *carry = lts.cells[(half << 6) | BEL_CARRY4];
++            if (carry == nullptr)
++                continue;
++            const int bits = int_or_default(carry->attrs, bypass_attr, 0);
++            for (int z = 0; z < 4; z++) {
++                if (!(bits & (1 << z)))
++                    continue;
++                bypassed++;
++                const int eight = half * 4 + z;
++                const bool ff_at_position =
++                        lts.cells[(eight << 4) | BEL_FF] != nullptr || lts.cells[(eight << 4) | BEL_FF2] != nullptr;
++                if (!ff_at_position)
++                    continue;
++                with_ff++;
++                Loc l = ctx->getBelLocation(carry->bel);
++                l.z = (eight << 4) | BEL_5LUT;
++                const BelId lut5_bel = ctx->getBelByLocation(l);
++                if (lts.cells[(eight << 4) | BEL_5LUT] != nullptr || lut5_bel == BelId() ||
++                    !ctx->checkBelAvail(lut5_bel)) {
++                    lut5_taken++;
++                    continue;
++                }
++                candidates.push_back({carry, z, lut5_bel});
++            }
++        }
++    }
++    int moved = 0, refused = 0;
++    for (const auto &cd : candidates) {
++        CellInfo *carry = cd.carry;
++        const IdString di_port = ctx->idf("DI%d", cd.z);
++        NetInfo *di = carry->getPort(di_port);
++        if (di == nullptr)
++            continue;
++        const int bits = int_or_default(carry->attrs, bypass_attr, 0);
++        CellInfo *lut = ctx->createCell(ctx->idf("%s$cdi_ft%d", carry->name.c_str(ctx), cd.z), id_SLICE_LUTX);
++        lut->addInput(id_A1);
++        lut->addOutput(id_O6);
++        lut->params[id_INIT] = Property(2, 2);
++        lut->attrs[id_X_ORIG_TYPE] = std::string("LUT1");
++        lut->attrs[ctx->id("X_ORIG_PORT_A1")] = std::string("I0");
++        lut->attrs[ctx->id("X_ORIG_PORT_O6")] = std::string("O");
++        NetInfo *fed = ctx->createNet(ctx->idf("%s$cdi_ft%d$net", carry->name.c_str(ctx), cd.z));
++        carry->disconnectPort(di_port);
++        lut->connectPort(id_A1, di);
++        lut->connectPort(id_O6, fed);
++        carry->connectPort(di_port, fed);
++        carry->attrs[bypass_attr] = Property(bits & ~(1 << cd.z), 4);
++        lut->cluster = carry->cluster;
++        ctx->assignArchInfo();
++        assign_cell_tags();
++        invalidate_logic_tile(carry->bel.tile);
++        ctx->bindBel(cd.lut5_bel, lut, STRENGTH_STRONG);
++        if (carry->cluster != ClusterId() && isBelLocationValid(cd.lut5_bel)) {
++            CellInfo *root = getClusterRootCell(carry->cluster);
++            lut->constr_x = carry == root ? 0 : carry->constr_x;
++            lut->constr_y = carry == root ? 0 : carry->constr_y;
++            lut->constr_abs_z = true;
++            lut->constr_z = ctx->getBelLocation(cd.lut5_bel).z;
++            root->constr_children.push_back(lut);
++            moved++;
++            continue;
++        }
++        ctx->unbindBel(cd.lut5_bel);
++        carry->disconnectPort(di_port);
++        lut->disconnectPort(id_A1);
++        lut->disconnectPort(id_O6);
++        carry->connectPort(di_port, di);
++        carry->attrs[bypass_attr] = Property(bits, 4);
++        const IdString lut_name = lut->name, fed_name = fed->name;
++        ctx->cells.erase(lut_name);
++        ctx->nets.erase(fed_name);
++        ctx->assignArchInfo();
++        assign_cell_tags();
++        invalidate_logic_tile(carry->bel.tile);
++        refused++;
++    }
++    log_info("carry-di-bypass: %d of %d DI(s) on the X pin share their position with a flip-flop; %d of them back on "
++             "a feed-through LUT on the 5LUT (the X pin stays free for a hold buffer), %d kept on X (5LUT in use), "
++             "%d kept on X (not legal)\n",
++             with_ff, bypassed, moved, lut5_taken, refused);
++}
++
+ 
+ 
+ 
+diff --git a/himbaechel/uarch/xilinx/xilinx.h b/himbaechel/uarch/xilinx/xilinx.h
+index a111da0..79d2b00 100644
+--- a/himbaechel/uarch/xilinx/xilinx.h
++++ b/himbaechel/uarch/xilinx/xilinx.h
+@@ -195,6 +195,7 @@ struct XilinxImpl : HimbaechelAPI
+     // BUFR, so those wires are a buffer's output rather than general routing.
+     // Cached: is_pip_unavail is on the router's hot path.
+     void lut6_first();
++    void carry_di_hold_repair();
+ 
+     bool lut_a6_perm = false;
+     mutable bool design_has_bufr = false;

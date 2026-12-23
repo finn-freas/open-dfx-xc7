@@ -2,8 +2,9 @@
 set -uo pipefail
 
 VIVADO_BAT="/mnt/c/AMDDesignTools/2025.2/Vivado/bin/vivado.bat"
-WIN_WORK="/mnt/c/Users/user/open-dfx-xc7-vivado/dpl"
-OUT="/mnt/c/Users/user/open-dfx-xc7-vivado/build/${DPL_XTIME:-dpl_xtime2}"
+WIN_HOME="${OFX_WIN_HOME:-/mnt/c/Users/${HOME##*/}}"
+WIN_WORK="$WIN_HOME/open-dfx-xc7-vivado/dpl"
+OUT="$WIN_HOME/open-dfx-xc7-vivado/build/${DPL_XTIME:-dpl_xtime2}"
 DRY_RUN=1
 
 if [ "${1:-}" = "--run" ]; then DRY_RUN=0; shift; fi

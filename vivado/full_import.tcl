@@ -958,7 +958,7 @@ proc fimp_one {src out top} {
     step $tf sitepips {
         set_site_pips $src $out
         retry_failed_placements $src $out
-        if {[catch { place_design } perr]} {
+        if {[catch { place_design -no_psip } perr]} {
             set lf [open $out/place_log.txt a]
             puts $lf "place_design: [string map [list "\n" " "] $perr]"
             close $lf

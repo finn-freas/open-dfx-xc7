@@ -31,7 +31,7 @@ points at is a packing-aware legaliser in nextpnr. Details under Recommendation.
 
 **Status:**
 - Seed 3 of the four DREAMPlace variants (12 Vivado runs) was not timed. Their exact sources are exported in
-  C:\Users\user\open-dfx-xc7-vivado\designs\exact\.
+  %USERPROFILE%\open-dfx-xc7-vivado\designs\exact\.
 - To finish:
   1. Run `setsid nohup flow/dpf_vivado.sh --run <names>`. The names are line 1 of build/dpf/logs/viv_q3.log; finished
      ones are skipped.
@@ -85,7 +85,7 @@ points at is a packing-aware legaliser in nextpnr. Details under Recommendation.
     - members of a nextpnr macro chunk chained by 2-pin nets.
 - **flow/dpf_bench.py** runs dump -> DREAMPlace -> import -> nextpnr (through ofx/npwait.sh, OFX_MAX_NEXTPNR=3)
   -> `--xprep` (flow/exact_src.py). Vivado: flow/rte_dump_vivado.sh, slot 1, results in
-  C:\Users\user\open-dfx-xc7-vivado\build\exact.
+  %USERPROFILE%\open-dfx-xc7-vivado\build\exact.
 - **flow/dpf_summary.py** builds the table below.
 - **Timing:** the exact import (flow/exact_src.py). Vivado imposes the whole nextpnr implementation's placement
   (LUTRAM sub-cells, nextpnr-made cells and LUT pins included) and only routes. The older "placed" mode is optimistic.

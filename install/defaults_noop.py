@@ -615,7 +615,10 @@ def check_route_bundle(p, out, dry, names=None):
     spec = CONFIG["route_bundle"]
     hold = (defaults.CONFIG["hold_fix_args"] + defaults.CONFIG["hold_fix_search_args"] +
             defaults.CONFIG["hold_noclock_args"] + defaults.CONFIG["hold_shared_pin_args"] +
-            defaults.CONFIG["hold_warn_args"])
+            (defaults.CONFIG["hold_reuse_args"] if defaults.CONFIG["hold_reuse"] and
+             defaults.CONFIG["hold_reuse_needle"] in p["nextpnr"].read_bytes() else []) +
+            (defaults.CONFIG["time_all_args"] if defaults.CONFIG["time_all"] and
+             defaults.CONFIG["time_all_needle"] in p["nextpnr"].read_bytes() else []) + defaults.CONFIG["hold_warn_args"])
     for name in spec["changed"]:
         if names and name not in names:
             continue
@@ -850,6 +853,194 @@ def check_hold_shared_pin_plan(p, out):
            f"hold_shared_pin plan: ofx dfx (release stack) passes no -o hold-shared-pin: {got['full', 'dfx']}")
 
 
+def check_hold_reuse_plan(p, out):
+    import shutil
+    from types import SimpleNamespace
+    info0 = p["nextpnr"].parent.parent / defaults.CONFIG["build_info"]
+    base_info = json.loads(info0.read_text()) if info0.exists() else {}
+    real = p["nextpnr"].read_bytes()
+    needle = defaults.CONFIG["hold_reuse_needle"]
+    sp = defaults.CONFIG["hold_shared_pin_needle"]
+    nc = defaults.CONFIG["hold_noclock_needle"]
+    if needle not in real or sp not in real or nc not in real:
+        result(False, f"hold_reuse plan: {p['nextpnr']} lacks {needle.decode()}, {sp.decode()} or {nc.decode()} (run "
+                      f"this check on a prefix with nextpnr patches 0067, 0084 and 0086)")
+        return
+    bins = {"full": real, "noru": real.replace(needle, b"x" * len(needle)),
+            "nosp": real.replace(sp, b"x" * len(sp))}
+    ru = defaults.CONFIG["hold_reuse_args"]
+    before = {"full": defaults.CONFIG["hold_shared_pin_args"], "nosp": defaults.CONFIG["hold_noclock_args"]}
+    got = {}
+    for tag in bins:
+        tc = out / f"tc_{tag}"
+        shutil.rmtree(tc, ignore_errors=True)
+        (tc / defaults.CONFIG["plugins"]).parent.mkdir(parents=True)
+        (tc / defaults.CONFIG["plugins"]).symlink_to(p["plugins"])
+        (tc / defaults.CONFIG["release_file"]).write_text("hold-reuse plan test\n")
+        nb = tc / defaults.CONFIG["nextpnr_bin"]
+        nb.parent.mkdir(parents=True)
+        nb.write_bytes(bins[tag])
+        nb.chmod(0o755)
+        tuned = tc / defaults.CONFIG["tuned_chipdb"].format(fabric="xc7a50t")
+        tuned.parent.mkdir(parents=True, exist_ok=True)
+        tuned.symlink_to(p["tuned_chipdb"])
+        (tc / defaults.CONFIG["build_info"]).write_text(json.dumps(base_info))
+        for side, opts, part in (("default", None, CONFIG["part"]), ("warn", {"hold_fix": "warn"}, CONFIG["part"]),
+                                 ("hold_true", {"hold_fix": True}, CONFIG["part"]),
+                                 ("nohold", {"hold_fix": False}, CONFIG["part"]),
+                                 ("a100t", None, "xc7a100tcsg324-1")):
+            fabric = "xc7a100t" if part.startswith("xc7a100t") else "xc7a50t"
+            proj = SimpleNamespace(build_opts=opts, part=part, device={"fabric": fabric})
+            try:
+                args = defaults.plan(proj, Path("x.xdc"), toolchain=tc)["nextpnr_args"]
+                n = args.count(ru[1])
+                i = args.index(ru[1]) if n else -1
+                pre = before.get(tag, [])
+                after = n == 1 and i >= len(pre) + 1 and args[i - len(pre) - 1:i + 1] == pre + ru
+                got[tag, side] = (n, after, "hold-model" in args)
+            except defaults.DefaultsError as e:
+                got[tag, side] = ("refused", str(e)[:60])
+        try:
+            v, _, why = defaults.dfx_release(SimpleNamespace(build_opts=None, part=CONFIG["part"],
+                                                             device={"fabric": "xc7a50t"}), toolchain=tc)
+            got[tag, "dfx"] = ("dfx", (v or {}).get("args", []).count(ru[1]), v is not None)
+        except defaults.DefaultsError as e:
+            got[tag, "dfx"] = ("refused", str(e)[:60], False)
+        shutil.rmtree(tc, ignore_errors=True)
+    result(all(got["full", s] == (1, True, True) for s in ("default", "warn", "hold_true")),
+           f"hold_reuse plan: with the option in nextpnr, hold fix default {got['full', 'default']}, \"warn\" "
+           f"{got['full', 'warn']}, true {got['full', 'hold_true']} (once, right after -o hold-shared-pin)")
+    result(got["nosp", "default"] == (1, True, True) and got["nosp", "hold_true"] == (1, True, True),
+           f"hold_reuse plan: nextpnr without hold-shared-pin: default {got['nosp', 'default']}, hold_fix = true "
+           f"{got['nosp', 'hold_true']} (once, right after -o hold-noclock)")
+    result(got["noru", "default"] == (0, False, True) and got["noru", "hold_true"] == (0, False, True),
+           f"hold_reuse plan: nextpnr without the option: default {got['noru', 'default']}, hold_fix = true "
+           f"{got['noru', 'hold_true']} (not passed, not refused)")
+    result(got["full", "nohold"] == (0, False, False) and got["full", "a100t"][0] == 0,
+           f"hold_reuse plan: hold_fix = false {got['full', 'nohold']}, xc7a100t {got['full', 'a100t']}: not passed")
+    result(got["full", "dfx"] == ("dfx", 0, True),
+           f"hold_reuse plan: ofx dfx (release stack) passes no -o hold-reuse: {got['full', 'dfx']}")
+
+
+def plan_toolchain(p, tc, data, label):
+    import shutil
+    info0 = p["nextpnr"].parent.parent / defaults.CONFIG["build_info"]
+    shutil.rmtree(tc, ignore_errors=True)
+    (tc / defaults.CONFIG["plugins"]).parent.mkdir(parents=True)
+    (tc / defaults.CONFIG["plugins"]).symlink_to(p["plugins"])
+    (tc / defaults.CONFIG["release_file"]).write_text(f"{label} plan test\n")
+    nb = tc / defaults.CONFIG["nextpnr_bin"]
+    nb.parent.mkdir(parents=True)
+    nb.write_bytes(data)
+    nb.chmod(0o755)
+    tuned = tc / defaults.CONFIG["tuned_chipdb"].format(fabric="xc7a50t")
+    tuned.parent.mkdir(parents=True, exist_ok=True)
+    tuned.symlink_to(p["tuned_chipdb"])
+    (tc / defaults.CONFIG["build_info"]).write_text(info0.read_text() if info0.exists() else "{}")
+
+
+def check_time_all_plan(p, out):
+    import shutil
+    from types import SimpleNamespace
+    real = p["nextpnr"].read_bytes()
+    needle, ru = defaults.CONFIG["time_all_needle"], defaults.CONFIG["hold_reuse_needle"]
+    if needle not in real or ru not in real:
+        result(False, f"time_all plan: {p['nextpnr']} lacks {needle.decode()} or {ru.decode()} (run this check on a "
+                      f"prefix with nextpnr patches 0086 and 0088)")
+        return
+    ta = defaults.CONFIG["time_all_args"]
+    got = {}
+    for tag, data in (("full", real), ("nota", real.replace(needle, b"x" * len(needle)))):
+        tc = out / f"tc_{tag}"
+        plan_toolchain(p, tc, data, "time-all")
+        for side, opts, part, sw in (("default", None, CONFIG["part"], 1),
+                                     ("warn", {"hold_fix": "warn"}, CONFIG["part"], 1),
+                                     ("hold_true", {"hold_fix": True}, CONFIG["part"], 1),
+                                     ("switch0", None, CONFIG["part"], 0),
+                                     ("nohold", {"hold_fix": False}, CONFIG["part"], 1),
+                                     ("a100t", None, "xc7a100tcsg324-1", 1)):
+            fabric = "xc7a100t" if part.startswith("xc7a100t") else "xc7a50t"
+            old = defaults.CONFIG["time_all"]
+            defaults.CONFIG["time_all"] = sw
+            try:
+                args = defaults.plan(SimpleNamespace(build_opts=opts, part=part, device={"fabric": fabric}),
+                                     Path("x.xdc"), toolchain=tc)["nextpnr_args"]
+                n = args.count(ta[1])
+                i = args.index(ta[1]) if n else -1
+                got[tag, side] = (n, n == 1 and args[i - 3:i + 1] == defaults.CONFIG["hold_reuse_args"] + ta,
+                                  "hold-model" in args)
+            except defaults.DefaultsError as e:
+                got[tag, side] = ("refused", str(e)[:60])
+            finally:
+                defaults.CONFIG["time_all"] = old
+        try:
+            v, _, why = defaults.dfx_release(SimpleNamespace(build_opts=None, part=CONFIG["part"],
+                                                             device={"fabric": "xc7a50t"}), toolchain=tc)
+            got[tag, "dfx"] = ("dfx", (v or {}).get("args", []).count(ta[1]), v is not None)
+        except defaults.DefaultsError as e:
+            got[tag, "dfx"] = ("refused", str(e)[:60], False)
+        shutil.rmtree(tc, ignore_errors=True)
+    result(all(got["full", s] == (1, True, True) for s in ("default", "warn", "hold_true")),
+           f"time_all plan: with timeAll in nextpnr, hold fix default {got['full', 'default']}, \"warn\" "
+           f"{got['full', 'warn']}, true {got['full', 'hold_true']} (once, right after -o hold-reuse)")
+    result(got["nota", "default"] == (0, False, True) and got["nota", "hold_true"] == (0, False, True),
+           f"time_all plan: nextpnr without it: default {got['nota', 'default']}, hold_fix = true "
+           f"{got['nota', 'hold_true']} (not passed, not refused)")
+    result(got["full", "switch0"] == (0, False, True),
+           f"time_all plan: switch time_all = 0: {got['full', 'switch0']} (not passed)")
+    result(got["full", "nohold"] == (0, False, False) and got["full", "a100t"][0] == 0,
+           f"time_all plan: hold_fix = false {got['full', 'nohold']}, xc7a100t {got['full', 'a100t']}: not passed")
+    result(got["full", "dfx"] == ("dfx", 0, True),
+           f"time_all plan: ofx dfx (release stack) passes no timeAll: {got['full', 'dfx']}")
+
+
+def check_tdgp_member_plan(p, out):
+    import shutil
+    from types import SimpleNamespace
+    real = p["nextpnr"].read_bytes()
+    needles = defaults.CONFIG["tdgp_member_needles"]
+    if not all(n in real for n in needles):
+        result(False, f"tdgp_member plan: {p['nextpnr']} lacks one of {[n.decode() for n in needles]} (run this "
+                      f"check on a prefix with nextpnr patch 0089)")
+        return
+    want = {"name": defaults.CONFIG["tdgp_member_name"], "args": defaults.CONFIG["tdgp_member_args"]}
+    got = {}
+    bins = {"full": real, **{f"no{k}": real.replace(n, b"x" * len(n)) for k, n in enumerate(needles)}}
+    for tag, data in bins.items():
+        tc = out / f"tc_{tag}"
+        plan_toolchain(p, tc, data, "tdgp-member")
+        sides = (("default", None, CONFIG["part"], 1),) if tag != "full" else (
+            ("default", None, CONFIG["part"], 1), ("switch0", None, CONFIG["part"], 0),
+            ("nobundle", {"route_bundle": False}, CONFIG["part"], 1),
+            ("nohold", {"hold_fix": False}, CONFIG["part"], 1),
+            ("heap", {"placer": "heap"}, CONFIG["part"], 1), ("a100t", None, "xc7a100tcsg324-1", 1))
+        for side, opts, part, sw in sides:
+            fabric = "xc7a100t" if part.startswith("xc7a100t") else "xc7a50t"
+            old = defaults.CONFIG["tdgp_member"]
+            defaults.CONFIG["tdgp_member"] = sw
+            try:
+                pl = defaults.plan(SimpleNamespace(build_opts=opts, part=part, device={"fabric": fabric}),
+                                   Path("x.xdc"), toolchain=tc)
+                dec = defaults.decide(pl, {"cells": 1000, "types": []})
+                got[tag, side] = (pl.get("placer_member") == want, dec.get("placer_member") == want)
+            except defaults.DefaultsError as e:
+                got[tag, side] = ("refused", str(e)[:60])
+            finally:
+                defaults.CONFIG["tdgp_member"] = old
+        shutil.rmtree(tc, ignore_errors=True)
+    result(got["full", "default"] == (True, True),
+           f"tdgp_member plan: release defaults, nextpnr with 0089: plan / decision hold the member "
+           f"{got['full', 'default']}")
+    result(all(got[f"no{k}", "default"] == (False, False) for k in range(len(needles))),
+           f"tdgp_member plan: a nextpnr without one of the needles: no member "
+           f"{[got[f'no{k}', 'default'] for k in range(len(needles))]}")
+    result(all(got["full", s] == (False, False) for s in ("switch0", "nobundle", "nohold", "a100t")) and
+           got["full", "heap"][1] is False,
+           f"tdgp_member plan: switch 0 {got['full', 'switch0']}, route_bundle = false {got['full', 'nobundle']}, "
+           f"hold_fix = false {got['full', 'nohold']}, xc7a100t {got['full', 'a100t']}, heap placer (decision) "
+           f"{got['full', 'heap']}: no member")
+
+
 def check_candidates(names, p, out, dry):
     base = dict(defaults.CONFIG["defaults"])
     for opt in names:
@@ -953,6 +1144,9 @@ def main():
     check_route_bundle_plan(p, out / "route_bundle_plan")
     check_hold_noclock_plan(p, out / "hold_noclock_plan")
     check_hold_shared_pin_plan(p, out / "hold_shared_pin_plan")
+    check_hold_reuse_plan(p, out / "hold_reuse_plan")
+    check_time_all_plan(p, out / "time_all_plan")
+    check_tdgp_member_plan(p, out / "tdgp_member_plan")
     for name in a.designs:
         d = CONFIG["designs"][name]
         on_args = defaults.nextpnr_args(dict(on, **{k: False for k in d.get("changed_by", [])}))

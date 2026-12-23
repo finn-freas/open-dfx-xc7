@@ -11,8 +11,6 @@ foreach job [lrange $argv 2 end] {
         read_xdc [glob $src/*.xdc]
         synth_design -top $top -part $part
         if {[string match fz_* $name]} {
-            # Fuzz specimens use GT inputs Vivado reserves for test (GTGREFCLK0/1); prjxray fuzzers downgrade the same
-            # DRC to get a bitstream. Reference designs keep every DRC at its default severity.
             set_property SEVERITY Warning [get_drc_checks REQP-49]
         }
         opt_design

@@ -54,7 +54,7 @@ Recommendation: try DREAMPlaceFPGA as an external oracle before any port.
     - members of a nextpnr macro chunk chained by 2-pin nets.
 - **flow/dpf_bench.py** runs dump -> DREAMPlace -> import -> nextpnr (through ofx/npwait.sh, OFX_MAX_NEXTPNR=3)
   -> `--xprep` (flow/exact_src.py). Vivado: flow/rte_dump_vivado.sh, slot 1, results in
-  C:\Users\user\open-dfx-xc7-vivado\build\exact.
+  %USERPROFILE%\open-dfx-xc7-vivado\build\exact.
 - **flow/dpf_summary.py** builds the table below.
 - **Timing:** the exact import (flow/exact_src.py). Vivado imposes the whole nextpnr implementation's placement
   (LUTRAM sub-cells, nextpnr-made cells and LUT pins included) and only routes. The older "placed" mode is optimistic.

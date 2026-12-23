@@ -25,7 +25,7 @@ points at is a packing-aware legaliser in nextpnr. Details under Recommendation.
 
 **Status:**
 - Seed 3 of the four DREAMPlace variants (12 Vivado runs) was not timed. Their exact sources are exported in
-  C:\Users\user\open-dfx-xc7-vivado\designs\exact\.
+  %USERPROFILE%\open-dfx-xc7-vivado\designs\exact\.
 - To finish:
   1. Run `setsid nohup flow/dpf_vivado.sh --run <names>`. The names are line 1 of build/dpf/logs/viv_q3.log; finished
      ones are skipped.

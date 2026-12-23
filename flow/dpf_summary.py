@@ -5,11 +5,13 @@ import statistics
 import sys
 from pathlib import Path
 
+from winpath import WIN_WORK
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import place_bench as pb
 import exact_mode
 
-EXACT = Path("/mnt/c/Users/user/open-dfx-xc7-vivado/build/exact")
+EXACT = WIN_WORK / "build/exact"
 GP = pb.ROOT / "build" / "dpf" / "gp"
 
 

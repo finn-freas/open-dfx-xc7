@@ -5,13 +5,15 @@ import shutil
 import sys
 from pathlib import Path
 
+from winpath import WIN_WORK
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import place_bench as pb
 import qor_bench
 import xroute
 
 CONFIG = {
-    "win_src": Path("/mnt/c/Users/user/open-dfx-xc7-vivado/designs/exact"),
+    "win_src": WIN_WORK / "designs/exact",
     "tmp": pb.ROOT / "build" / "exact",
 }
 MODES = ("xr", "xf", "old")

@@ -1,10 +1,12 @@
 import argparse, json, re, statistics, sys
 from collections import defaultdict, Counter
 from pathlib import Path
+
+from winpath import WIN_WORK
 R = Path.home() / "open-dfx-xc7"
 sys.path.insert(0, str(R / "flow"))
 import place_compare as pc
-VW = Path("/mnt/c/Users/user/open-dfx-xc7-vivado/build")
+VW = WIN_WORK / "build"
 CONFIG = {"design": "rv_soc", "dump": VW / "place_dump", "xtime": VW / "place_xtime2",
           "out": R / "build/qor/place/diag", "bin": 4, "top_paths": 100,
           "yosys_json": R / "build/qor/synth/rv_soc/69e28e77cdb928ff/qor_rv_soc.json"}

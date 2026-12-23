@@ -1170,6 +1170,17 @@ def print_one(d, args):
                 print("\n" + note)
     if not shown:
         print("  (no path matches)")
+    fm = Path(d) / "fmax_mode.json"
+    if fm.exists():
+        try:
+            rec = json.loads(fm.read_text())
+        except ValueError:
+            rec = {}
+        got = ", ".join(f"{c} {f:.2f} MHz" for c, f in (rec.get("fmax_mhz") or {}).items()) or "-"
+        print(f"\nno clock constraint (as fast as possible mode): setup slack above is against the nominal "
+              f"{rec.get('nominal_target_mhz', '?')} MHz target, not a requirement, and does not fail; achieved Fmax: "
+              f"{got}; hold counts")
+        return int((s["hold"]["failing"] or 0) > 0)
     return int((s["setup"]["failing"] or 0) > 0 or (s["hold"]["failing"] or 0) > 0)
 
 

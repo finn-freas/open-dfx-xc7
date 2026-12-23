@@ -37,7 +37,6 @@ for n, c in m["cells"].items():
         ram = (tile, idx, tname, bel)
 assert ram and ram[1] == 0 and ram[2].startswith("CLBLM"), ram
 open(f"{out}/ok.preplaced", "w").write("\n".join(ok) + "\n")
-# move the LUT-RAM's whole position (its LUTs and flipflops, letter ram[3][0]) from slice 0 to slice 1 of the tile
 pos = ram[3][0]
 dst = [l for l in ok if f"{ram[0]}/SLICE_X1Y0.{pos}" in l]
 assert not dst, dst

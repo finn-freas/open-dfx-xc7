@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 set -uo pipefail
 VIVADO_BAT="/mnt/c/AMDDesignTools/2025.2/Vivado/bin/vivado.bat"
-SRC="${SRC:-/mnt/c/Users/user/open-dfx-xc7-vivado/designs/rte}"
-OUT="${RTE_OUT:-/mnt/c/Users/user/open-dfx-xc7-vivado/build/rte_arcs}"
+WIN_HOME="${OFX_WIN_HOME:-/mnt/c/Users/${HOME##*/}}"
+SRC="${SRC:-$WIN_HOME/open-dfx-xc7-vivado/designs/rte}"
+OUT="${RTE_OUT:-$WIN_HOME/open-dfx-xc7-vivado/build/rte_arcs}"
 DRY=1
 if [ "${1:-}" = "--run" ]; then DRY=0; shift; fi
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -27,7 +28,7 @@ for n in "$@"; do
   fi
   echo "$(date +%T) $n on $VIV_HELD"
   T=$(tcl_run_dir "$OUT" "$n") && tcl_stage "$T" "$ROOT/vivado/build_rte.tcl" "$ROOT/vivado/mux_group.tcl" || { echo "tcl_stage failed for $n"; vivado_release; continue; }
-  (cd /mnt/c/Users/user && cmd.exe /c "$(wslpath -w "$VIVADO_BAT")" -mode batch -nojournal \
+  (cd "$WIN_HOME" && cmd.exe /c "$(wslpath -w "$VIVADO_BAT")" -mode batch -nojournal \
     -log "$(wslpath -m "$OUT/vivado_$n.log")" -source "$(wslpath -m "$T/build_rte.tcl")" \
     -tclargs "$(wslpath -m "$SRC")" "$(wslpath -m "$OUT")" "$n" > "$OUT/stdout_$n.txt" 2>&1 < /dev/null)
   vivado_release

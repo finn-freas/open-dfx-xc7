@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 cd "$(dirname "$0")/.."
 source vivado/vivado_slot.sh
-PROJ='\\wsl.localhost\Ubuntu\home\user\open-dfx-xc7'
+PROJ="\\\\wsl.localhost\\Ubuntu\\home\\${HOME##*/}\\open-dfx-xc7"
 VIV='C:\AMDDesignTools\2025.2\Vivado\bin\vivado.bat'
-W=C:/Users/user/open-dfx-xc7-vivado
-WM=/mnt/c/Users/user/open-dfx-xc7-vivado
+WM="${OFX_WIN_HOME:-/mnt/c/Users/${HOME##*/}}/open-dfx-xc7-vivado"
+W=$(wslpath -m "$WM")
 trap 'exit 143' INT TERM
 stage() { vivado_acquire; echo "stage $1 $(date +%T) on $VIV_HELD"; shift; (cd $WM && "$@" < /dev/null); echo "rc=$? $(date +%T)"; vivado_release; sleep 60; }
 ps() { powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$@"; }

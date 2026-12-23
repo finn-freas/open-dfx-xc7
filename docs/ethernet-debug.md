@@ -124,7 +124,7 @@ Utilisation (gapfix, yosys_stat.txt and nextpnr.log):
 ## Vivado builds of the same Verilog
 `vivado/run_ddr3.ps1 -SrcSub designs\eth -Tag eth -Names arty_eth,arty_scope -Run` (unchanged vivado/build_gap.tcl:
 synth, opt, place, route, bitstream, default directives; LiteX's full XDC). Outputs in
-C:\Users\user\open-dfx-xc7-vivado\build\eth\, copied to build/eth/<design>/viv_eth/ by flow/eth_compare.py.
+%USERPROFILE%\open-dfx-xc7-vivado\build\eth\, copied to build/eth/<design>/viv_eth/ by flow/eth_compare.py.
 
 | design | synth | opt | place | route | bitstream (s) | LUTs (of which memory) | FF | BRAM tiles | bonded IOB | log |
 |---|---|---|---|---|---|---|---|---|---|---|

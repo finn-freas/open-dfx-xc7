@@ -1,5 +1,5 @@
 cd ~/open-dfx-xc7 || exit 1
-W=/mnt/c/Users/user/open-dfx-xc7-vivado/designs/exact
+W="${OFX_WIN_HOME:-/mnt/c/Users/${HOME##*/}}/open-dfx-xc7-vivado/designs/exact"
 for n in "$@"; do
   src=build/exact/src/${n}_exact
   dst=$W/${n}_tmrf_exact

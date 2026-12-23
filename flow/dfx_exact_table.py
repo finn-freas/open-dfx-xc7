@@ -2,7 +2,9 @@ import re
 import sys
 from pathlib import Path
 
-OUT = Path("/mnt/c/Users/user/open-dfx-xc7-vivado/build/dfx_exact")
+from winpath import WIN_WORK
+
+OUT = WIN_WORK / "build/dfx_exact"
 
 
 def fmax(period, wns):

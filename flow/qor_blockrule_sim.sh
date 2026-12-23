@@ -43,7 +43,8 @@ module tb;
   initial begin
     for (i = 0; i < $CYCLES; i = i + 1) begin
       we = \$random(seed); re = \$random(seed);
-      if (i < 16) we = 0; // unisim glbl holds GSR for the first 100 ns; a write then is ignored by the RAM model wa = \$random(seed); ra = \$random(seed);
+      if (i < 16) we = 0;
+      wa = \$random(seed); ra = \$random(seed);
       d = {\$random(seed), \$random(seed), \$random(seed)};
       #5 clk = 1; #1;
       if (i > 64 && ({a0, a1} !== {b0, b1} || {a0, a1} !== {c0, c1})) begin
